@@ -15,6 +15,6 @@ echo "migrate done" | tee -a /var/log/api/svis.log
 echo 'yes' | python3 manage.py collectstatic >> /var/log/api/django.log 2>&1
 echo "collectstatic done" | tee -a /var/log/svis/svis.log
 
-bash 
+python3 manage.py runserver 0.0.0.0:8000
 
 
