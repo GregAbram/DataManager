@@ -11,8 +11,6 @@ RUN apt-get update && apt-get install -y \
 	python3 python3-pip python3-numpy python3-pymongo \
 	wget dos2unix bzip2 wget vim curl sudo 
 
-# python3-django python3-django-channels python3-pil 
-
 RUN sed -i 's/PermitRootLogin prohibit-password/PermitRootLogin yes/' /etc/ssh/sshd_config
 
 COPY ./requirements.txt requirements.txt
@@ -26,6 +24,8 @@ RUN adduser svis sudo
 
 EXPOSE 80
 EXPOSE 22
+
+COPY . /abr_server
 
 COPY start.sh start.sh
 ENTRYPOINT sh start.sh
