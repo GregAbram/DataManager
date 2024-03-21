@@ -11,7 +11,7 @@ python3 manage.py migrate >> /var/log/api/django.log 2>&1
 echo "migrate done" | tee -a /var/log/api/api.log
 
 echo 'yes' | python3 manage.py collectstatic >> /var/log/api/django.log 2>&1
-echo "collectstatic done" | tee -a /var/log/svis/svis.log
+echo "collectstatic done" | tee -a /var/log/api/api.log
 
 python3 manage.py runserver 0.0.0.0:8000 >> /var/log/api/django.log 2>&1 &
 
