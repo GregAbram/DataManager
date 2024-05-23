@@ -1,5 +1,7 @@
 # ABR Server
 
+The ABR Server manages the ABR user interface.  It presents a web service (at **localhost:8000**, by default) that the user can connect a browser to, and an interface to potentially multiple **ABREngine** instances by sockets and web sockets.
+
 ## Installation - Docker
 
 The Dockerfile in the root directory shows the minimal host system.   The requirements.txt file indicates the python components that will be requires.
