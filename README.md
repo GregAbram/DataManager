@@ -18,10 +18,8 @@ Need a run.bat for Windows.
 
 If you insist on running this _outside_ a container, you'll need to first make sure all the dependencies are ready.  Then you'll need to tell it where to find the media files; this is the MEDIA_PATH variables in {root}/abr_server/settings.py.   Iin the root directory run:
 
-'''
 python3 manage.py collectstatic
 python3 manage.py migrate
 python3 manage.py runserver 0.0.0.0:8000
-'''
 
 Note that you can also run the django app using an alternative web server; see django docs for pointers.
