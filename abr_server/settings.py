@@ -160,10 +160,12 @@ config = configparser.ConfigParser()
 config.read(os.path.join(BASE_DIR, 'abr_server.cfg'))
 
 # Serve media files in media dir (using cors_server.py)
-MEDIA_ROOT = os.path.realpath(config['Media']['path'])
+### MEDIA_ROOT = os.path.realpath(config['Media']['path'])
+# For containers
+MEDIA_ROOT = '/media'
+
 if not os.path.exists(MEDIA_ROOT):
     os.makedirs(MEDIA_ROOT)
-
 
 # ABR-Specific settings
 DOWNLOAD_VISASSETS = config['VisAssets']['download_missing']
