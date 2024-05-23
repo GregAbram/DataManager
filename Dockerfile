@@ -20,7 +20,7 @@ RUN python3 -m pip install -r requirements.txt
 RUN mkdir /usr/local/abr 
 COPY . /usr/local/abr
 
-## RUN cd /usr/local/abr && \
-##   python3 manage.py collectstatic && \
-##   python3 manage.py migrate
+RUN cd /usr/local/abr && \
+  python3 manage.py collectstatic && \
+  python3 manage.py migrate
 
