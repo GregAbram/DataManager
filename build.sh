@@ -1,1 +1,1 @@
-docker build -t gregabram/api .
+docker build -t gregabram/abr_server .
