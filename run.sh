@@ -4,7 +4,7 @@ if test $# -gt 0 ; then
   MEDIA=`realpath $1`
   shift
 else
-  MEDIA=`realpath /Volumes/ExtremeSSD/SculptingVis/media`
+  MEDIA=`realpath $HOME/media`
 fi
 
 if test $# -gt 0 ; then
