@@ -12,15 +12,15 @@ RUN apt-get --yes update \
               wget \
               libjpeg-dev \
               vim \
-              xterm
+              xterm \
+              nginx \
+              iputils-ping \
+              net-tools
 
 COPY requirements.txt requirements.txt
 RUN python3 -m pip install -r requirements.txt 
 
-RUN mkdir /usr/local/abr 
-COPY . /usr/local/abr
+RUN echo 1
 
-RUN cd /usr/local/abr && \
-  python3 manage.py collectstatic && \
-  python3 manage.py migrate
+WORKDIR /usr/local/abr
 

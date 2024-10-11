@@ -37,15 +37,14 @@
 
     <script src="https://cdnjs.cloudflare.com/ajax/libs/jquery/3.4.1/jquery.min.js"></script>
     <script src="https://cdnjs.cloudflare.com/ajax/libs/jqueryui/1.12.1/jquery-ui.min.js"></script>
-
     <script src="https://cdn.jsdelivr.net/gh/furf/jquery-ui-touch-punch/jquery.ui.touch-punch.min.js"></script>
     <script src="https://cdn.jsdelivr.net/npm/jsondiffpatch@0.4.1/dist/jsondiffpatch.umd.min.js"></script>
     <script src="https://cdnjs.cloudflare.com/ajax/libs/ajv/6.12.3/ajv.min.js"></script>
 
+
     <script src="//d3js.org/d3.v5.min.js"></script>
     <script src="https://cdn.jsdelivr.net/npm/spectrum-colorpicker2@2.0.0/dist/spectrum.min.js"></script>
-    <script src="{% static 'common/dragscroll.js' %}"></script>
-    <script src="{% static 'compose/js/jquery.toast.min.js' %}"></script>
+    <script src="{% static 'compose/js/jquery.toast.min.js' %}"></script> 
 
     <script src="{% static 'common/csrf.js' %}"></script>
 
@@ -55,6 +54,8 @@
         var STATIC_URL = "{% get_static_prefix %}";
     </script>
 
-    <script src="{% static 'compose/js/index.js' %}" type="module"></script>
+    <!-- <script type="javascript" src="{% static 'compose/js/index.js' %}" type="module"></script> -->
+    <script crossorigin="anonymous" src="{% static 'compose/js/index.js' %}" type="module"></script>
+    <script src="{% static 'common/dragscroll.js' %}"></script>
 </body>
 </html>
