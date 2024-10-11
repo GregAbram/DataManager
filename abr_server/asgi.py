@@ -1,21 +1,22 @@
-"""
-ASGI config for abr_server project.
-
-It exposes the ASGI callable as a module-level variable named ``application``.
-
-For more information on this file, see
-https://docs.djangoproject.com/en/3.0/howto/deployment/asgi/
-"""
-
-# https://stackoverflow.com/a/59909118
 import os
 
-# from django.core.asgi import get_asgi_application
-import django
-from channels.routing import get_default_application
-
 os.environ.setdefault('DJANGO_SETTINGS_MODULE', 'abr_server.settings')
+
+import django
+from django.conf import settings
+
 django.setup()
 
-# application = get_asgi_application()
-application = get_default_application()
+from django.urls import path
+from channels.auth import AuthMiddlewareStack
+from channels.routing import ProtocolTypeRouter, URLRouter
+from abr_server.messenger import ClientMessenger
+
+
+application = ProtocolTypeRouter({
+    'websocket': AuthMiddlewareStack(
+        URLRouter([
+            path('ws/', ClientMessenger),
+        ])
+    )
+})

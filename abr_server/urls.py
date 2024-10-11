@@ -19,10 +19,13 @@ from django.conf.urls.static import static
 from django.urls import path, re_path
 from django.conf import settings
 
+from . import views
+
 urlpatterns = [
     path('', include('compose.urls')),
     path('api/', include('api.urls')),
-]
+    path('test/', views.test),
+] + static(settings.STATIC_URL, document_root=settings.STATIC_ROOT)
 
 # Serve media files too, in debug only
 if settings.DEBUG:
