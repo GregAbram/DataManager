@@ -9,7 +9,7 @@ if test 0 == 1 ; then
    python3 manage.py runserver 0.0.0.0:8000
 else
    echo NGINX
-   cp nginx.conf /etc/nginx
+   cp mime.types nginx.conf /etc/nginx
    cp abr-nginx.conf /etc/nginx/modules-enabled
    nginx
    sh daphne.sh > daphne.log 2>&1 
