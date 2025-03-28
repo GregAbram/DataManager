@@ -6,6 +6,7 @@ echo 'yes' | python3 manage.py collectstatic
 
 if test 1 == 1 ; then
    echo DEVELOPMENT SERVER
+   cd /usr/local/abr_server
    python3 manage.py runserver 0.0.0.0:8000
 else
    echo NGINX
