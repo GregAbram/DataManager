@@ -1,8 +1,8 @@
 #! /bin/bash
 
-python3 manage.py makemigrations
-python3 manage.py migrate
-echo 'yes' | python3 manage.py collectstatic
+##python3 manage.py makemigrations
+##python3 manage.py migrate
+##echo 'yes' | python3 manage.py collectstatic
 
 if test 1 == 1 ; then
    echo DEVELOPMENT SERVER
