@@ -24,5 +24,6 @@ RUN python3 -m pip install -r requirements.txt
 RUN cd /usr/local && \
     git clone https://gitlab.tacc.utexas.edu/gda/abr_server.git
 
-WORKDIR /usr/local/abr
+WORKDIR /usr/local/abr_server
+ENTRYPOINT ["./start.sh"]
 

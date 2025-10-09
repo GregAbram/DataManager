@@ -1,11 +1,12 @@
 #! /bin/bash
 
-python3 manage.py makemigrations
-python3 manage.py migrate
-echo 'yes' | python3 manage.py collectstatic
+##python3 manage.py makemigrations
+##python3 manage.py migrate
+##echo 'yes' | python3 manage.py collectstatic
 
-if test 0 == 1 ; then
+if test 1 == 1 ; then
    echo DEVELOPMENT SERVER
+   cd /usr/local/abr_server
    python3 manage.py runserver 0.0.0.0:8000
 else
    echo NGINX
