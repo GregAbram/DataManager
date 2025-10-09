@@ -10,6 +10,7 @@ RUN apt-get --yes update \
               python3-pip \
               virtualenv \
               wget \
+              git \
               libjpeg-dev \
               vim \
               xterm \
@@ -20,7 +21,8 @@ RUN apt-get --yes update \
 COPY requirements.txt requirements.txt
 RUN python3 -m pip install -r requirements.txt 
 
-RUN echo 1
+RUN cd /usr/local && \
+    git clone https://gitlab.tacc.utexas.edu/gda/abr_server.git
 
 WORKDIR /usr/local/abr
 

@@ -21,6 +21,10 @@ import numpy as np
 from django.shortcuts import redirect
 from django.views.decorators.csrf import csrf_exempt
 from django.http import HttpResponse, JsonResponse
+from glob import glob
+import logging
+
+logger = logging.getLogger('django.server')
 
 from django.conf import settings
 
@@ -213,61 +217,80 @@ def clean_state_path(method_path, request_path):
     return item_path_parts
 
 
+def histogram_binfile(metadata, binfile, variable_index, common_bins):
+
+    offset = metadata['num_points']*(3+variable_index)*4 + metadata['num_cell_indices']*4
+    data = np.fromfile(binfile, dtype='f4', count=metadata['num_points'], offset=offset)
+
+    return np.histogram(data, bins=common_bins)
+
+def histogram_timesteps(keydata_path, variable_index, common_bins):
+
+    metadata_paths = glob(keydata_path[:-5] + '*.tstep')
+
+    timestep_histograms = []
+    for metadata_path in metadata_paths:
+
+        with open(metadata_path) as metadata_file:
+            metadata = json.load(metadata_file)
+            timestep_histograms = histogram_binfile(metadata, metadata_path[:-6] + '.bin', variable_index, common_bins)
+    
+    histogram = timestep_histograms[0]
+    for timestep_histogram in timestep_histograms[1:]:
+        histogram = histogram + timestep_histogram[0]
+
+    return histogram
+
 # Get the histogram for any cached data living on this server
+
 def get_histogram(request, org_name, dataset_name, key_data_name, variable_label, bins=540):
-    keydata_path = os.path.join(settings.MEDIA_ROOT, 'datasets', org_name, dataset_name, 'KeyData', key_data_name + '.json')
-    binfile_path = os.path.join(settings.MEDIA_ROOT, 'datasets', org_name, dataset_name, 'KeyData', key_data_name + '.bin')
+    metadata_path = os.path.join(settings.MEDIA_ROOT, 'datasets', org_name, dataset_name, 'KeyData', key_data_name + '.json')
+
 
     # Load in the key data
-    with open(keydata_path) as kd_file:
-        kd = json.load(kd_file)
+    with open(metadata_path) as metadata_file:
+        metadata = json.load(metadata_file)
 
         try:
-            variable_index = kd['scalarArrayNames'].index(variable_label)
+            variable_index = metadata['scalarArrayNames'].index(variable_label)
         except ValueError:
             return HttpResponse('No variable named {}'.format(variable_label), status=400)
 
-        binfile = open(binfile_path, 'rb')
+        common_bins = np.linspace(metadata['scalarMins'][variable_index], metadata['scalarMaxes'][variable_index], bins)
 
-        offset = kd['num_points']*(3+variable_index)*4 + kd['num_cell_indices']*4
-        variable_float_data = np.fromfile(binfile, dtype='f4', count=kd['num_points'], offset=offset)
+        binfile_path = os.path.join(settings.MEDIA_ROOT, 'datasets', org_name, dataset_name, 'KeyData', key_data_name + '.bin')
 
-        # variable_float_data = kd['scalarArrays'][variable_index]['array']
-        hist, bins_bounds = np.histogram(variable_float_data, bins=bins)
+        if os.path.exists(binfile_path):
+            logger.info("binfile_path " + binfile_path + " exists")
+            hist = histogram_binfile(metadata, binfile_path, variable_index, common_bins)[0]
+        else:
+            logger.info("timesteps!  " + ' '.join(metadata_path))
+            hist = histogram_timesteps(metadata_path, variable_index, common_bins)
+
         hist_list = hist.tolist()
-        bin_bound_list = bins_bounds.tolist()
+        bin_bound_list = common_bins.tolist()
         bin_bound_list = bin_bound_list[1:]
-        assert len(hist_list) == len(bin_bound_list)
+
         zipped = [{
             'binMax': bin_bound_list[i],
             'items': hist_list[i],
         } for i in range(len(hist_list))]
-
-        binfile.close()
 
         # Put two more bins in to allow the variable to go to its *actual*
         # bounds, not just the bounds of this key data
         #
         # Need all four of these so that the line chart accurately reflects that
         # there are ZERO items between the full min and the key_data min
-        variable_kd_min = kd['scalarMins'][variable_index]
-        variable_kd_max = kd['scalarMaxes'][variable_index]
+        variable_kd_min = metadata['scalarMins'][variable_index]
+        variable_kd_max = metadata['scalarMaxes'][variable_index]
         variable_min = float(request.GET.get('min', variable_kd_min))
         variable_max = float(request.GET.get('max', variable_kd_max))
         zipped.insert(0, {
             'binMax': variable_kd_min,
             'items': 0,
         })
-        zipped.insert(0, {
-            'binMax': variable_min,
-            'items': 0,
-        })
         zipped.append({
             'binMax': variable_kd_max,
-            'items': 0,
-        })
-        zipped.append({
-            'binMax': variable_max,
             'items': 0,
         })
 
