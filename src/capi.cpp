@@ -33,6 +33,8 @@ extern "C" {
 
 DM_API const char* dm_version(void) { return "0.1.0 (protocol 1.0)"; }
 
+DM_API uint32_t dm_event_size(void) { return uint32_t(sizeof(dm_event)); }
+
 DM_API dm_client* dm_connect(const char* host, uint16_t port, const char* project,
                              const char* peer_name, const char* token, uint32_t flags) {
     if (!host) return nullptr;

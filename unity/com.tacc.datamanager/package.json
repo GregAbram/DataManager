@@ -1,0 +1,11 @@
+{
+  "name": "com.tacc.datamanager",
+  "version": "0.1.0",
+  "displayName": "DataManager Client",
+  "description": "Client for the DataManager (see SPEC.md in the DataManager repository): receives batches of ParaView data over the network, or plays a store in-process, and hands them to the scene one batch at a time.",
+  "unity": "2022.3",
+  "author": {
+    "name": "Greg Abram"
+  },
+  "dependencies": {}
+}

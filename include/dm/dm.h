@@ -87,6 +87,9 @@ typedef struct dm_event {
 
 DM_API const char* dm_version(void);
 
+/* sizeof(dm_event), so bindings in other languages can check their layout. */
+DM_API uint32_t dm_event_size(void);
+
 /* Connects to a DataManager; reconnects automatically after a disconnect.
  * project may be NULL or "" for the DataManager's default. Never returns NULL
  * for valid arguments: connection results arrive as events. */
