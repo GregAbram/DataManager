@@ -1,6 +1,6 @@
 # DataManager Specification
 
-Status: **draft 0.3** (2026-10-13). Protocol version 1.0, store format version 1.
+Status: **draft 0.4** (2026-10-13). Protocol version 1.0, store format version 1.
 
 This document defines the DataManager (DM): a data library and playback
 server shared by PVLink and ABR. It replaces PVLink's
@@ -111,7 +111,8 @@ Every message is a 16-byte header plus a payload:
 u32  magic          'DMGR' = bytes 44 4D 47 52
 u16  type           message type, table in 5.7
 u16  flags          bit 0: payload is zstd-compressed (5.0.1)
-                    bits 1-15: reserved, must be 0
+                    bit 1: payload was 4-byte shuffled before compression
+                    bits 2-15: reserved, must be 0
 u64  length         payload length in bytes, as sent (after compression)
 u8[length] payload
 ```
@@ -121,9 +122,28 @@ A receiver that sees a bad magic number closes the connection.
 #### 5.0.1 Compression
 
 Compression applies to the whole payload of one message. It is used only if
-both sides announced support in the handshake. Senders should compress only
-`ITEM` payloads above a size threshold (default 64 KiB). Hashes (section 8)
-are always computed over the **uncompressed** content.
+both sides announced support in the handshake and the receiver asked for it
+(`HELLO` capability bit 1). Senders compress only `ITEM` payloads above a
+size threshold (default 64 KiB). Hashes (section 8) are always computed over
+the **uncompressed** content.
+
+Scheme: **4-byte byte-shuffle, then zstd level 1.** Shuffling regroups the
+payload so that byte 0 of every 4-byte word comes first, then every byte 1,
+and so on; a trailing remainder of fewer than 4 bytes is left in place. It
+needs no knowledge of the payload layout and is always reversible. All
+`KeyData` data is 4-byte values, where shuffling both improves the ratio and
+speeds up compression. Measured on ABR sample data (one core, 2019 Intel
+i9): 2.47× smaller, 473 MB/s compress, 1.3 GB/s decompress, against 2.31×,
+300 MB/s and 800 MB/s for zstd level 1 alone. Expect less on noisy
+simulation fields.
+
+The DM compresses each version once and keeps the compressed form, keyed by
+hash, for every client that asks for it. The store on disk stays
+uncompressed (abr_server reads the `.bin` files directly).
+
+When to ask for compression: clients on Wi-Fi or cellular (Quest, phones)
+should; clients on the same machine as the DM should not. Over gigabit
+Ethernet it is roughly break-even.
 
 ### 5.1 Handshake
 
@@ -135,10 +155,12 @@ reply.
 u16    protocol_major      1
 u16    protocol_minor      0
 u8     role                1 = source, 2 = client, 3 = control
-u32    capabilities        bit 0: supports zstd
+u32    capabilities        bit 0: can decode zstd + shuffle (5.0.1)
+                           bit 1: wants compressed ITEMs (clients only)
 string peer_name           free text for logs, e.g. "Quest3-Greg"
 string project             source: project to write (required)
                            client/control: project to watch ("" = DM default)
+string token               access token; "" if none (5.8)
 ```
 
 The DM replies with `WELCOME` or `REJECT`.
@@ -147,7 +169,7 @@ The DM replies with `WELCOME` or `REJECT`.
 ```
 u16    protocol_major
 u16    protocol_minor
-u32    capabilities        DM's capabilities; compression used only if both set bit 0
+u32    capabilities        DM's capabilities (bit 0 as in HELLO)
 u64    session_id
 string project             project actually attached to
 ```
@@ -155,7 +177,8 @@ string project             project actually attached to
 `REJECT` (type 3):
 ```
 u16    code                1 = version mismatch, 2 = project locked by another writer,
-                           3 = no such project, 4 = bad request
+                           3 = no such project, 4 = bad request,
+                           5 = not authorised (5.8)
 string reason              human-readable
 ```
 The DM closes the connection after sending `REJECT`.
@@ -305,6 +328,19 @@ exactly one DM is heard, the client may connect automatically. Clients must
 also accept a manually configured address, because broadcasts do not cross
 subnets or VPNs and are often blocked on managed Wi-Fi.
 
+### 5.8 Access and remote clients
+
+Protocol 1.0 has no authentication. `HELLO.token` is reserved: a 1.0 DM
+accepts any value. A later minor version may configure the DM with a token
+and reject mismatches with `REJECT` code 5; clients that already send a
+token will then work unchanged.
+
+Until then, the DM must not be exposed directly to the internet: anyone who
+can connect can read every project and control playback. To reach a DM from
+outside its network (for example a phone on cellular), use a VPN such as
+Tailscale or WireGuard, which also provides a stable address to configure.
+Discovery (5.6) does not work across such links; configure the address.
+
 ### 5.7 Message type summary
 
 | Type | Name | Direction |
@@ -361,8 +397,7 @@ the protocol) and two optional fields added:
   "scalarArrayNames": ["Temperature"],
   "scalarMins": [270.0],
   "scalarMaxes": [310.0],
-  "vectorArrayNames": ["Velocity"],
-  "hasNormals": true,
+  "vectorArrayNames": ["Velocity", "Normals"],
   "colorBy": { "array": "Temperature", "colormap": "Colormap/Temperature" }
 }
 ```
@@ -372,8 +407,8 @@ the protocol) and two optional fields added:
 - `bounds`: in the ParaView frame (section 4), unlike today's `SendToABR.py`,
   which negates the centre's z.
 - `dimensions`: voxel counts in x, y, z for `Voxels`; otherwise unused.
-- `hasNormals` (optional, default false): per-point normals are present at
-  the end of `data` (6.2).
+- **Normals** are an ordinary vector array named `Normals`, as existing ABR
+  data already does. No normals array means the client computes its own.
 - `colorBy` (optional): the array the source was coloured by in ParaView and
   the `Colormap` item to use with it. Absent means "no colouring chosen".
 - Only point-associated arrays are sent. The sender converts cell data to
@@ -392,16 +427,12 @@ i32[num_cell_indices]        cells, VTK legacy format: for each cell, its
                              (Points: each cell is [1, i])
 f32[num_points]              one block per scalar array, in scalarArrayNames order
 f32[num_points × 3]          one block per vector array, in vectorArrayNames order
-f32[num_points × 3]          normals                 (only if hasNormals)
 ```
 
 For `Voxels`, `num_points` is the voxel count (product of `dimensions`),
 there are no positions or cells, and arrays are in x-fastest order; the
 voxel grid fills `bounds`. Volume rendering is **deferred**: the format is
 defined so data can be stored now, but clients need not display it yet.
-
-Normals are placed last so files written before this addition (existing ABR
-media) remain valid with `hasNormals` absent.
 
 ### 6.3 `Colormap` data
 
@@ -529,7 +560,10 @@ writers append to the log only after the files are complete.
 ### 7.7 Importing existing data
 
 - **ABR media directories**: usable in place (7.5). `format.json` is created
-  with `"coordinate_frame": "unity-zneg"`.
+  with `"coordinate_frame": "unity-zneg"`. Existing overall `<Name>.json`
+  headers are not trusted: the DM regenerates them from the timesteps (7.4).
+  (The sample data in `ABRExample/.../GDA/series` has a malformed one, with
+  ranges in `vectorArrayNames` and no counts.)
 - **PVLink `datamanager.py` recordings** (`<project>/timesteps/NNNNNN/...`):
   converted by an import tool. Each timestep directory's `time.bin` gives the
   time; each payload file becomes an `ITEM` of the matching type, with PVLink
@@ -563,9 +597,12 @@ Clients must:
 3. On `BATCH_END`, once everything is applied, reveal the new batch and
    remove items not in the `MANIFEST`, in a single frame.
 4. Then send `BATCH_ACK`, listing any keys that failed.
-5. On disconnect (including the app being paused on Quest), discard
-   connection state, reconnect with backoff, and expect a full snapshot.
-6. Convert coordinates to the engine's frame (section 4).
+5. On disconnect (including the app being paused on Quest or sent to the
+   background on a phone), discard connection state, reconnect with
+   backoff, and expect a full snapshot.
+6. When memory is short (phones especially), refuse items rather than fail:
+   skip them and list them in `BATCH_ACK.dropped_keys`.
+7. Convert coordinates to the engine's frame (section 4).
 
 ABR specifics: after a batch is revealed, the client calls the equivalent of
 `ABREngine.Render()` for impressions whose `KeyData` changed. Loading an ABR
@@ -594,6 +631,13 @@ void        dm_close(dm_handle*);
 `dm_open_store` and `dm_connect` give the engine the same event stream, so
 in-process playback and networked playback use identical client code.
 
+Build targets: Windows, macOS and Linux as shared libraries; Android
+(arm64, for Quest and phones) as a shared library built with the NDK; **iOS
+as a static library (`.a`)**, because Unity on iOS cannot load dynamic native
+plugins. The Unity C# wrapper therefore imports from `"__Internal"` on iOS
+and from the library name elsewhere (selected with `#if UNITY_IOS &&
+!UNITY_EDITOR`). Unreal links the core statically on every platform.
+
 ## 11. Observability
 
 The DM logs connects, disconnects, rejects and errors. It keeps, per client:
@@ -601,6 +645,11 @@ queue state, bytes/s, batches sent, timesteps skipped by flow control, and
 dropped keys reported. Message types 50–99 are reserved for a management
 connection to read these (and later, for the GUI to operate on a running DM).
 Not part of protocol 1.0.
+
+Planned later: a client may ask for a subset of each item's arrays (a
+per-client "arrays to send"), so memory-limited clients such as phones
+receive less. This needs version tracking per array rather than per item,
+so it is deferred.
 
 ## 12. Changes required elsewhere
 
@@ -658,3 +707,8 @@ Reviewed and accepted 2026-10-13.
 10. **The DM acknowledges sources after writing to disk**, not after an
     `fsync`. A power loss can lose the last few batches; `timeline.log`
     stays consistent.
+11. **Compression is 4-byte shuffle + zstd level 1**, chosen per client,
+    compressed once per version by the DM (5.0.1).
+12. **Normals are the vector array named `Normals`**, not a separate field.
+13. **`HELLO` carries a token field from 1.0**, ignored until authentication
+    is added (5.8).
