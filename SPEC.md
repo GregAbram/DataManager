@@ -109,7 +109,7 @@ Every message is a 16-byte header plus a payload:
 
 ```
 u32  magic          'DMGR' = bytes 44 4D 47 52
-u16  type           message type, table in 5.7
+u16  type           message type, table in 5.8
 u16  flags          bit 0: payload is zstd-compressed (5.0.1)
                     bit 1: payload was 4-byte shuffled before compression
                     bits 2-15: reserved, must be 0
@@ -160,7 +160,7 @@ u32    capabilities        bit 0: can decode zstd + shuffle (5.0.1)
 string peer_name           free text for logs, e.g. "Quest3-Greg"
 string project             source: project to write (required)
                            client/control: project to watch ("" = DM default)
-string token               access token; "" if none (5.8)
+string token               access token; "" if none (5.7)
 ```
 
 The DM replies with `WELCOME` or `REJECT`.
@@ -178,7 +178,7 @@ string project             project actually attached to
 ```
 u16    code                1 = version mismatch, 2 = project locked by another writer,
                            3 = no such project, 4 = bad request,
-                           5 = not authorised (5.8)
+                           5 = not authorised (5.7)
 string reason              human-readable
 ```
 The DM closes the connection after sending `REJECT`.
@@ -328,7 +328,7 @@ exactly one DM is heard, the client may connect automatically. Clients must
 also accept a manually configured address, because broadcasts do not cross
 subnets or VPNs and are often blocked on managed Wi-Fi.
 
-### 5.8 Access and remote clients
+### 5.7 Access and remote clients
 
 Protocol 1.0 has no authentication. `HELLO.token` is reserved: a 1.0 DM
 accepts any value. A later minor version may configure the DM with a token
@@ -341,7 +341,7 @@ outside its network (for example a phone on cellular), use a VPN such as
 Tailscale or WireGuard, which also provides a stable address to configure.
 Discovery (5.6) does not work across such links; configure the address.
 
-### 5.7 Message type summary
+### 5.8 Message type summary
 
 | Type | Name | Direction |
 |---|---|---|
@@ -711,4 +711,4 @@ Reviewed and accepted 2026-10-13.
     compressed once per version by the DM (5.0.1).
 12. **Normals are the vector array named `Normals`**, not a separate field.
 13. **`HELLO` carries a token field from 1.0**, ignored until authentication
-    is added (5.8).
+    is added (5.7).
