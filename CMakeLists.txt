@@ -79,6 +79,26 @@ if(DM_BUILD_TOOLS)
   target_link_libraries(dm_probe PRIVATE dmcore)
 endif()
 
+# macOS: sign binaries after every link with a fixed identity, so the
+# application firewall (which tracks code signatures) keeps its "allow
+# incoming connections" setting across rebuilds. E.g.
+#   cmake -B build -DDM_CODESIGN_IDENTITY="Apple Development: you@example.com (TEAMID)"
+set(DM_CODESIGN_IDENTITY "$ENV{DM_CODESIGN_IDENTITY}" CACHE STRING
+    "macOS code-signing identity for dm, dm_probe and dmcore (empty: do not sign)")
+function(dm_codesign target)
+  if(APPLE AND DM_CODESIGN_IDENTITY)
+    add_custom_command(TARGET ${target} POST_BUILD
+      COMMAND codesign --force --timestamp=none --sign "${DM_CODESIGN_IDENTITY}" $<TARGET_FILE:${target}>
+      COMMENT "Signing ${target}"
+      VERBATIM)
+  endif()
+endfunction()
+dm_codesign(dmcore)
+if(DM_BUILD_TOOLS)
+  dm_codesign(dm)
+  dm_codesign(dm_probe)
+endif()
+
 if(DM_BUILD_TESTS)
   enable_testing()
   add_executable(dm_tests tests/unit_tests.cpp ${DM_SOURCES})
