@@ -244,6 +244,15 @@ def build_keydata(data, array_enabled=None, color_by='', compute_normals=True):
         cells = _legacy_cells(poly.GetPolys())
         n_cells = poly.GetNumberOfPolys()
     elif n_lines > 0:
+        # Join segments into polylines (contours of slices arrive as two-point
+        # segments): fewer cells, and receivers can draw continuous tubes.
+        from vtkmodules.vtkFiltersCore import vtkStripper
+        st = vtkStripper()
+        st.SetInputData(poly)
+        st.JoinContiguousSegmentsOn()
+        st.Update()
+        poly = st.GetOutput()
+        n_lines = poly.GetNumberOfLines()
         topology = TOPO_LINESTRIP
         cells = _legacy_cells(poly.GetLines())
         n_cells = n_lines
