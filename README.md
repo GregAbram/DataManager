@@ -18,8 +18,9 @@ play them back later, over the network or in-process. The design is in
 | `src/client.*`, `src/capi.cpp` | Networked and in-process clients behind the C API |
 | `tools/dm_main.cpp` | The `dm` executable |
 | `tools/dm_probe.c` | Test client using only the C API |
-| `tools/dmsource.py` | Source protocol in pure Python (basis for the ParaView plugin); streams an ABR project into a DataManager |
+| `paraview/DMLink.py` | The ParaView plugin (replaces PVLink.py and SendToABR.py); also a plain-Python source library and a command-line tool that streams an ABR project into a DataManager |
 | `tests/unit_tests.cpp` | Unit tests |
+| `tests/test_dmlink.py` | End-to-end test of the ParaView plugin (run with pvpython) |
 | `third_party/` | xxHash 0.8.3, nlohmann/json 3.12.0 (zstd 1.5.7 is fetched by CMake) |
 
 ## Build
@@ -110,16 +111,41 @@ its `datasets` directory.
 Stream an ABR project in as a live source, and watch with the probe:
 
 ```bash
-python3 tools/dmsource.py --project GDA/live --from-abr path/to/datasets/GDA/series
+python3 paraview/DMLink.py --project GDA/live --from-abr path/to/datasets/GDA/series
 ./build/dm_probe --project GDA/live --play --rate 10
 ./build/dm_probe --local ~/dm-store --project GDA/live --play   # in-process, no network
 ```
+
+## ParaView plugin
+
+Tools → Manage Plugins → Load New… → `paraview/DMLink.py`, tick Auto Load.
+On a remote pvserver, load it on the server as well. Then:
+
+```
+Reader → DMLink Domain → … → Contour → DMLink Sender
+                           → Slice   → DMLink Sender
+```
+
+- **DMLink Domain**: DataManager host, TCPPort (9010) and Project; sends the
+  domain bounds. One project per ParaView session.
+- **DMLink Sender**: sends its input as one KeyData item, named after
+  ItemName or after its input (e.g. `Contour1`). Points, lines and surfaces;
+  cell data becomes point data; normals computed for surfaces; Arrays
+  chooses which arrays (default all); the display's color-by array and
+  colormap and its visibility are sent too.
+
+Everything that changes during one render is stored as one batch at the
+animation time. If the DataManager is unreachable, batches are queued
+(`DMLINK_BACKLOG_MB`, default 1024) and stored at their own times once it
+is back. Deleting a sender removes its item from that time on.
+`DMLINK_VERBOSE=1` logs each batch.
 
 ## Tests
 
 ```bash
 ./build/dm_tests                                   # core tests
 DM_ABR_SAMPLE=path/to/datasets/GDA/series ./build/dm_tests   # plus ABR import
+pvpython --force-offscreen-rendering tests/test_dmlink.py     # ParaView plugin, end to end
 ```
 
 ## Status
@@ -128,3 +154,7 @@ Step 2 of the plan: core, `dm` and the C API build and pass the unit and
 end-to-end tests on macOS, Windows (MSVC) and Android arm64 (Quest 3:
 unit tests pass, `dm` serves over Wi-Fi, discovery works both ways). Not yet
 built on Linux or iOS.
+
+Step 3: the ParaView plugin works headless in pvpython 6.1.1 (all checks in
+`tests/test_dmlink.py` pass); not yet tried in the ParaView GUI or against a
+remote pvserver.

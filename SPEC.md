@@ -658,7 +658,8 @@ so it is deferred.
 
 ## 12. Changes required elsewhere
 
-- **One ParaView plugin replaces `PVLink.py` and `SendToABR.py`.**
+- **One ParaView plugin replaces `PVLink.py` and `SendToABR.py`**
+  (`paraview/DMLink.py`). A ParaView session writes one project.
   - One connection manager, based on PVLink's: handshake and project, one
     batch per pipeline update, `BATCH_END` from the render-end observer, no
     waiting on clients (the DM acks on store). Connection settings live in

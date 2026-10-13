@@ -1,0 +1,168 @@
+"""End-to-end test of the ParaView plugin (paraview/DMLink.py).
+
+    pvpython --force-offscreen-rendering tests/test_dmlink.py [path/to/dm]
+
+Starts its own DataManager on a temporary store and port, drives ParaView
+pipelines through the plugin, and checks what the store recorded. Exits
+non-zero on failure.
+"""
+import glob
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+import numpy as np
+from paraview.simple import *  # noqa: F401,F403
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(HERE)
+DM = sys.argv[1] if len(sys.argv) > 1 else os.path.join(ROOT, 'build', 'dm')
+PORT = 19310
+STORE = tempfile.mkdtemp(prefix='dmlink_test_')
+failures = []
+
+
+def check(cond, msg):
+    print(('ok   ' if cond else 'FAIL ') + msg, flush=True)
+    if not cond:
+        failures.append(msg)
+
+
+def start_dm():
+    p = subprocess.Popen([DM, '--store', STORE, '--port', str(PORT), '--no-discovery'],
+                         stderr=subprocess.DEVNULL)
+    time.sleep(0.7)
+    return p
+
+
+def read_item(project, name, t):
+    """(meta, points, cells, scalars{}, vectors{}) of KeyData/<name> at time t, or 'absent'."""
+    from DMLink import DMSource  # noqa: F401  (plugin module is importable after LoadPlugin)
+    base = os.path.join(STORE, project, 'KeyData', '%s-%s' % (name, ('%g' % t)))
+    meta = json.load(open(base + '.tstep'))
+    if meta.get('dm_absent'):
+        return 'absent'
+    raw = np.fromfile(base + '.bin', dtype='<f4')
+    n, nci = meta['num_points'], meta['num_cell_indices']
+    off = 0
+    pts = raw[:3 * n].reshape(-1, 3); off = 3 * n
+    cells = np.frombuffer(raw[off:off + nci].tobytes(), dtype='<i4'); off += nci
+    scalars, vectors = {}, {}
+    for s in meta['scalarArrayNames']:
+        scalars[s] = raw[off:off + n]; off += n
+    for v in meta['vectorArrayNames']:
+        vectors[v] = raw[off:off + 3 * n].reshape(-1, 3); off += 3 * n
+    assert off == raw.size, 'size mismatch for %s' % base
+    return meta, pts, cells, scalars, vectors
+
+
+def cells_ok(meta, cells):
+    i = count = 0
+    while i < len(cells):
+        k = cells[i]
+        ids = cells[i + 1:i + 1 + k]
+        if k <= 0 or (ids < 0).any() or (ids >= meta['num_points']).any():
+            return False
+        i += k + 1
+        count += 1
+    return count == meta['num_cells']
+
+
+def times(project):
+    out = subprocess.run([DM, 'ls', '--store', STORE, project], capture_output=True, text=True).stdout
+    return out
+
+
+LoadPlugin(os.path.join(ROOT, 'paraview', 'DMLink.py'), ns=globals())
+view = GetActiveViewOrCreate('RenderView')
+scene = GetAnimationScene()
+scene.StartTime, scene.EndTime = 0, 1
+dm = start_dm()
+try:
+    # ---- 1. topologies, animation, visibility, colormap, empty output, deletion
+    wav = Wavelet()
+    dom = DMLinkDomain(Input=wav); dom.TCPPort = PORT; dom.Project = 'T/main'
+    con = Contour(Input=dom); con.ContourBy = ['POINTS', 'RTData']; con.Isosurfaces = [150]
+    con.ComputeScalars = 1
+    s_con = DMLinkSender(Input=con)
+    slc = Contour(Input=Slice(Input=dom)); slc.ContourBy = ['POINTS', 'RTData']; slc.Isosurfaces = [150]
+    s_lin = DMLinkSender(Input=slc); s_lin.ItemName = 'isolines'
+    mp = MaskPoints(Input=dom); mp.OnRatio = 50; mp.GenerateVertices = 1
+    s_pts = DMLinkSender(Input=mp)
+    ColorBy(Show(s_con, view), ('POINTS', 'RTData'))
+    Show(s_lin, view); Show(s_pts, view)
+    for i in range(5):
+        con.Isosurfaces = [100 + 30 * i]
+        scene.AnimationTime = i / 4.0
+        Render(view)
+    Hide(s_pts, view); Render(view)
+    GetColorTransferFunction('RTData').ApplyPreset('Cool to Warm', True); Render(view)
+    con.Isosurfaces = [1000]; Render(view)
+    Delete(s_lin); del s_lin; Render(view)
+
+    m, pts, cells, sc, vec = read_item('T/main', 'Contour1', 0)
+    check(m['meshTopology'] == 0 and cells_ok(m, cells), 'contour stored as valid triangles')
+    check('Normals' in vec and abs(np.linalg.norm(vec['Normals'], axis=1).mean() - 1) < 1e-3,
+          'contour has unit normals')
+    check(m.get('colorBy', {}).get('array') == 'RTData' and 'RTData' in sc, 'contour colored by RTData')
+    check(abs(pts[:, 2].min() + 10) < 1e-4 and abs(pts[:, 2].max() - 10) < 1e-4,
+          'coordinates are ParaView\'s (no z flip): z in [-10, 10]')
+    tl = times('T/main')
+    check('5 timestep(s)' in tl, 'five timesteps recorded')
+    check(read_item('T/main', 'Contour1', 1) == 'absent', 'empty contour recorded as absent')
+    m, _, cells, _, _ = read_item('T/main', 'isolines', 0)
+    check(m['meshTopology'] == 4 and cells_ok(m, cells), 'slice contour stored as line strips')
+    check(read_item('T/main', 'isolines', 1) == 'absent', 'deleted sender removed')
+    m, _, cells, _, _ = read_item('T/main', 'MaskPoints1', 0)
+    check(m['meshTopology'] == 5 and cells_ok(m, cells), 'masked points stored as points')
+    vis = glob.glob(os.path.join(STORE, 'T/main/Visibility/MaskPoints1-1.bin'))
+    check(vis and open(vis[0], 'rb').read() == b'\x00', 'hiding recorded as Visibility 0')
+    check(len(glob.glob(os.path.join(STORE, 'T/main/Colormap/RTData-*.bin'))) == 2,
+          'colormap change recorded')
+
+    # ---- 2. array selection, cell data, multiblock
+    dom2 = dom   # one project per session
+    calc = Calculator(Input=dom2); calc.ResultArrayName = 'Twice'; calc.Function = 'RTData*2'
+    c2 = Contour(Input=calc); c2.ContourBy = ['POINTS', 'RTData']; c2.Isosurfaces = [150]
+    c2.ComputeScalars = 1
+    s1 = DMLinkSender(Input=c2); s1.ItemName = 'selected'
+    s1.UpdatePipeline()
+    s1.UpdatePropertyInformation()   # the GUI does this after Apply
+    s1.Arrays = ['Twice', 'Normals']
+    s2 = DMLinkSender(Input=ExtractSurface(Input=PointDatatoCellData(Input=dom2)))
+    s2.ItemName = 'celldata'
+    s3 = DMLinkSender(Input=GroupDatasets(Input=[c2, Sphere()])); s3.ItemName = 'multiblock'
+    for s in (s1, s2, s3):
+        Show(s, view)
+    Render(view)
+    t2 = scene.AnimationTime
+    m, _, _, sc, vec = read_item('T/main', 'selected', t2)
+    check(list(sc) == ['Twice'] and 'Normals' in vec, 'array selection honoured')
+    m, _, _, sc, vec = read_item('T/main', 'celldata', t2)
+    check('RTData' in sc and 'Normals' in vec, 'cell data converted to point data, normals computed')
+    m, _, _, _, vec = read_item('T/main', 'multiblock', t2)
+    check(m['num_points'] == 3084 and 'Normals' in vec, 'multiblock merged (all blocks)')
+
+    # ---- 3. DataManager down: nothing lost, ParaView does not hang
+    dm.terminate(); dm.wait()
+    c3 = Contour(Input=dom); c3.ContourBy = ['POINTS', 'RTData']; c3.Isosurfaces = [150]
+    scene.AnimationTime = 0   # before Show: Show executes the pipeline at the current time
+    s4 = DMLinkSender(Input=c3); s4.ItemName = 'down'; Show(s4, view)
+    t0 = time.time(); Render(view); dt = time.time() - t0
+    check(dt < 3, 'render with DataManager down returns quickly (%.2fs)' % dt)
+    dm = start_dm()
+    time.sleep(5.2)   # past the plugin's retry interval
+    scene.AnimationTime = 0.5; c3.Isosurfaces = [200]; Render(view)
+    stored = sorted(os.path.basename(f) for f in glob.glob(os.path.join(STORE, 'T/main/KeyData/down-*.tstep')))
+    check(stored == ['down-0.5.tstep', 'down-0.tstep'],
+          'batches queued while down are stored at their own times %s' % stored)
+finally:
+    dm.terminate()
+    shutil.rmtree(STORE, ignore_errors=True)
+
+print('%d failure(s)' % len(failures))
+sys.exit(1 if failures else 0)
