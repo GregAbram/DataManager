@@ -1,6 +1,6 @@
 # DataManager Specification
 
-Status: **draft 0.4** (2026-10-13). Protocol version 1.0, store format version 1.
+Status: **draft 0.5** (2026-10-13). Protocol version 1.0, store format version 1.
 
 This document defines the DataManager (DM): a data library and playback
 server shared by PVLink and ABR. It replaces PVLink's
@@ -538,9 +538,14 @@ For other types: `{"type": "<Type>"}`.
 Append-only, one JSON object per line, written after the corresponding files:
 
 ```json
-{"t": 12.5, "key": "KeyData/Contour", "hash": "9f...e1"}
-{"t": 13.0, "key": "KeyData/Contour", "absent": true}
+{"t": 12.5, "key": "KeyData/Contour", "hash": "9f...e1", "file": "KeyData/Contour-12.5"}
+{"t": 13.0, "key": "KeyData/Contour", "absent": true, "file": "KeyData/Contour-13"}
 ```
+
+`file` is the entry's path without extension, relative to the project
+directory (`.tstep` and `.bin` are appended). It is stored rather than
+derived from `t` because imported ABR files are named with rounded times
+(`contour-0.111`).
 
 It is the DM's index; the DM never needs to list directories while serving. A
 truncated last line (crash during write) is ignored. If `timeline.log` is
