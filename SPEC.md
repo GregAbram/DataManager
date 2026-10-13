@@ -1,14 +1,13 @@
 # DataManager Specification
 
-Status: **draft 0.2** (2026-10-13). Protocol version 1.0, store format version 1.
+Status: **draft 0.3** (2026-10-13). Protocol version 1.0, store format version 1.
 
 This document defines the DataManager (DM): a data library and playback
 server shared by PVLink and ABR. It replaces PVLink's
 `DataManager/datamanager.py` and the data loading, caching and socket
 listening built into ABREngine.
 
-Section 13 lists decisions made while writing this draft that were not
-explicitly agreed; review those first.
+Section 13 records decisions taken while drafting.
 
 ---
 
@@ -486,10 +485,11 @@ when reading.
 An **absent** entry is a `.tstep` file containing
 `{"dm_absent": true, "dm_time": <t>}` and no `.bin`.
 
-`<t>` in file names is the time in fixed-point decimal with no exponent and
-no sign, using `.` as the decimal mark (e.g. `12.5`, `0.000125`). The exact
-float64 time is `dm_time`, which is authoritative; the file name exists for
-ABR and abr_server compatibility. See 13 for negative times.
+`<t>` in file names is the time in fixed-point decimal with no exponent,
+using `.` as the decimal mark and a leading `-` for negative times (e.g.
+`12.5`, `0.000125`, `-3.5` giving `Name--3.5.tstep`). The exact float64 time
+is `dm_time`, which is authoritative; nothing parses the time from the file
+name. The name only needs to be unique and readable.
 
 ### 7.4 Overall header `<Name>.json`
 
@@ -629,34 +629,29 @@ Not part of protocol 1.0.
   (billboards/instancing, ribbons or tubes). Volumes (`Voxels`) deferred.
 - **abr_server**: point its `datasets` directory at the store; fix
   `histogram_timesteps` (`api/views.py`), which overwrites instead of
-  accumulating per-timestep histograms.
+  accumulating per-timestep histograms, and its glob `Name*.tstep`, which
+  also matches other items whose names start with `Name` (e.g. `Contour2`);
+  it should be `Name-*.tstep`.
 - **`datamanager.py`**: retired once the C++ DM passes the conformance tests.
 
-## 13. Decisions made in this draft that need review
+## 13. Decisions taken during drafting
+
+Reviewed and accepted 2026-10-13.
 
 1. **One TCP port for all roles** (9010), instead of PVLink's separate source
    port 9000. The handshake makes a second port unnecessary.
-2. **Sources can send `REMOVE`.** The client side needs no remove message
-   (snapshots imply deletion), but the store needs to learn that an item is
-   gone, and only the source knows.
+2. **Sources can send `REMOVE`.** Clients need no remove message (snapshots
+   imply deletion), but the store needs to learn that an item is gone, and
+   only the source knows.
 3. **At most one unacknowledged batch per client.** Simple and bounds
-   latency; allowing two in flight would improve throughput on high-latency
-   links.
+   latency; two in flight would improve throughput on high-latency links.
 4. **Any client may control playback.** No ownership or permissions in 1.0.
 5. **Coordinate frame is ParaView's**, with conversion in each receiver
    (section 4).
-6. **Negative times.** ABR's file-name parser splits on `-`, so negative
-   times (and exponents) break it. This draft forbids a sign in file names but
-   does not say how to name a negative time. Options: shift times so the
-   minimum is 0 (recorded in `format.json`), or fix the ABR parser and allow
-   `-` (ABREngine no longer reads these files anyway; only abr_server does).
-   Note that today's ABR parser also truncates fractional times: it splits
-   the file name on `.` first, so `Name-12.5.tstep` reads as time 12. That
-   stops mattering once ABREngine reads from the DM, since `dm_time` is
-   authoritative.
-7. *(Resolved: the sender converts cell data to point data; `KeyData` has
-   only point arrays. Per-cell values are interpolated rather than
-   flat-shaded.)*
+6. **Negative times are allowed in file names** with a leading `-` (7.3).
+   `dm_time` is authoritative, so file names are never parsed.
+7. **The sender converts cell data to point data.** `KeyData` has only point
+   arrays; per-cell values are interpolated rather than flat-shaded.
 8. **The GUI edits the store directly** through the core, under the project
    lock, not through a running DM.
 9. **The store is uncompressed.** Compression is for transfer only in 1.0.
