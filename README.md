@@ -32,6 +32,35 @@ cmake --build build
 Produces `build/dm`, `build/libdmcore` (shared; static on iOS),
 `build/dm_probe` and `build/dm_tests`.
 
+### Android (Quest, phones)
+
+With the NDK that ships with Unity (r27c in Unity 6000.3). On Windows, reach
+the NDK through a path **without spaces**: CMake 3.22 otherwise shortens
+`clang++.exe` to an 8.3 name (`CLANG_~1.EXE`), clang then links in C mode, and
+every C++ symbol is undefined. A directory junction is enough:
+
+```bat
+mklink /J %USERPROFILE%\ndk-r27c "C:\Program Files\Unity\Hub\Editor\6000.3.10f1\Editor\Data\PlaybackEngines\AndroidPlayer\NDK"
+```
+
+```bash
+cmake -S . -B build-android -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_TOOLCHAIN_FILE=$NDK/build/cmake/android.toolchain.cmake \
+  -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-29 -DANDROID_STL=c++_static
+cmake --build build-android
+```
+
+Unity's Android SDK has a usable CMake (`SDK/cmake/3.22.1/bin`, with Ninja).
+To run the tools on a headset: `adb push` them to `/data/local/tmp/dm` and run
+with `LD_LIBRARY_PATH=.` (dm_probe links libdmcore.so).
+
+### macOS firewall
+
+With the macOS firewall on, a freshly built, unsigned `dm` cannot accept
+connections from other machines (connections are reset; discovery replies
+are not received). Allow it in System Settings → Network → Firewall →
+Options, or run clients on the same machine.
+
 ## Run
 
 ```bash
@@ -60,5 +89,6 @@ DM_ABR_SAMPLE=path/to/datasets/GDA/series ./build/dm_tests   # plus ABR import
 
 ## Status
 
-Step 2 of the plan: core, `dm` and the C API are working on macOS.
-Not yet built or tested on Windows, Linux, Android or iOS.
+Step 2 of the plan: core, `dm` and the C API work on macOS and on Android
+arm64 (Quest 3: unit tests pass; `dm` serves over Wi-Fi; discovery works).
+Not yet built on Windows (needs MSVC), Linux or iOS.
