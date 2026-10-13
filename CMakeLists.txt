@@ -31,6 +31,11 @@ FetchContent_MakeAvailable(zstd)
 
 find_package(Threads REQUIRED)
 
+if(WIN32)
+  # Keep windows.h from defining min/max macros and pulling in the world.
+  add_compile_definitions(NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS)
+endif()
+
 set(DM_SOURCES
   src/codec.cpp
   src/wire.cpp
