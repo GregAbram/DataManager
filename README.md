@@ -86,6 +86,16 @@ connections from other machines (connections are reset; discovery replies
 are not received). Allow it in System Settings → Network → Firewall →
 Options, or run clients on the same machine.
 
+The firewall tracks programs by code signature, so an unsigned build loses
+that permission when it is rebuilt. Configure with a signing identity and
+every build is signed after linking, keeping the permission:
+
+```bash
+cmake -S . -B build -DDM_CODESIGN_IDENTITY="Apple Development: you@example.com (ID)"
+```
+
+(`security find-identity -v -p codesigning` lists usable identities.)
+
 ## Run
 
 ```bash
