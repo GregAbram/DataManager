@@ -54,6 +54,31 @@ Unity's Android SDK has a usable CMake (`SDK/cmake/3.22.1/bin`, with Ninja).
 To run the tools on a headset: `adb push` them to `/data/local/tmp/dm` and run
 with `LD_LIBRARY_PATH=.` (dm_probe links libdmcore.so).
 
+### Windows
+
+Visual Studio 2022 Build Tools (Desktop development with C++) provides MSVC,
+CMake and Ninja. From a "x64 Native Tools" prompt (or after `vcvars64.bat`):
+
+```bat
+cmake -S . -B build-win -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo
+cmake --build build-win
+```
+
+Produces `dmcore.dll` (what the Unity Editor on Windows loads), `dm.exe`,
+`dm_probe.exe` and `dm_tests.exe`.
+
+### Firewalls
+
+Windows Defender Firewall blocks inbound connections to `dm.exe` until it is
+allowed (discovery broadcasts still go out, so clients see it but time out
+connecting). From an administrator PowerShell:
+
+```powershell
+New-NetFirewallRule -DisplayName "DataManager" -Direction Inbound -Action Allow -Profile Private -Program "C:\path\to\build-win\dm.exe"
+```
+
+The network must be set to Private for that rule to apply.
+
 ### macOS firewall
 
 With the macOS firewall on, a freshly built, unsigned `dm` cannot accept
@@ -89,6 +114,7 @@ DM_ABR_SAMPLE=path/to/datasets/GDA/series ./build/dm_tests   # plus ABR import
 
 ## Status
 
-Step 2 of the plan: core, `dm` and the C API work on macOS and on Android
-arm64 (Quest 3: unit tests pass; `dm` serves over Wi-Fi; discovery works).
-Not yet built on Windows (needs MSVC), Linux or iOS.
+Step 2 of the plan: core, `dm` and the C API build and pass the unit and
+end-to-end tests on macOS, Windows (MSVC) and Android arm64 (Quest 3:
+unit tests pass, `dm` serves over Wi-Fi, discovery works both ways). Not yet
+built on Linux or iOS.
