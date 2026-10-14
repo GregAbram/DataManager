@@ -142,7 +142,14 @@ Socket Socket::listen_tcp(const std::string& host, uint16_t port) {
     socket_t s = ::socket(AF_INET, SOCK_STREAM, 0);
     if (s == invalid()) throw NetError("socket: " + last_error());
     int one = 1;
+#ifdef _WIN32
+    // On Windows SO_REUSEADDR lets a second process bind a port already in
+    // use; exclusive use makes a second DataManager fail instead.
+    setsockopt(s, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, reinterpret_cast<const char*>(&one), sizeof one);
+#else
+    // Allows a quick restart while old connections are in TIME_WAIT.
     setsockopt(s, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&one), sizeof one);
+#endif
     sockaddr_in a{};
     a.sin_family = AF_INET;
     a.sin_port = htons(port);
