@@ -212,6 +212,20 @@ namespace IVLab.ABREngine
         }
 
         /// <summary>
+        /// Writes the current state to the DataManager project as `State/abr`,
+        /// so every client of the project (and its recording) gets it.
+        /// </summary>
+        public bool PublishState()
+        {
+            JObject current;
+            lock (_stateLock)
+            {
+                current = previouslyLoadedState;
+            }
+            return current != null && (DataSource?.PublishState(current.ToString()) ?? false);
+        }
+
+        /// <summary>
         /// Delegate callback that is called whenever the ABRState is updated.
         /// This is useful for applications that build on ABR and need to know
         /// when the state has been updated.

@@ -120,5 +120,35 @@ public class ABRDMTests
         yield return WaitFor(() => Math.Abs(src.CurrentTime - 0.25) < 1e-9, 20, "Test/pv at t=0.25");
         Assert.Greater(qpoints("Contour1"), 0, "Contour1 back at t=0.25");
         Assert.Greater(qpoints("isolines"), 0, "isolines back at t=0.25");
+
+        // 8. State and VisAssets through the DataManager (SPEC.md 5.8): no state
+        // loaded locally and the state's colormap VisAsset removed from the media
+        // folder; both are written as untimed items and arrive with the data.
+        const string Uuid = "48b0572c-034d-11eb-b837-005056bae6d8";
+        string vaDir = Path.Combine(root, "media/visassets", Uuid);
+        ABREngine.Instance.ClearState();
+        if (Directory.Exists(vaDir)) Directory.Delete(vaDir, true);
+        ABREngine.Instance.SetDataSource(new ABRConfig.DataManagerOptions
+        {
+            store = Path.Combine(root, "statestore"), project = "GDA/series", rate = 20,
+        });
+        src = ABREngine.Instance.DataSource;
+        yield return WaitFor(() => src.Client.IsConnected && RawPoints("contour") > 0, 20, "statestore data");
+        Assert.AreEqual(0, Linked("contour"), "no state yet");
+        int stored = 0;
+        src.Client.PutStored += (id, ok, why) => { Assert.IsTrue(ok, why); stored++; };
+        src.Client.Put("VisAsset/" + Uuid, "{\"uuid\":\"" + Uuid + "\"}",
+                       DataManager.DMBundle.PackDirectory(Path.Combine(root, "visasset-src", Uuid)));
+        src.Client.Put("State/abr", "{}", File.ReadAllBytes(Path.Combine(root, "state.json")));
+        yield return WaitFor(() => stored == 2 && Linked("contour") > 0, 20, "state and VisAsset applied");
+        Assert.IsTrue(File.Exists(Path.Combine(vaDir, "artifact.json")), "VisAsset unpacked into the media folder");
+        Assert.IsTrue(ABREngine.Instance.VisAssets.TryGetVisAsset(new Guid(Uuid), out IVisAsset _), "VisAsset loaded");
+        Assert.Greater(Linked("lines"), 0, "state from the DataManager linked to its data");
+
+        // Seeking does not re-apply the state: it is untimed and unchanged.
+        var stateBefore = ABREngine.Instance.State;
+        ABREngine.Instance.SetCurrentTime(0.5f);
+        yield return WaitFor(() => Math.Abs(src.CurrentTime - 0.5) < 1e-9, 20, "seek with state");
+        Assert.AreSame(stateBefore, ABREngine.Instance.State, "state not reloaded by a seek");
     }
 }

@@ -34,8 +34,10 @@ namespace IVLab.ABREngine
     ///
     /// Data paths are the DataManager project plus the item key, so project
     /// `GDA/series` and key `KeyData/contour` become `GDA/series/KeyData/contour`.
-    /// Only KeyData items are used; colormaps and the rest of an item's
-    /// appearance come from the ABR state.
+    /// KeyData items become RawDatasets. The ABR state travels as the untimed
+    /// item `State/abr`, and the VisAssets it uses as `VisAsset/<uuid>` file
+    /// bundles, which are unpacked into the media folder's VisAsset directory
+    /// (SPEC.md 5.8, 6.4). Colormap items (PVLink's) are ignored.
     /// </summary>
     public class DMDataSource : IDisposable
     {
@@ -50,6 +52,9 @@ namespace IVLab.ABREngine
 
         private DMBatch _pendingBatch;
         private Task<List<Built>> _pendingBuild;
+        private string _pendingState;               // State/abr in the pending batch, if any
+        private List<Guid> _pendingVisAssets;       // VisAssets written for the pending batch
+        private string _appliedState;               // last state applied (or published) from here
 
         private struct Built
         {
@@ -152,12 +157,43 @@ namespace IVLab.ABREngine
         private void OnBatch(DMBatch b)
         {
             var items = new List<DMItem>();
+            var visAssets = new List<DMItem>();
+            _pendingState = null;
             foreach (var it in b.Items.Values)
+            {
                 if (it.Type == "KeyData" && it.Data != null) items.Add(it);
+                else if (it.Type == "VisAsset" && it.Files != null) visAssets.Add(it);
+                else if (it.Type == "State" && it.Text != null) _pendingState = it.Text;
+            }
             string project = Client.Project ?? "";
+            string visAssetDir = Path.Combine(ABREngine.Instance.MediaPath, ABRConfig.Consts.VisAssetFolder);
+            var written = new List<Guid>();
+            _pendingVisAssets = written;
             _pendingBatch = b;
             _pendingBuild = Task.Run(() =>
             {
+                // VisAssets first: the state loaded below refers to them.
+                foreach (var va in visAssets)
+                {
+                    try
+                    {
+                        if (!Guid.TryParse(va.Name, out Guid uuid)) throw new FormatException("not a VisAsset uuid");
+                        string dir = Path.Combine(visAssetDir, va.Name);
+                        foreach (var f in va.Files)
+                        {
+                            string path = Path.GetFullPath(Path.Combine(dir, f.Key));
+                            if (!path.StartsWith(Path.GetFullPath(dir))) continue;   // no escaping the folder
+                            Directory.CreateDirectory(Path.GetDirectoryName(path));
+                            File.WriteAllBytes(path, f.Value);
+                        }
+                        lock (written) written.Add(uuid);
+                    }
+                    catch (Exception e)
+                    {
+                        Debug.LogWarning($"[ABR DataManager] {va.Key}: {e.Message}");
+                    }
+                }
+
                 var built = new List<Built>();
                 foreach (var it in items)
                 {
@@ -210,13 +246,43 @@ namespace IVLab.ABREngine
                 foreach (var di in ABREngine.Instance.GetDataImpressions(path))
                     di.RenderHints.DataChanged = true;
 
+            // VisAssets already in use are reloaded from their new files.
+            foreach (var uuid in _pendingVisAssets ?? new List<Guid>())
+                if (ABREngine.Instance.VisAssets.TryGetVisAsset(uuid, out IVisAsset _))
+                    ABREngine.Instance.VisAssets.LoadVisAsset(uuid, true);
+
+            bool stateRemoved = b.Removed.Contains("State/abr");
+            if (stateRemoved)
+            {
+                _appliedState = null;
+                ABREngine.Instance.ClearState();
+            }
+            if (_pendingState != null && _pendingState != _appliedState)
+            {
+                // After the data, so impressions link to it directly.
+                _appliedState = _pendingState;
+                ABREngine.Instance.LoadState<TextStateFileLoader>(_pendingState);
+            }
             // Impressions created before their data arrived have no KeyData yet:
             // re-apply the state so they pick it up.
-            if (newData && ABREngine.Instance.State != null) ABREngine.Instance.ReapplyState();
-            else if (changed.Count > 0) ABREngine.Instance.Render();
+            else if (newData && ABREngine.Instance.State != null) ABREngine.Instance.ReapplyState();
+            else if (changed.Count > 0 || (_pendingVisAssets?.Count ?? 0) > 0) ABREngine.Instance.Render();
+            _pendingState = null;
+            _pendingVisAssets = null;
 
             CurrentTime = b.Time;
             Client.Ack(b);
+        }
+
+        /// <summary>
+        /// Writes `stateJson` as the project's ABR state (`State/abr`), for every
+        /// client of the project. Returns false if not connected.
+        /// </summary>
+        public bool PublishState(string stateJson)
+        {
+            if (Client == null || stateJson == null) return false;
+            _appliedState = stateJson;   // do not re-apply our own state when it comes back
+            return Client.Put("State/abr", "{}", System.Text.Encoding.UTF8.GetBytes(stateJson)) != 0;
         }
 
         /// <summary>
