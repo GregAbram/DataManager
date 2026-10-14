@@ -34,6 +34,7 @@ from pathlib import Path
 from threading import Lock
 
 from .notifier import MessageTarget, NotifierMessage, notifier
+from . import dm_publisher
 from .visasset_manager import download_visasset
 
 logger = logging.getLogger('django.server')
@@ -102,6 +103,9 @@ class State():
         self.undo_stack = []
         self.redo_stack = []
 
+        # Publish state changes to a DataManager, if configured ([DataManager])
+        dm_publisher.start_from_settings(settings)
+
     # Validate the pending state, back it up, populate the undo stack, etc.
     # Returns a string of any validation errors
     def validate_and_backup(self):
@@ -132,6 +136,7 @@ class State():
 
             # Tell any connected clients that we've updated the state
             notifier.notify(NotifierMessage(MessageTarget.State))
+            dm_publisher.publish(self._state)
 
             return ''
         except jsonschema.ValidationError as e:
@@ -304,6 +309,7 @@ class State():
 
         # Tell any connected clients that we've updated the state
         notifier.notify(NotifierMessage(MessageTarget.State))
+        dm_publisher.publish(self._state)
 
         return ''
 
@@ -327,6 +333,7 @@ class State():
 
         # Tell any connected clients that we've updated the state
         notifier.notify(NotifierMessage(MessageTarget.State))
+        dm_publisher.publish(self._state)
 
         return ''
 
