@@ -123,7 +123,8 @@ namespace IVLab.ABREngine
 
             // Get the raw dataset
             RawDataset dataset;
-            if (ABREngine.Instance.Data.TryGetRawDataset(keyData.Path, out dataset))
+            // keyData is null for an impression whose data has not arrived yet
+            if (keyData != null && ABREngine.Instance.Data.TryGetRawDataset(keyData.Path, out dataset))
             {
                 return dataset.HasScalarArray(varName);
             }
@@ -186,7 +187,8 @@ namespace IVLab.ABREngine
 
             // Get the raw dataset
             RawDataset dataset;
-            if (ABREngine.Instance.Data.TryGetRawDataset(keyData.Path, out dataset))
+            // keyData is null for an impression whose data has not arrived yet
+            if (keyData != null && ABREngine.Instance.Data.TryGetRawDataset(keyData.Path, out dataset))
             {
                 return dataset.HasVectorArray(varName);
             }

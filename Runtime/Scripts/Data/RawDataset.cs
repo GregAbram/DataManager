@@ -137,10 +137,6 @@ namespace IVLab.ABREngine
         [SerializeField]
         public Vector3Int dimensions;
 
-        int currentIndex = -1;
-
-        public bool isRemote;
-
         /// <summary>
         /// Header that contains metadata for a particular RawDataset
         /// </summary>
@@ -159,11 +155,6 @@ namespace IVLab.ABREngine
 
             public float[] scalarMaxes;
             public float[] scalarMins;
-            public float[] timesteps;
-            public string[] timestepFiles;
-            public bool isTimeVarying;
-            public float minTime;
-            public float maxTime;
 
         }
 
@@ -342,106 +333,6 @@ namespace IVLab.ABREngine
             }
         }
 
-
-        // This one is used when we are loading a dataset from the file system.
-        // The path is relative to the media data folder.
-        public static JsonHeader LoadHeaderLocal(string name)
-        {
-            string dataDir = Path.Combine(ABREngine.Instance.Config.abr_root, ABREngine.Instance.Config.mediaPath, ABRConfig.Consts.DatasetFolder);
-
-            string[] parts = name.Split('/');
-
-            for (int i = 0; i < parts.Length - 1; i++)
-                dataDir = Path.Combine(dataDir, parts[i]);
-
-            string dataName = parts[parts.Length - 1];
-            string jsonPath = Path.Combine(dataDir, dataName) + ".json";
-            
-            if (! File.Exists(jsonPath))
-                return null;
-            
-            JsonHeader hdr = LoadHeaderString(File.ReadAllText(jsonPath));
-
-            string[] binFiles = Directory.GetFiles(dataDir, dataName + "-*.tstep");
-            if (binFiles.Length > 0)
-            {
-                //binFiles = Directory.GetFiles(dataDir, dataName + "-*.tstep");                
-                List<Tuple<double, string>> tupleList = new List<Tuple<double, string>>();
-
-                for (int i = 0; i < binFiles.Length; i++)
-                {
-                    string binFile = binFiles[i];
-                    string fname = Path.GetFileNameWithoutExtension(binFile);
-
-                    if (fname.Length > 1)
-                    {
-                        string timestring = RSplit(fname, "-", 1)[1];
-                        var c = Regex.Matches(timestring, @"\d?[\.\d?]*");
-
-                        if (c.Count > 0)
-                        {
-                            double t = Convert.ToDouble(timestring);
-                            tupleList.Add(Tuple.Create(t, binFile));
-                        }
-                    }
-                }
-
-                List<Tuple<double, string>> sortedList = tupleList.OrderBy(o => o.Item1).ToList();
-
-                hdr.timestepFiles = new string[sortedList.Count];
-                hdr.timesteps = new float[sortedList.Count];
-
-                for (int i = 0; i < sortedList.Count; i++)
-                {
-                    hdr.timesteps[i] = (float)sortedList[i].Item1;
-                    hdr.timestepFiles[i] = sortedList[i].Item2;
-                }
-
-
-                hdr.isTimeVarying = true;
-                hdr.minTime = hdr.timesteps[0];
-                hdr.maxTime = hdr.timesteps[hdr.timesteps.Length - 1];
-
-                ABREngine.Instance.UpdateTimeRange(hdr.minTime, hdr.maxTime);
-            }
-            else
-            {
-                hdr.timestepFiles = new string[1];
-                hdr.timesteps = new float[1];
-                hdr.timestepFiles[0] = jsonPath;
-                hdr.timesteps[0] = 0.0f;
-                hdr.isTimeVarying = false;
-            }
-
-            return hdr; 
-        }
-
-
-        public static JsonHeader LoadHeaderRemote(string name)
-        {
-            ABRConfig config = ABREngine.Instance.Config;
-            foreach (ABRConfig.RemoteDataSource remote in config.remotes)
-            {  
-#if false
-                try
-                {
-                    MyStream ms = new MyStream(remote.host, remote.port);
-                    ms.SendString("get header:" + name);
-                    string rply = ms.ReadString();
-                    if (rply == "yes")
-                    {
-                        string json = ms.ReadString();
-                        return LoadHeaderString(json);
-                    }
-                }
-                catch(Exception e)
-                {
-                    Debug.Log(e.ToString());
-                }
-#endif
-            }
-            return null;
-        }
         public static JsonHeader LoadHeaderString(string bytes)
         {
             try {
@@ -469,52 +360,28 @@ namespace IVLab.ABREngine
             LoadByteData(bytes);
         } 
 
-        public bool UpdateTimestep()
+        /// <summary>
+        /// A dataset with no points and the same topology, array names and
+        /// ranges as `like`: what an item looks like while it is absent from
+        /// the stream (impressions using it draw nothing).
+        /// </summary>
+        public static RawDataset Empty(RawDataset like)
         {
-            float currentTime = ABREngine.Instance.GetCurrentTime();
-
-            int ti = 0;
-            for (ti = 0; ti < (info.timestepFiles.Length - 1); ti++)  
+            var src = like.info;
+            var jh = new JsonHeader
             {
-                if (info.timesteps[ti+1] > currentTime)
-                    break;
-            }
-
-            if (ti == currentIndex)
-                return false;
-
-            currentIndex = ti;
-
-            string dataPath = info.timestepFiles[currentIndex];
-            JsonHeader hdr = null;
-            byte[] bytes = null;
-
-            if (isRemote)
-            {
-#if false
-                foreach (ABRConfig.RemoteDataSource remote in ABREngine.Instance.Config.remotes)
-                {
-                    MyStream ms = new(remote.host, remote.port);
-                    ms.SendString("get data:" + dataPath);
-                    string rply = ms.ReadString();
-                    if (rply == "yes")
-                    {
-                        
-                        hdr = LoadHeaderString(ms.ReadString());
-                        bytes = ms.ReadBytes();
-                    }
-                }
-#endif
-            }
-            else
-            {
-                string jsonFile = Path.Combine(ABREngine.Instance.Config.mediaPath, dataPath);
-                string binFile = Path.ChangeExtension(jsonFile, "bin");
-                hdr = LoadHeaderString(File.ReadAllText(jsonFile));
-                bytes = File.ReadAllBytes(binFile);
-            }
-            LoadByteData(hdr, bytes);
-            return true;
+                meshTopology = src.meshTopology,
+                num_points = 0,
+                num_cells = 0,
+                num_cell_indices = 0,
+                scalarArrayNames = src.scalarArrayNames ?? new string[0],
+                vectorArrayNames = src.vectorArrayNames ?? new string[0],
+                scalarMins = src.scalarMins ?? new float[0],
+                scalarMaxes = src.scalarMaxes ?? new float[0],
+                bounds = src.bounds,
+                dimensions = new int[] { 0, 0, 0 },
+            };
+            return new RawDataset(jh, new byte[0]);
         }
 
         private void LoadByteData(byte[] bytes)

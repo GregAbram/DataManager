@@ -192,12 +192,24 @@ namespace IVLab.ABREngine
         /// <summary>
         /// System-wide manager for Data (the geometry and variables that make up the visualization)
         /// </summary>
-        public DataManager Data { get; private set; }
+        public DataStore Data { get; private set; }
 
         /// <summary>
-        /// A listener for data connections (e.g., Send2ABR from ParaView)
+        /// Where data comes from: a DataManager (see <see cref="ABRConfig.dataManager"/>).
+        /// Null if none is configured.
         /// </summary>
-        public SocketDataListener DataListener { get; private set; }
+        public DMDataSource DataSource { get; private set; }
+
+        /// <summary>
+        /// Starts (or replaces) the data source from `options`, e.g. once the
+        /// user has chosen a DataManager.
+        /// </summary>
+        public void SetDataSource(ABRConfig.DataManagerOptions options)
+        {
+            DataSource?.Dispose();
+            Config.dataManager = options;
+            DataSource = DMDataSource.Start(Config);
+        }
 
         /// <summary>
         /// Delegate callback that is called whenever the ABRState is updated.
@@ -279,63 +291,32 @@ namespace IVLab.ABREngine
         /// </summary>
         internal static readonly HttpClient httpClient = new HttpClient();
 
-        public float currentTime = -1f;
-        public float scaleTime = 0.0f;
-
-        float minTime = -1, maxTime = -1;
-
-        public void GetTimeRange(out float tMin, out float tMax)
+        /// <summary>
+        /// Shows the data at `fraction` (0..1) of the way through the
+        /// DataManager project's time range.
+        /// </summary>
+        public void SetScaleTime(float fraction)
         {
-            tMin = minTime;
-            tMax = maxTime;
+            var c = DataSource?.Client;
+            if (c == null) return;
+            var st = c.State;
+            c.Seek(st.MinTime + fraction * (st.MaxTime - st.MinTime));
         }
 
-        public void UpdateTimeRange(float tMin, float tMax)
+        public float GetScaleTime()
         {
-            if (minTime == -1 || tMin < minTime) minTime = tMin;
-            if (maxTime == -1 || tMax > maxTime) maxTime = tMax;
+            var c = DataSource?.Client;
+            if (c == null) return 0f;
+            var st = c.State;
+            return st.MaxTime > st.MinTime ? (float)((DataSource.CurrentTime - st.MinTime) / (st.MaxTime - st.MinTime)) : 0f;
         }
 
-        public void SetScaleTime(float v)
-        {
+        /// <summary>Shows the data at time `t` (the DataManager's playback position).</summary>
+        public void SetCurrentTime(float t) => DataSource?.Client?.Seek(t);
 
-            scaleTime = v;
-            SetCurrentTime(minTime + v * (maxTime - minTime));
-        }
-
-        public float GetScaleTime() { return scaleTime; }
-
-        public void SetCurrentTime(float t)
-        {       
-            currentTime = t;
-            bool somethingHasChanged = false;
-
-            foreach (var impression in GetAllDataImpressions())
-            {                
-                IKeyData ikd = impression.GetKeyData();
-                if (ikd != null)
-                {
-                    RawDataset rawdataset;
-                    if (Data.TryGetRawDataset(ikd.Path, out rawdataset))
-                    {
-                        if (rawdataset.info.isTimeVarying && rawdataset.UpdateTimestep())
-                        {
-                            somethingHasChanged = true;
-                            impression.RenderHints.DataChanged = true;
-                        }
-                    }
-                }
-            }
-
-            if (somethingHasChanged)
-                Render();
-        }
-
-        public float GetCurrentTime()
-        {
-            return currentTime;
-        }
-
+        /// <summary>Time of the data currently shown.</summary>
+        public float GetCurrentTime() => (float)(DataSource?.CurrentTime ?? 0.0);
+        
         protected override void Awake()
         {
             if (! Config)
@@ -364,17 +345,24 @@ namespace IVLab.ABREngine
             try
             {
                 VisAssets = new VisAssetManager(Path.Combine(MediaPath, ABRConfig.Consts.VisAssetFolder));
-                Data = new DataManager(Path.Combine(MediaPath, ABRConfig.Consts.DatasetFolder));
-                if (Config.dataListenerPort != 0)
-                {
-                    DataListener = new SocketDataListener(Config.dataListenerPort);
-                    DataListener.StartServer();
-                }
             }
             catch (Exception e)
             {
                 Debug.LogError(e);
             }
+
+            // Separately, so a VisAsset problem cannot leave ABR without data.
+            Data = new DataStore();
+            try
+            {
+                DataSource = DMDataSource.Start(Config);
+            }
+            catch (Exception e)
+            {
+                Debug.LogError("Unable to start the DataManager data source");
+                Debug.LogError(e);
+            }
+
 
             // Fetch the state from the either the server, if its a url, or from a local file if has  a 
             // .json  extension
@@ -456,10 +444,16 @@ namespace IVLab.ABREngine
             }
         }
 
+        void Update()
+        {
+            DataSource?.Update();
+        }
+
         void OnDisable()
         {
             _notifier?.Stop();
-            DataListener?.StopServer();
+            DataSource?.Dispose();
+            DataSource = null;
         }
 
         /// <summary>
@@ -512,7 +506,7 @@ namespace IVLab.ABREngine
         /// </summary>
         public List<IDataImpression> GetDataImpressions(string keyDataPath)
         {
-            return GetDataImpressions(di => { return di.GetKeyData().Path == keyDataPath; });
+            return GetDataImpressions(di => { return di.GetKeyData()?.Path == keyDataPath; });
         }
 
         /// <summary>
@@ -1220,6 +1214,45 @@ namespace IVLab.ABREngine
 #endif
         }
 
+
+        /// <summary>
+        /// Applies the current state again from scratch. Used when data that
+        /// the state names arrives after the state was loaded, so impressions
+        /// created without it pick it up.
+        /// </summary>
+        public void ReapplyState()
+        {
+            JObject current;
+            lock (_stateLock)
+            {
+                current = previouslyLoadedState;
+            }
+            if (current == null) return;
+            lock (_stateUpdatingLock)
+            {
+                stateUpdating = true;
+            }
+            try
+            {
+                JObject applied = stateParser.LoadState<TextStateFileLoader>(current.ToString(), null);
+                lock (_stateLock)
+                {
+                    previouslyLoadedState = applied ?? current;
+                }
+                Render();
+            }
+            catch (Exception e)
+            {
+                Debug.LogError(e);
+            }
+            finally
+            {
+                lock (_stateUpdatingLock)
+                {
+                    stateUpdating = false;
+                }
+            }
+        }
 
         /// <summary>
         /// Save a state from the ABR Unity scene back to a particular JSON destination.

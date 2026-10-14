@@ -5,7 +5,8 @@
         "IVLab.Utilities.Runtime",
         "IVLab.OBJImport",
         "JsonDiffPatchDotNet",
-        "Unity.TextMeshPro"
+        "Unity.TextMeshPro",
+        "DataManager.Runtime"
     ],
     "includePlatforms": [],
     "excludePlatforms": [],

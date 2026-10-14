@@ -369,7 +369,8 @@ namespace IVLab.ABREngine
                         // Assign scalar variables
                         if (colorVariableArray != null)
                         {
-                            scalar[0] = colorVariableArray[index];
+                            // Per-point arrays are indexed by point, not by position in the cell list
+                            scalar[0] = colorVariableArray[pointIndex];
                         }
 
                         // Calculate a 3D basis for the point.
@@ -659,17 +660,19 @@ namespace IVLab.ABREngine
                 for (int index = indexOffset, j = 0; index < indexEnd; index++, j++)
                 {
                     Vector4 scalar = Vector4.zero;
+                    // Per-point arrays are indexed by point, not by position in the cell list
+                    int pointIndex = dataset.indexArray[index];
 
                     // Pack scalars
                     // INDEX 0: Color variable
                     if (colorVariableArray != null)
                     {
-                        scalar[0] = colorVariableArray[index];
+                        scalar[0] = colorVariableArray[pointIndex];
                     }
                     // INDEX 1: Ribbon variable
                     if (ribbonVariableArray != null)
                     {
-                        scalar[1] = ribbonVariableArray[index];
+                        scalar[1] = ribbonVariableArray[pointIndex];
                     }
 
                     int indexTopFront = j * 4 + 0;

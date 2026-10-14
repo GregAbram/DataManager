@@ -226,16 +226,9 @@ namespace IVLab.ABREngine
                         }
                     }
 
-                    foreach (var rawData in rawDataToLoad)
-                    {
-                        // See if we already have the Raw Dataset; if not then load it
-                        RawDataset existing;
-                        if (!ABREngine.Instance.Data.TryGetRawDataset(rawData, out existing))
-                        {
-                            // Try to load and import the dataset if not found
-                            ABREngine.Instance.Data.LoadData(rawData);
-                        }
-                    }
+                    // Key data is not loaded here: it arrives from the DataManager
+                    // (DMDataSource). Impressions whose data has not arrived yet
+                    // pick it up when it does (ABREngine.ReapplyState).
 
                     // Make the data impression; should only match one type
                     Type impressionType = impressionTypes[foundIndex];

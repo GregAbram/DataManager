@@ -1,4 +1,4 @@
-﻿/* DataManager.cs
+﻿/* DataStore.cs
  *
  * Copyright (c) 2021 University of Minnesota
  * Authors: Bridger Herman <herma582@umn.edu>, Seth Johnson <sethalanjohnson@gmail.com>
@@ -87,10 +87,8 @@ namespace IVLab.ABREngine
     /// }
     /// </code>
     /// </example>
-    public class DataManager
+    public class DataStore
     {
-        private string appDataPath;
-
         // Dictionary of Key Data DataPath -> raw datasets that contain the
         // actual data (these are BIG)
         //
@@ -118,27 +116,7 @@ namespace IVLab.ABREngine
             }
         }
 
-        private List<IDataLoader> dataLoaders = new List<IDataLoader>();
-
-        public DataManager(string datasetPath)
-        {
-            this.appDataPath = datasetPath;
-            Directory.CreateDirectory(this.appDataPath);
-
-            // Determine which loaders are available to use
-            // First, look in `Media` folder
-            dataLoaders.Add(new MediaDataLoader());
-
-            // Then, look in any `Resources` folder
-            dataLoaders.Add(new ResourcesDataLoader());
-
-            // Afterwards, if we're connected to a data server, look there...
-            if (ABREngine.Instance.Config.dataServerUrl?.Length > 0)
-            {
-                Debug.Log("Allowing loading of datasets from " + ABREngine.Instance.Config.dataServerUrl);
-                dataLoaders.Add(new HttpDataLoader());
-            }
-        }
+        public DataStore() { }
 
         /// <summary>
         /// Attempt to get a RawDataset at a particular data path.
@@ -178,115 +156,35 @@ namespace IVLab.ABREngine
         }
 
         /// <summary>
-        /// Load a raw dataset into a RawDataset object by its data path and
-        /// return the rawdataset after it has been successfully imported.
+        /// Puts a new version of the data at `dataPath` in place (SPEC.md 9 in
+        /// the DataManager repository). Unlike unloading and re-importing, the
+        /// Dataset, its other KeyData and its variables stay, so data
+        /// impressions keep their references; variable ranges widen to include
+        /// the new data. Returns true if `dataPath` was not known before.
         /// </summary>
-        /// <param name="dataPath">Data path to load. If loading from the media
-        /// directory, you can use the relative path inside that folder (but
-        /// exclude the .bin/.json extension)</param>
-        /// <typeparam name="T">Any <see cref="IDataLoader"/> type</typeparam>
-        /// <example>
-        /// If you're working with a pre-existing dataset (i.e., one that already
-        /// exists in ABR raw data format in your media folder), you can use <see
-        /// cref="DataManager.LoadRawDataset"/> to obtain a <see cref="RawDataset"/>.
-        /// <code>
-        /// // Load from a .bin/.json file pair in the datasets folder in the
-        /// // media directory. Most of the time when you're fetching an existing
-        /// // dataset, this is what you'll want to do. Just make sure the
-        /// // dataset actually exists in the media folder!
-        /// RawDataset ds1 = ABREngine.Instance.Data.LoadRawDataset&lt;MediaDataLoader&gt;("Test/Test/KeyData/Example");
-        ///
-        /// // You can also load an ABR raw dataset from a web resource. This requires setting up an ABR data server.
-        /// RawDataset ds2 = ABREngine.Instance.Data.LoadRawDataset&lt;HttpDataLoader&gt;("Test/Test/KeyData/Example");
-        /// </code>
-        /// </example>
-        /// <returns>
-        /// Returns the actual <see cref="RawDataset"/> if the dataset was found, `null` if not found.
-        /// </returns>
-        [Obsolete("It is recommended to use `LoadData` or `LoadRawDataset` instead of this method.")]
-        public RawDataset LoadRawDataset<T>(string dataPath)
-        where T : IDataLoader, new()
+        public bool ReplaceRawDataset(string dataPath, RawDataset rawDataset)
         {
-            RawDataset ds = (new T()).LoadData(dataPath);
-            // Only import if there are actual data present
-            if (ds != null)
+            rawDataset.dataPath = dataPath;
+            string datasetPath = DataPath.GetDatasetPath(dataPath);
+            if (!rawDatasets.ContainsKey(dataPath) || !TryGetDataset(datasetPath, out Dataset dataset)
+                || !dataset.TryGetKeyData(dataPath, out IKeyData _))
             {
-                ImportRawDataset(dataPath, ds);
-                return ds;
+                ImportRawDataset(dataPath, rawDataset);
+                return true;
             }
-            else
-            {
-                Debug.LogError("Unable to load Raw Dataset " + dataPath);
-                return null;
-            }
+            rawDatasets[dataPath] = rawDataset;
+            ImportVariables(dataPath, rawDataset, dataset);
+            return false;
         }
 
         /// <summary>
-        /// Load a raw dataset into a RawDataset object by its data path and
-        /// return the rawdataset after it has been successfully imported.
+        /// Marks the data at `dataPath` absent: impressions using it draw
+        /// nothing, but keep their references for when it comes back.
         /// </summary>
-        /// <param name="dataPath">Data path to load. If loading from the media
-        /// directory, you can use the relative path inside that folder (but
-        /// exclude the .bin/.json extension)</param>
-        /// <example>
-        /// If you're working with a pre-existing dataset (i.e., one that already
-        /// exists in ABR raw data format in your media folder), you can use <see
-        /// cref="DataManager.LoadRawDataset"/> to obtain a <see cref="RawDataset"/>.
-        /// <code>
-        /// // Load from a .bin/.json file pair in the datasets folder in the
-        /// // media directory. Most of the time when you're fetching an existing
-        /// // dataset, this is what you'll want to do. Just make sure the
-        /// // dataset actually exists in the media folder!
-        /// // Or, load from a Resources directory in Unity.
-        /// // You can also load an ABR raw dataset from a web resource. This requires setting up an ABR data server.
-        /// RawDataset ds1 = ABREngine.Instance.Data.LoadRawDataset("Test/Test/KeyData/Example");
-        /// </code>
-        /// </example>
-        /// <returns>
-        /// Returns the actual <see cref="RawDataset"/> if the dataset was found, `null` if not found.
-        /// </returns>
-        public RawDataset LoadRawDataset(string dataPath)
+        public void SetRawDatasetAbsent(string dataPath)
         {
-            foreach (IDataLoader loader in dataLoaders)
-            {
-                try
-                {
-                    RawDataset ds = loader.LoadData(dataPath);
-                    ds.dataPath = dataPath;
-                    
-                    if (ds != null)
-                    {
-                       // Debug.Log($"Dataset `{dataPath} loaded from " + loader.GetType().Name);
-                        return ds;
-                    }
-                    else
-                        throw new Exception();
-                }
-                catch
-                {
-                    Debug.LogWarning($"XXX Dataset `{dataPath}` not found in " + loader.GetType().Name);
-                }
-            }
-            Debug.LogWarning($"Dataset `{dataPath}` not found in any data loader");
-            return null;
-        }
-
-        /// <summary>
-        /// Attempt to load the data described in `dataPath` from any available
-        /// resource, including a Resources folder, the <see
-        /// cref="media-folder.md"/>, or a HTTP web resource.
-        /// </summary>
-        /// <param name="dataPath">Data path to load. If loading from the media
-        /// directory, you can use the relative path inside that folder (but
-        /// exclude the .bin/.json extension)</param>
-        /// <returns>
-        /// Returns the <see cref="KeyData"/> object if the dataset was found, `null` if not found.
-        /// </returns>
-        public KeyData LoadData(string dataPath)
-        {
-            RawDataset ds = LoadRawDataset(dataPath);
-            KeyData kd = ImportRawDataset(dataPath, ds);
-            return kd;
+            if (rawDatasets.TryGetValue(dataPath, out RawDataset current))
+                rawDatasets[dataPath] = RawDataset.Empty(current);
         }
 
         /// <summary>
@@ -346,6 +244,7 @@ namespace IVLab.ABREngine
                 }
 
                 datasets[datasetPath] = dataset;
+                importing.dataPath = dataPath;
                 rawDatasets[dataPath] = importing;
 
                 ImportVariables(dataPath, importing, dataset);
@@ -367,66 +266,6 @@ namespace IVLab.ABREngine
             }
 
             return null;
-        }
-
-        /// <summary>
-        /// Save a copy of a RawDataset into the media folder.
-        /// </summary>
-        public void CacheRawDataset(string dataPath, RawDataset rds)
-        {
-            Tuple<string, byte[]> dataPair = rds.ToFilePair();
-            CacheRawDataset("dataset", dataPath, dataPair.Item1, dataPair.Item2);
-        }
-
-        /// <summary>
-        /// Save a copy of the RawDataset described by `json` and `data` to the
-        /// media folder.
-        /// </summary>
-        public void CacheRawDataset(string tag, string dataPath, in string json, in byte[] data)
-        {
-            Debug.Log("Saving " + dataPath + " to " + this.appDataPath);
-
-            FileInfo jsonFile = GetRawDatasetMetadataFile(tag, dataPath);
-
-            if (!jsonFile.Directory.Exists)
-            {
-                Directory.CreateDirectory(jsonFile.DirectoryName);
-            }
-
-            using (StreamWriter file = new StreamWriter(jsonFile.FullName, false))
-            {
-                file.Write(json);
-            }
-
-
-            if (data.Length > 0)
-            {
-                FileInfo binFile = new FileInfo(Path.Combine(this.appDataPath, dataPath + ".bin"));
-                FileStream fs = File.Create(binFile.FullName);
-                fs.Write(data, 0, data.Length);
-                fs.Close();
-            }
-            
-        }
-
-        private FileInfo GetRawDatasetMetadataFile(string tag, string dataPath)
-        {
-            string extension = "crap!";
-
-            if (tag == "timestep")
-            {
-                extension = ".tstep";
-            }
-            else
-            {
-                extension = ".json";
-            }
-
-                return new System.IO.FileInfo(System.IO.Path.Combine(this.appDataPath, dataPath + extension));
-        }
-        private FileInfo GetRawDatasetBinaryFile(string dataPath)
-        {
-            return new System.IO.FileInfo(System.IO.Path.Combine(this.appDataPath, dataPath + ".bin"));
         }
 
         // Import all the variables from a particular dataset with the path

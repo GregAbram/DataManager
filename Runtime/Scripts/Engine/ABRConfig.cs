@@ -74,11 +74,29 @@ namespace IVLab.ABREngine
             public float z;
         };
 
+        /// <summary>
+        /// Where ABR gets its data: a DataManager (see SPEC.md in the
+        /// DataManager repository). With `store` set, a local store is played
+        /// in-process; otherwise ABR connects to `host`, or with `discovery`
+        /// on, to the one DataManager announcing on the LAN.
+        /// </summary>
         [System.Serializable]
-        public class RemoteDataSource
+        public class DataManagerOptions
         {
-            public string host;
-            public int port;
+            [Tooltip("DataManager host. Empty: use discovery (if on) or the local store.")]
+            public string host = "";
+            public int port = 9010;
+            [Tooltip("Project to show, e.g. `GDA/series`. Empty: the DataManager's default.")]
+            public string project = "";
+            [Tooltip("Play this local store in-process instead of connecting (relative paths are relative to ABR_ROOT).")]
+            public string store = "";
+            [Tooltip("Ask for compressed data (worth it on Wi-Fi; not for a DataManager on this machine).")]
+            public bool compress = false;
+            [Tooltip("With no host or store: connect to the one DataManager announcing on the LAN.")]
+            public bool discovery = false;
+            public int discoveryPort = 9011;
+            [Tooltip("Playback rate for a local store, timesteps per second.")]
+            public double rate = 5;
         };
 
         [System.Serializable]
@@ -93,8 +111,7 @@ namespace IVLab.ABREngine
             public jvector defaultColor;
             public jvector hiliteColor;
             public jvector nanColor;
-            public int dataListenerPort;
-            public RemoteDataSource[] remotes;
+            public DataManagerOptions dataManager;
         };
 
         [Header("Common Configuration Options (hover for more info)")]
@@ -160,24 +177,9 @@ namespace IVLab.ABREngine
         [Tooltip("Server to load VisAssets from (e.g. `http://192.168.137.1:8000/media/visassets`")]
         public string visAssetServerUrl;
 
-        /// <summary>
-        ///     What server to obtain data from, if any. If none provided,
-        ///     ABR will assume that everything is in Unity's persistentData
-        ///     path. If server is provided and resource doesn't exist in
-        ///     persistentData, it will be downloaded. Default: null
-        /// </summary>
-        [Tooltip("Server to load VisAssets from (e.g. `http://192.168.137.1:8001/api`")]
-        public string dataServerUrl;
-
-        /// <summary>
-        ///     Port to listen for data on, if any. Useful if, for instance, you want to
-        ///     have a live connection to ParaView that pushes data into ABR. Default:
-        ///     null
-        /// </summary>
-        [Tooltip("Port to listen for data connections (e.g. from ParaView on). A port `0` is assumed to mean no connection.")]
-        public int dataListenerPort = 1900;
-
-        public RemoteDataSource[] remotes;
+        [Header("Data")]
+        [Tooltip("DataManager connection (see SPEC.md in the DataManager repository)")]
+        public DataManagerOptions dataManager = new DataManagerOptions();
 
         public double scale;
         public Vector3 center;
@@ -236,8 +238,7 @@ namespace IVLab.ABREngine
             defaultNanLine = null;
 
             visAssetServerUrl = "";
-            dataServerUrl = "";
-            dataListenerPort = 0;
+            dataManager = new DataManagerOptions();
 
             overrideGroupToDataMatrices = new List<GroupToDataMatrixOverrideFields>();
         }
@@ -379,7 +380,6 @@ namespace IVLab.ABREngine
                 cfg.defaultColor = new jvector() { x = defaultColor.r, y = defaultColor.g, z = defaultColor.b };
                 cfg.hiliteColor = new jvector() { x = hiliteColor.r, y = hiliteColor.g, z = hiliteColor.b };
                 cfg.nanColor = new jvector() { x = defaultNanColor.r, y = defaultNanColor.g, z = defaultNanColor.b };   
-                cfg.dataListenerPort = dataListenerPort;
 
                 JsonConvert.PopulateObject(json, cfg);
                 Debug.Log("Using external configuration file: " + cfgFile);
@@ -393,8 +393,6 @@ namespace IVLab.ABREngine
                 defaultColor = new Color(cfg.defaultColor.x, cfg.defaultColor.y, cfg.defaultColor.z)    ;
                 hiliteColor = new Color(cfg.hiliteColor.x, cfg.hiliteColor.y, cfg.hiliteColor.z);
                 defaultNanColor = new Color(cfg.nanColor.x, cfg.nanColor.y, cfg.nanColor.z);
-                dataListenerPort = cfg.dataListenerPort;
-                remotes = cfg.remotes;
 
                 if (mediaPath.StartsWith("ABR_ROOT"))
                     mediaPath = abr_root + mediaPath.Substring(8);
@@ -405,7 +403,12 @@ namespace IVLab.ABREngine
                 if (!System.IO.Path.IsPathRooted(mediaPath))
                 {
                     mediaPath = Path.Combine(abr_root, mediaPath);
-                }            
+                }
+
+                if (cfg.dataManager != null)
+                {
+                    dataManager = cfg.dataManager;
+                }
             }
             catch (Exception e)
             {
