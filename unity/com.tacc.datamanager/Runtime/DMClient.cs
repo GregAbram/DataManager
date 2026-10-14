@@ -80,8 +80,11 @@ namespace DataManager
         // ------------------------------------------------------------- creation
 
         /// <summary>Connects to a DataManager; reconnects automatically.</summary>
+        /// <param name="decodeKeyData">false: KeyData items keep their raw meta/data
+        /// (DMItem.Data) for clients with their own decoder, such as ABR.</param>
         public static DMClient Connect(string host, int port = 9010, string project = "", string peerName = "",
-                                       string token = "", bool compress = false, bool controlOnly = false)
+                                       string token = "", bool compress = false, bool controlOnly = false,
+                                       bool decodeKeyData = true)
         {
             CheckLayout();
             uint flags = (compress ? DMNative.WantCompression : 0) | (controlOnly ? DMNative.ControlOnly : 0);
@@ -89,18 +92,19 @@ namespace DataManager
                                         string.IsNullOrEmpty(peerName) ? SystemInfo.deviceName : peerName,
                                         token ?? "", flags);
             if (h == IntPtr.Zero) throw new ArgumentException("dm_connect failed");
-            return new DMClient(h);
+            return new DMClient(h, decodeKeyData);
         }
 
         /// <summary>Plays a project from a local store, in-process, no network.</summary>
-        public static DMClient OpenStore(string storePath, string project, double rate = 5)
+        public static DMClient OpenStore(string storePath, string project, double rate = 5,
+                                         bool decodeKeyData = true)
         {
             CheckLayout();
             var err = new byte[512];
             var h = DMNative.dm_open_store(storePath, project ?? "", rate, err, (UIntPtr)err.Length);
             if (h == IntPtr.Zero)
                 throw new InvalidOperationException("dm_open_store: " + Encoding.UTF8.GetString(err).TrimEnd('\0'));
-            return new DMClient(h);
+            return new DMClient(h, decodeKeyData);
         }
 
         /// <summary>Listens for DataManager announcements (blocks for timeoutMs).</summary>
@@ -131,9 +135,12 @@ namespace DataManager
                     $"DataManager: dm_event is {native} bytes natively but {managed} in C#; the plugin and bindings disagree");
         }
 
-        private DMClient(IntPtr handle)
+        private readonly bool _decodeKeyData;
+
+        private DMClient(IntPtr handle, bool decodeKeyData)
         {
             _handle = handle;
+            _decodeKeyData = decodeKeyData;
             _running = true;
             _thread = new Thread(PollLoop) { IsBackground = true, Name = "DataManager poll" };
             _thread.Start();
@@ -352,9 +359,10 @@ namespace DataManager
             return item;
         }
 
-        private static void Decode(DMItem item)
+        private void Decode(DMItem item)
         {
             if (item.Data == null) return;
+            if (item.Type == "KeyData" && !_decodeKeyData) return;
             try
             {
                 switch (item.Type)
