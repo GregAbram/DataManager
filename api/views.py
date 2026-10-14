@@ -21,7 +21,7 @@ import numpy as np
 from django.shortcuts import redirect
 from django.views.decorators.csrf import csrf_exempt
 from django.http import HttpResponse, JsonResponse
-from glob import glob
+from glob import glob, escape as glob_escape
 import logging
 
 logger = logging.getLogger('django.server')
@@ -224,22 +224,22 @@ def histogram_binfile(metadata, binfile, variable_index, common_bins):
 
     return np.histogram(data, bins=common_bins)
 
-def histogram_timesteps(keydata_path, variable_index, common_bins):
+def histogram_timesteps(keydata_path, variable_label, common_bins):
+    """Counts summed over every timestep (<Name>-<t>.tstep/.bin) of a key data.
 
-    metadata_paths = glob(keydata_path[:-5] + '*.tstep')
-
-    timestep_histograms = []
-    for metadata_path in metadata_paths:
-
+    Each timestep is looked up by variable name, since timesteps need not list
+    their arrays in the same order; DataManager 'absent' entries are skipped."""
+    counts = np.zeros(len(common_bins) - 1)
+    stem = keydata_path[:-len('.json')]
+    for metadata_path in glob(glob_escape(stem) + '-*.tstep'):
         with open(metadata_path) as metadata_file:
             metadata = json.load(metadata_file)
-            timestep_histograms = histogram_binfile(metadata, metadata_path[:-6] + '.bin', variable_index, common_bins)
-    
-    histogram = timestep_histograms[0]
-    for timestep_histogram in timestep_histograms[1:]:
-        histogram = histogram + timestep_histogram[0]
-
-    return histogram
+        names = metadata.get('scalarArrayNames', [])
+        if metadata.get('dm_absent') or variable_label not in names:
+            continue
+        counts += histogram_binfile(metadata, metadata_path[:-len('.tstep')] + '.bin',
+                                    names.index(variable_label), common_bins)[0]
+    return counts
 
 # Get the histogram for any cached data living on this server
 
@@ -265,7 +265,7 @@ def get_histogram(request, org_name, dataset_name, key_data_name, variable_label
             hist = histogram_binfile(metadata, binfile_path, variable_index, common_bins)[0]
         else:
             logger.info("timesteps!  " + ' '.join(metadata_path))
-            hist = histogram_timesteps(metadata_path, variable_index, common_bins)
+            hist = histogram_timesteps(metadata_path, variable_label, common_bins)
 
         hist_list = hist.tolist()
         bin_bound_list = common_bins.tolist()
