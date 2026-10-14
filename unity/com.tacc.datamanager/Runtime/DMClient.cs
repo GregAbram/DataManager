@@ -60,6 +60,8 @@ namespace DataManager
         public event Action<DMPlaybackState> PlaybackStateChanged;
         public event Action<DMBatch> BatchReady;
         public event Action<string[]> ProjectListReceived;
+        /// <summary>Result of Put/RemoveUntimed: request id, stored, reason if refused.</summary>
+        public event Action<ulong, bool, string> PutStored;
 
         public DMPlaybackState State { get; private set; }
         public bool IsConnected { get; private set; }
@@ -205,6 +207,23 @@ namespace DataManager
         public void SelectProject(string project) => Native(h => DMNative.dm_select_project(h, project));
         public void ListProjects() => Native(DMNative.dm_list_projects);
 
+        /// <summary>Writes the current version of an untimed item (SPEC.md 5.8),
+        /// e.g. "State/abr". Returns a request id matched by <see cref="PutStored"/>,
+        /// or 0 if not connected.</summary>
+        public ulong Put(string key, string metaJson, byte[] data)
+        {
+            var meta = Encoding.UTF8.GetBytes(string.IsNullOrEmpty(metaJson) ? "{}" : metaJson);
+            data = data ?? new byte[0];
+            lock (_nativeLock)
+                return _handle == IntPtr.Zero ? 0 : DMNative.dm_put(_handle, key, meta, (uint)meta.Length, data, (ulong)data.LongLength);
+        }
+
+        public ulong RemoveUntimed(string key)
+        {
+            lock (_nativeLock)
+                return _handle == IntPtr.Zero ? 0 : DMNative.dm_remove_untimed(_handle, key);
+        }
+
         private void Native(Func<IntPtr, int> f)
         {
             lock (_nativeLock)
@@ -325,6 +344,12 @@ namespace DataManager
                     Post(new BatchDelivery { Client = this, Batch = b }.Deliver);
                     break;
                 }
+                case DMNative.EvPutStored:
+                {
+                    ulong id = ev.batch_id; bool ok = ev.code == 0; string msg = DMNative.Str(ev.message);
+                    Post(() => PutStored?.Invoke(id, ok, msg));
+                    break;
+                }
                 case DMNative.EvProjectList:
                 {
                     var names = new string[ev.count];
@@ -386,6 +411,13 @@ namespace DataManager
                         break;
                     case "Visibility":
                         item.Visible = item.Data.Length > 0 && item.Data[0] != 0;
+                        break;
+                    case "State":
+                        item.Text = Encoding.UTF8.GetString(item.Data);
+                        break;
+                    case "VisAsset":
+                        item.Files = DMBundle.Unpack(item.Data);
+                        item.Data = null;
                         break;
                 }
             }

@@ -25,6 +25,8 @@ namespace DataManager
         public DMColormap Colormap;     // Type == "Colormap"
         public Bounds? Bounds;          // Type == "Bounds"
         public bool? Visible;           // Type == "Visibility"
+        public string Text;             // Type == "State": the state document (UTF-8 JSON)
+        public Dictionary<string, byte[]> Files;   // Type == "VisAsset": relative path -> contents
         public string DecodeError;      // set if decoding failed
     }
 
@@ -124,6 +126,51 @@ namespace DataManager
                 kd.Vectors[name] = a;
             }
             return kd;
+        }
+    }
+
+    /// <summary>VisAsset file bundles (SPEC.md 6.4).</summary>
+    public static class DMBundle
+    {
+        public static Dictionary<string, byte[]> Unpack(byte[] d)
+        {
+            var files = new Dictionary<string, byte[]>();
+            int o = 0;
+            uint n = BitConverter.ToUInt32(d, o); o += 4;
+            for (uint i = 0; i < n; i++)
+            {
+                int len = (int)BitConverter.ToUInt32(d, o); o += 4;
+                string path = Encoding.UTF8.GetString(d, o, len); o += len;
+                long size = (long)BitConverter.ToUInt64(d, o); o += 8;
+                var bytes = new byte[size];
+                Buffer.BlockCopy(d, o, bytes, 0, (int)size);
+                o += (int)size;
+                files[path] = bytes;
+            }
+            return files;
+        }
+
+        public static byte[] Pack(IDictionary<string, byte[]> files)
+        {
+            var ms = new System.IO.MemoryStream();
+            var w = new System.IO.BinaryWriter(ms);
+            w.Write((uint)files.Count);
+            foreach (var kv in files)
+            {
+                var p = Encoding.UTF8.GetBytes(kv.Key);
+                w.Write((uint)p.Length); w.Write(p);
+                w.Write((ulong)kv.Value.Length); w.Write(kv.Value);
+            }
+            return ms.ToArray();
+        }
+
+        /// <summary>Bundles a directory (e.g. a VisAsset folder).</summary>
+        public static byte[] PackDirectory(string dir)
+        {
+            var files = new SortedDictionary<string, byte[]>(StringComparer.Ordinal);
+            foreach (var f in System.IO.Directory.GetFiles(dir, "*", System.IO.SearchOption.AllDirectories))
+                files[f.Substring(dir.Length).TrimStart('/', '\\').Replace('\\', '/')] = System.IO.File.ReadAllBytes(f);
+            return Pack(files);
         }
     }
 

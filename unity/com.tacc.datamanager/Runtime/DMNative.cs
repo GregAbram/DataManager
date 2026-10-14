@@ -14,7 +14,7 @@ namespace DataManager
 
         public const int EvNone = 0, EvConnected = 1, EvDisconnected = 2, EvRejected = 3, EvError = 4,
                          EvPlaybackState = 5, EvBatchBegin = 6, EvManifest = 7, EvItem = 8,
-                         EvBatchEnd = 9, EvProjectList = 10;
+                         EvBatchEnd = 9, EvProjectList = 10, EvPutStored = 11;
 
         public const uint WantCompression = 1, ControlOnly = 2;
 
@@ -74,6 +74,10 @@ namespace DataManager
         [DllImport(Lib)] public static extern int dm_follow_live(IntPtr c, int follow);
         [DllImport(Lib)] public static extern int dm_select_project(IntPtr c, [MarshalAs(UnmanagedType.LPUTF8Str)] string project);
         [DllImport(Lib)] public static extern int dm_list_projects(IntPtr c);
+        [DllImport(Lib)]
+        public static extern ulong dm_put(IntPtr c, [MarshalAs(UnmanagedType.LPUTF8Str)] string key,
+                                          byte[] meta, uint metaLength, byte[] data, ulong dataLength);
+        [DllImport(Lib)] public static extern ulong dm_remove_untimed(IntPtr c, [MarshalAs(UnmanagedType.LPUTF8Str)] string key);
         [DllImport(Lib)] public static extern void dm_close(IntPtr c);
         [DllImport(Lib)] public static extern int dm_discover(ushort port, int timeoutMs, byte[] buf, UIntPtr bufLen);
 
