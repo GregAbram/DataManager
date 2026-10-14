@@ -53,6 +53,8 @@ enum MsgType : uint16_t {
     kSrcBatchBegin = 10, kSrcItem = 11, kSrcRemove = 12, kSrcBatchEnd = 13,
     kBatchStored = 14,
 
+    kPut = 15, kRemoveUntimed = 16, kPutStored = 17,
+
     kBatchBegin = 20, kManifest = 21, kItem = 22, kBatchEnd = 23, kBatchAck = 24,
 
     kPlay = 30, kPause = 31, kSeek = 32, kStep = 33, kSetRate = 34,

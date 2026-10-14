@@ -78,10 +78,18 @@ public:
     size_t commit_batch();
     void abort_batch();
 
+    // ---- untimed items (SPEC.md 5.8, 7.5a); no writer lock needed ----
+    // Returns false (with err set) if refused; *changed says whether a new
+    // version was recorded.
+    bool put_untimed(const std::string& key, const std::string& meta, const uint8_t* data, size_t n,
+                     bool* changed, std::string* err);
+    bool remove_untimed(const std::string& key, bool* changed, std::string* err);
+
 private:
     ProjectStore() = default;
     void load_index();
-    void scan_files(std::map<std::string, std::vector<Entry>>& out, bool& had_static) const;
+    void scan_files(std::map<std::string, std::vector<Entry>>& out, std::map<std::string, Entry>& untimed,
+                    bool& had_static) const;
     void normalize_for_writing();
     static void insert_entry(std::map<std::string, std::vector<Entry>>& tl, const std::string& key,
                       const Entry& e);
@@ -96,6 +104,7 @@ private:
 
     mutable std::shared_mutex mu_;   // guards timelines_/times_ and file replacement
     std::map<std::string, std::vector<Entry>> timelines_;
+    std::map<std::string, Entry> untimed_;
     std::set<double> times_;
 
     // writer state

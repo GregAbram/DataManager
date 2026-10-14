@@ -42,10 +42,12 @@ public:
     // Decodes one DM→client frame into events.
     void handle_frame(Frame& f);
     void push(std::unique_ptr<Event> e);
+    uint64_t next_request_id() { return ++request_id_; }
 
 private:
     std::mutex qmu_;
     std::deque<std::unique_ptr<Event>> queue_;
+    std::atomic<uint64_t> request_id_{0};
 };
 
 class RemoteClient : public ClientCore {

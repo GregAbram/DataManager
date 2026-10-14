@@ -1,6 +1,6 @@
 # DataManager Specification
 
-Status: **draft 0.5** (2026-10-13). Protocol version 1.0, store format version 1.
+Status: **draft 0.6** (2026-10-13). Protocol version 1.0, store format version 1.
 
 This document defines the DataManager (DM): a data library and playback
 server shared by PVLink and ABR. It replaces PVLink's
@@ -68,9 +68,16 @@ entry it does not exist.
 Different items have independent timelines. For example, A may have entries at
 times a, c, e while B has entries at b, d.
 
+**Untimed item.** An item with no timeline: it has one current version (the
+latest written wins, no history) and is part of every snapshot, whatever the
+time. Used for things that describe the whole project rather than a moment in
+it: the ABR state and the VisAssets it uses (section 6). A key is either timed
+or untimed, never both. Untimed items are written with `PUT` (5.8), not in
+source batches.
+
 **Snapshot.** The set of `(key, version)` in effect at time *t*, over all items
-of a project. A snapshot is complete: anything not in it does not exist at
-*t*.
+of a project, timed items at *t* plus every untimed item. A snapshot is
+complete: anything not in it does not exist at *t*.
 
 **Batch.** The unit of transfer and display. A batch carries one snapshot,
 plus the data for the versions the receiver does not already hold. A client
@@ -109,7 +116,7 @@ Every message is a 16-byte header plus a payload:
 
 ```
 u32  magic          'DMGR' = bytes 44 4D 47 52
-u16  type           message type, table in 5.8
+u16  type           message type, table in 5.9
 u16  flags          bit 0: payload is zstd-compressed (5.0.1)
                     bit 1: payload was 4-byte shuffled before compression
                     bits 2-15: reserved, must be 0
@@ -341,7 +348,27 @@ outside its network (for example a phone on cellular), use a VPN such as
 Tailscale or WireGuard, which also provides a stable address to configure.
 Discovery (5.6) does not work across such links; configure the address.
 
-### 5.8 Message type summary
+### 5.8 Untimed items
+
+Any connection (source, client or control) may write the untimed items of the
+project it is attached to. Writing does not need the project's writer lock
+(7.6): the DM applies writes one at a time, in arrival order, and the last
+write of a key wins.
+
+```
+PUT             (type 15)   u64 request_id, string key, u32 meta_length, meta,
+                            u64 data_length, data
+REMOVE_UNTIMED  (type 16)   u64 request_id, string key
+PUT_STORED      (type 17)   u64 request_id, u16 status, string reason (if status != 0)
+```
+
+`status` 0 means stored (or unchanged: an identical version is a no-op);
+1 means refused, for example a key that already has timed entries, an invalid
+key, or a connection with no project. Like any other change, a stored write
+makes the DM send each client of the project a new batch at the current time,
+with the changed item.
+
+### 5.9 Message type summary
 
 | Type | Name | Direction |
 |---|---|---|
@@ -353,6 +380,7 @@ Discovery (5.6) does not work across such links; configure the address.
 | 10–14 | source batch messages | source ↔ DM |
 | 20–24 | client batch messages | DM ↔ client |
 | 30–38 | playback control | client/control → DM |
+| 15–17 | untimed items: `PUT`, `REMOVE_UNTIMED` → DM; `PUT_STORED` → peer (5.8) | any role |
 | 40–41 | playback state | DM → client/control |
 | 50–99 | reserved: management/stats (section 11) | |
 | 1000+ | reserved: experimental | |
@@ -368,10 +396,13 @@ Types listed here are the ones receivers are expected to understand.
 | `Colormap` | 0 | `{}` | PVLink colormap payload (layout below) |
 | `Bounds` | 0 | `{}` | f32×6 `[xmin, xmax, ymin, ymax, zmin, zmax]`. Key `Bounds/domain` |
 | `Visibility` | 0 | `{}` | u8 visible. Key `Visibility/<KeyData name>` |
+| `VisAsset` | 0 | `{"uuid": ..., "type": ...}` (untimed) | File bundle (6.4). Key `VisAsset/<uuid>` |
+| `State` | 1 | `{}` (untimed) | UTF-8 JSON. Key `State/abr`: the ABR state |
 
 `KeyData` is the only geometry type. Both PVLink and ABR clients read it; ABR
 clients ignore `Colormap` items and the `colorBy` hint, because their
-appearance comes from abr_server.
+appearance comes from the ABR state (`State/abr`) and its VisAssets. PVLink
+clients ignore `State` and `VisAsset` items.
 
 Priority 0 items are sent before priority 1 items in each batch (5.3), because
 other items depend on them.
@@ -448,7 +479,22 @@ f32[num_samples × 3]   RGB per sample, 0..1
 
 The key is `Colormap/<variable name>`.
 
-### 6.4 Mapping from the current protocols
+### 6.4 `VisAsset` data
+
+A VisAsset is a directory of files (`artifact.json`, textures, meshes). The
+item's data bundles them:
+
+```
+u32 file_count
+file_count × { string relative_path ('/'-separated), u64 size, u8[size] bytes }
+```
+
+Clients unpack a bundle into their VisAsset folder
+(`<media>/visassets/<uuid>/` for ABR) and load it from there. `VisAsset`
+items are untimed: written once per project, they make a recording playable
+with no other source of VisAssets.
+
+### 6.5 Mapping from the current protocols
 
 PVLink: `PROJECT` → the handshake's project; `TIME` → `BATCH_BEGIN.time`;
 `UPDATE` → `BATCH_END`; `MESH` → `KeyData` (triangles, one scalar array,
@@ -553,12 +599,26 @@ missing or damaged, the core rebuilds it from the `.tstep` files, computing
 hashes for files that lack `dm_hash`. This also makes any existing ABR media
 directory usable as a store.
 
+### 7.5a Untimed items
+
+The current version of an untimed key is stored as `<key>.u.json` (meta, with
+`dm_hash`) and `<key>.u.bin` (data), replaced in place by each write. Their
+`timeline.log` lines carry `"untimed": true` and no `t`:
+
+```json
+{"untimed": true, "key": "State/abr", "hash": "5c...02", "file": "State/abr.u"}
+{"untimed": true, "key": "VisAsset/0a1b...", "absent": true, "file": "VisAsset/0a1b....u"}
+```
+
+The last line for a key wins. Removing a key deletes its files.
+
 ### 7.6 Locking
 
 A project has at most one writer: a connected source, or the GUI editing it.
 The writer holds `.dm/lock`, an OS-level exclusive file lock, with
 `{"holder": "...", "host": "...", "pid": ...}` written inside for diagnostics.
-A second writer is refused (`REJECT` code 2 for sources). Readers (serving,
+A second writer is refused (`REJECT` code 2 for sources). Untimed writes (5.8)
+do not take this lock. Readers (serving,
 playback) need no lock; they read only entries listed in `timeline.log`, and
 writers append to the log only after the files are complete.
 
@@ -572,7 +632,7 @@ writers append to the log only after the files are complete.
 - **PVLink `datamanager.py` recordings** (`<project>/timesteps/NNNNNN/...`):
   converted by an import tool. Each timestep directory's `time.bin` gives the
   time; each payload file becomes an `ITEM` of the matching type, with PVLink
-  `MESH` payloads converted to `KeyData` (6.4).
+  `MESH` payloads converted to `KeyData` (6.5).
 
 ## 8. Hashing
 
@@ -718,3 +778,7 @@ Reviewed and accepted 2026-10-13.
 12. **Normals are the vector array named `Normals`**, not a separate field.
 13. **`HELLO` carries a token field from 1.0**, ignored until authentication
     is added (5.7).
+14. **Untimed items for state and VisAssets** (3, 5.8, 6.4): latest version
+    wins, no history; written by any connection with `PUT`, without the
+    writer lock; a key is timed or untimed, never both. ABR state and
+    VisAssets travel with the project, so recordings play anywhere.

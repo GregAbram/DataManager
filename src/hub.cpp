@@ -10,6 +10,43 @@
 
 namespace dm {
 
+// ================================================================ untimed items
+
+// PUT / REMOVE_UNTIMED from any connection (SPEC.md 5.8). Replies PUT_STORED.
+static void handle_untimed(Hub& hub, ServedProject* p, Sink& sink, Frame& f, const std::string& peer) {
+    Reader r(f.payload);
+    uint64_t id = r.u64();
+    std::string key = r.str();
+    bool ok = false, changed = false;
+    std::string err;
+    if (!p) {
+        err = "no project attached";
+    } else {
+        try {
+            if (f.type == kPut) {
+                uint32_t ml = r.u32();
+                std::string meta(reinterpret_cast<const char*>(r.take(ml)), ml);
+                uint64_t dl = r.u64();
+                const uint8_t* d = r.take(size_t(dl));
+                ok = p->store()->put_untimed(key, meta, d, size_t(dl), &changed, &err);
+            } else {
+                ok = p->store()->remove_untimed(key, &changed, &err);
+            }
+        } catch (const std::exception& e) {
+            err = e.what();
+        }
+    }
+    Writer w;
+    w.u64(id);
+    w.u16(ok ? 0 : 1);
+    if (!ok) w.str(err);
+    sink.send(kPutStored, 0, w.buf);
+    if (!ok) hub.log("untimed " + key + " from " + peer + " refused: " + err);
+    else hub.log(std::string(f.type == kPut ? "put " : "removed ") + key + " from " + peer +
+                 (changed ? "" : " (unchanged)"), true);
+    if (changed) p->data_committed();
+}
+
 // ================================================================ ClientSession
 
 ClientSession::ClientSession(Hub& hub, std::shared_ptr<Sink> sink, const Hello& hello,
@@ -241,6 +278,8 @@ void ClientSession::on_frame(Frame& f) {
         break;
     }
     case kPing: sink_->send(kPong, 0, f.payload); break;
+    case kPut:
+    case kRemoveUntimed: handle_untimed(hub_, p.get(), *sink_, f, peer_); break;
     default: break;   // unknown types are ignored (SPEC.md 5.1)
     }
 }
@@ -535,6 +574,8 @@ void SourceSession::on_frame(Frame& f) {
             break;
         }
         case kPing: sink_->send(kPong, 0, f.payload); break;
+        case kPut:
+        case kRemoveUntimed: handle_untimed(hub_, project_.get(), *sink_, f, peer_); break;
         default: break;
         }
     } catch (const StoreError& e) {
@@ -644,7 +685,9 @@ std::shared_ptr<ClientSession> Hub::accept_client(std::shared_ptr<Sink> sink, co
     std::shared_ptr<ServedProject> p;
     if (!name.empty()) {
         try {
-            p = project(name, false);
+            // A control connection may create a project, e.g. abr_server
+            // publishing state before any data has been written.
+            p = project(name, h.role == kRoleControl && !h.project.empty());
         } catch (const std::exception& e) {
             rej = {kRejectNoProject, e.what()};
             return nullptr;

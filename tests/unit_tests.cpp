@@ -1,4 +1,5 @@
 // Unit tests for the core: codec, naming, store. No framework; exits non-zero on failure.
+#include <algorithm>
 #include <cmath>
 #include <cstdlib>
 #include <cstdio>
@@ -154,6 +155,67 @@ static void test_store() {
     fs::remove_all(root);
 }
 
+static void test_untimed() {
+    fs::path root = temp_dir("untimed");
+    auto ps = ProjectStore::open(root, "Org/U", true);
+    CHECK(ps->try_lock_writer("test"));
+    Bytes d = {1, 2, 3};
+    ps->begin_batch(0.0);
+    ps->stage_item("KeyData/a", meta_for("v", 0, 1), d.data(), d.size());
+    ps->commit_batch();
+    ps->begin_batch(5.0);
+    ps->stage_item("KeyData/a", meta_for("v", 0, 2), d.data(), d.size());
+    ps->commit_batch();
+
+    bool changed = false;
+    std::string err;
+    std::string state = R"({"version":"0.2.0"})";
+    CHECK(ps->put_untimed("State/abr", "{}", reinterpret_cast<const uint8_t*>(state.data()), state.size(), &changed, &err));
+    CHECK(changed);
+    CHECK(ps->put_untimed("State/abr", "{}", reinterpret_cast<const uint8_t*>(state.data()), state.size(), &changed, &err));
+    CHECK(!changed);                                            // identical: no-op
+    CHECK(!ps->put_untimed("KeyData/a", "{}", d.data(), d.size(), &changed, &err));   // timed key
+    ps->begin_batch(6.0);
+    bool threw = false;
+    try { ps->stage_item("State/abr", "{}", d.data(), d.size()); } catch (const StoreError&) { threw = true; }
+    CHECK(threw);                                               // untimed key in a batch
+    ps->abort_batch();
+
+    for (double t : {-1.0, 0.0, 5.0}) {                        // in every snapshot
+        auto snap = ps->snapshot(t);
+        CHECK(std::any_of(snap.begin(), snap.end(), [](const SnapshotItem& i) { return i.key == "State/abr"; }));
+    }
+    CHECK(ps->times() == std::vector<double>({0.0, 5.0}));     // untimed items add no times
+    std::string meta;
+    Bytes data;
+    auto snap = ps->snapshot(0);
+    auto it = std::find_if(snap.begin(), snap.end(), [](const SnapshotItem& i) { return i.key == "State/abr"; });
+    ps->read_item(it->key, it->entry, meta, data);
+    CHECK(std::string(data.begin(), data.end()) == state);
+
+    std::string state2 = R"({"version":"0.2.1"})";
+    CHECK(ps->put_untimed("State/abr", "{}", reinterpret_cast<const uint8_t*>(state2.data()), state2.size(), &changed, &err) && changed);
+    Hash128 latest = item_hash("{}", reinterpret_cast<const uint8_t*>(state2.data()), state2.size());
+    ps->unlock_writer();
+
+    auto re = ProjectStore::open(root, "Org/U", false);         // from timeline.log: last write wins
+    auto rs = re->snapshot(0);
+    auto ri = std::find_if(rs.begin(), rs.end(), [](const SnapshotItem& i) { return i.key == "State/abr"; });
+    CHECK(ri != rs.end() && ri->entry.hash == latest);
+    fs::remove(root / "Org/U/.dm/timeline.log");
+    auto sc = ProjectStore::open(root, "Org/U", false);         // rebuilt by scanning
+    auto ss = sc->snapshot(0);
+    CHECK(std::count_if(ss.begin(), ss.end(), [&](const SnapshotItem& i) { return i.key == "State/abr" && i.entry.hash == latest; }) == 1);
+    CHECK(std::none_of(ss.begin(), ss.end(), [](const SnapshotItem& i) { return i.key.find(".u") != std::string::npos; }));
+
+    auto w = ProjectStore::open(root, "Org/U", false);
+    CHECK(w->remove_untimed("State/abr", &changed, &err) && changed);
+    auto ws = w->snapshot(0);
+    CHECK(std::none_of(ws.begin(), ws.end(), [](const SnapshotItem& i) { return i.key == "State/abr"; }));
+    CHECK(!fs::exists(root / "Org/U/State/abr.u.json"));
+    fs::remove_all(root);
+}
+
 // Imports a copy of ABR media data if the sample exists on this machine.
 static void test_abr_import(const char* sample) {
     if (!sample || !fs::exists(sample)) {
@@ -200,6 +262,7 @@ int main(int argc, char** argv) {
     test_codec();
     test_names();
     test_store();
+    test_untimed();
     // Optional: an ABR media project to import, e.g. .../datasets/GDA/series
     test_abr_import(argc > 1 ? argv[1] : std::getenv("DM_ABR_SAMPLE"));
     if (failures) {

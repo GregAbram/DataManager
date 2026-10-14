@@ -53,7 +53,8 @@ def _log(msg):
 MAGIC = 0x52474D44
 HELLO, WELCOME, REJECT, ERROR, PING, PONG = 1, 2, 3, 4, 5, 6
 SRC_BATCH_BEGIN, SRC_ITEM, SRC_REMOVE, SRC_BATCH_END, BATCH_STORED = 10, 11, 12, 13, 14
-ROLE_SOURCE = 1
+PUT, REMOVE_UNTIMED, PUT_STORED = 15, 16, 17
+ROLE_SOURCE, ROLE_CLIENT, ROLE_CONTROL = 1, 2, 3
 DEFAULT_PORT = 9010
 
 
@@ -67,7 +68,7 @@ def _str(s):
 
 
 class DMSource:
-    """A source connection to a DataManager.
+    """A connection to a DataManager that writes a project.
 
         src = DMSource('127.0.0.1', 9010, 'Org/Project', peer_name='ParaView')
         src.begin(time)
@@ -75,14 +76,24 @@ class DMSource:
         src.remove('KeyData/old')
         src.end()            # waits until the DataManager has stored the batch
         src.close()
+
+    Untimed items (SPEC.md 5.8: the ABR state, VisAssets) can be written by
+    any connection; a control connection does not take the project's writer
+    lock, so it can write them while ParaView streams data:
+
+        ctl = DMSource(host, port, 'Org/Project', role=ROLE_CONTROL)
+        ctl.put('State/abr', {}, state_json.encode())
+        ctl.put('VisAsset/' + uuid, {'uuid': uuid}, bundle_dir(path))
     """
 
-    def __init__(self, host, port, project, peer_name='DMLink', token='', timeout=10.0):
+    def __init__(self, host, port, project, peer_name='DMLink', token='', timeout=10.0,
+                 role=ROLE_SOURCE):
         self.sock = socket.create_connection((host, port), timeout=timeout)
         self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         self.sock.settimeout(None)
         self.seq = 0
-        hello = (struct.pack('<HHBI', 1, 0, ROLE_SOURCE, 0) + _str(peer_name) + _str(project)
+        self.request_id = 0
+        hello = (struct.pack('<HHBI', 1, 0, role, 0) + _str(peer_name) + _str(project)
                  + _str(token))
         self._send(HELLO, hello)
         mtype, payload = self._recv()
@@ -149,11 +160,68 @@ class DMSource:
                 print('DMLink: DataManager error %d: %s' % (code, self._read_str(payload, 2)[0]),
                       file=sys.stderr, flush=True)
 
+    def put(self, key, meta, data):
+        """Writes the current version of an untimed item; waits until stored."""
+        if isinstance(meta, dict):
+            meta = json.dumps(meta, separators=(',', ':'))
+        mb = meta.encode('utf-8')
+        data = bytes(data)
+        self.request_id += 1
+        self._send(PUT, struct.pack('<Q', self.request_id) + _str(key) + struct.pack('<I', len(mb))
+                   + mb + struct.pack('<Q', len(data)) + data)
+        self._wait_put(self.request_id)
+
+    def remove_untimed(self, key):
+        self.request_id += 1
+        self._send(REMOVE_UNTIMED, struct.pack('<Q', self.request_id) + _str(key))
+        self._wait_put(self.request_id)
+
+    def _wait_put(self, rid):
+        while True:
+            mtype, payload = self._recv()   # other messages (e.g. playback state) are skipped
+            if mtype == PUT_STORED:
+                got, status = struct.unpack_from('<QH', payload)
+                if got != rid:
+                    continue
+                if status != 0:
+                    raise DMError('not stored: %s' % self._read_str(payload, 10)[0])
+                return
+
     def close(self):
         try:
             self.sock.close()
         except OSError:
             pass
+
+
+def bundle_dir(path):
+    """A VisAsset directory as a file bundle (SPEC.md 6.4)."""
+    files = []
+    for dirpath, _, names in os.walk(path):
+        for n in sorted(names):
+            full = os.path.join(dirpath, n)
+            rel = os.path.relpath(full, path).replace(os.sep, '/')
+            with open(full, 'rb') as f:
+                files.append((rel, f.read()))
+    out = [struct.pack('<I', len(files))]
+    for rel, data in files:
+        out += [_str(rel), struct.pack('<Q', len(data)), data]
+    return b''.join(out)
+
+
+def unbundle(data):
+    """{relative_path: bytes} from a file bundle."""
+    n = struct.unpack_from('<I', data, 0)[0]
+    off, out = 4, {}
+    for _ in range(n):
+        ln = struct.unpack_from('<I', data, off)[0]
+        rel = data[off + 4:off + 4 + ln].decode('utf-8')
+        off += 4 + ln
+        size = struct.unpack_from('<Q', data, off)[0]
+        off += 8
+        out[rel] = data[off:off + size]
+        off += size
+    return out
 
 
 # =====================================================================

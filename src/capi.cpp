@@ -122,6 +122,30 @@ DM_API int dm_select_project(dm_client* c, const char* p) {
 }
 DM_API int dm_list_projects(dm_client* c) { return send_simple(c, kListProjects, Writer()); }
 
+DM_API uint64_t dm_put(dm_client* c, const char* key, const char* meta, uint32_t meta_length,
+                       const uint8_t* data, uint64_t data_length) {
+    if (!c || !c->core || !key) return 0;
+    uint64_t id = c->core->next_request_id();
+    Writer w;
+    w.buf.reserve(size_t(data_length) + meta_length + 64);
+    w.u64(id);
+    w.str(key);
+    w.u32(meta ? meta_length : 0);
+    if (meta) w.raw(meta, meta_length);
+    w.u64(data ? data_length : 0);
+    if (data) w.raw(data, size_t(data_length));
+    return c->core->send(kPut, w.buf) ? id : 0;
+}
+
+DM_API uint64_t dm_remove_untimed(dm_client* c, const char* key) {
+    if (!c || !c->core || !key) return 0;
+    uint64_t id = c->core->next_request_id();
+    Writer w;
+    w.u64(id);
+    w.str(key);
+    return c->core->send(kRemoveUntimed, w.buf) ? id : 0;
+}
+
 DM_API void dm_close(dm_client* c) {
     if (!c) return;
     if (c->core) c->core->close();

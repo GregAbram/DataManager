@@ -193,6 +193,7 @@ void ProjectStore::load_index() {
         if (j.is_object()) coordinate_frame_ = j.value("coordinate_frame", "paraview");
     }
     std::map<std::string, std::vector<Entry>> tl;
+    std::map<std::string, Entry> untimed;
     fs::path log = dir_ / ".dm" / "timeline.log";
     if (fs::exists(log)) {
         std::ifstream in(log);
@@ -204,6 +205,18 @@ void ProjectStore::load_index() {
             std::string key = j.value("key", "");
             std::string file = j.value("file", "");
             if (!valid_key(key) || file.empty()) continue;
+            if (j.value("untimed", false))
+            {
+                if (j.value("absent", false)) { untimed.erase(key); continue; }
+                Entry u;
+                if (!Hash128::from_hex(j.value("hash", ""), u.hash)) continue;
+                u.meta_rel = file + ".json";
+                u.data_rel = file + ".bin";
+                std::error_code ec;
+                u.data_size = fs::file_size(dir_ / u.data_rel, ec);
+                untimed[key] = u;
+                continue;
+            }
             e.t = j.value("t", 0.0);
             e.absent = j.value("absent", false);
             e.meta_rel = file + ".tstep";
@@ -218,13 +231,14 @@ void ProjectStore::load_index() {
         }
     } else {
         bool had_static = false;
-        scan_files(tl, had_static);
+        scan_files(tl, untimed, had_static);
         // Data with neither format.json nor a timeline was written by
         // ABREngine/SendToABR.py, in its z-negated frame (SPEC.md 7.2).
         if (!fs::exists(fmt) && !tl.empty()) coordinate_frame_ = "unity-zneg";
     }
     std::unique_lock<std::shared_mutex> lk(mu_);
     timelines_ = std::move(tl);
+    untimed_ = std::move(untimed);
     rebuild_times();
 }
 
@@ -246,7 +260,7 @@ void ProjectStore::rebuild_times() {
 }
 
 void ProjectStore::scan_files(std::map<std::string, std::vector<Entry>>& out,
-                              bool& had_static) const {
+                              std::map<std::string, Entry>& untimed, bool& had_static) const {
     static const std::regex tstep_re(R"(^(.*?)-(-?[0-9]+(?:\.[0-9]+)?)$)");
     std::error_code ec;
     for (auto& top : fs::directory_iterator(dir_, ec)) {
@@ -259,6 +273,30 @@ void ProjectStore::scan_files(std::map<std::string, std::vector<Entry>>& out,
             fs::path p = f.path();
             std::string ext = p.extension().string();
             if (ext == ".json") {
+                std::string stem = p.stem().string();
+                if (stem.size() > 2 && stem.compare(stem.size() - 2, 2, ".u") == 0) {
+                    // Untimed item: <Name>.u.json + <Name>.u.bin (7.5a)
+                    fs::path rel_dir = fs::relative(p.parent_path(), dir_);
+                    std::string key = rel_string(rel_dir / stem.substr(0, stem.size() - 2));
+                    fs::path bin = p.parent_path() / (stem + ".bin");
+                    if (!valid_key(key) || !fs::exists(bin)) continue;
+                    try {
+                        std::string stored = read_file_text(p);
+                        json j = json::parse(stored, nullptr, false);
+                        Entry u;
+                        u.meta_rel = rel_string(rel_dir / p.filename());
+                        u.data_rel = rel_string(rel_dir / bin.filename());
+                        u.data_size = fs::file_size(bin);
+                        if (!(j.is_object() && j.contains("dm_hash") &&
+                              Hash128::from_hex(j["dm_hash"].get<std::string>(), u.hash))) {
+                            Bytes d = read_file_bytes(bin);
+                            u.hash = item_hash(served_meta(stored), d.data(), d.size());
+                        }
+                        untimed[key] = u;
+                    } catch (const std::exception&) {
+                    }
+                    continue;
+                }
                 jsons.push_back(p);
                 continue;
             }
@@ -298,6 +336,7 @@ void ProjectStore::scan_files(std::map<std::string, std::vector<Entry>>& out,
         }
         // Static ABR items: Name.json + Name.bin with no timesteps.
         for (auto& p : jsons) {
+            if (p.stem().string().size() > 2 && p.filename().string().find(".u.json") != std::string::npos) continue;
             fs::path rel_dir = fs::relative(p.parent_path(), dir_);
             std::string key = rel_string(rel_dir / p.stem());
             if (!valid_key(key) || out.count(key)) continue;
@@ -337,6 +376,7 @@ std::vector<SnapshotItem> ProjectStore::snapshot(double t) const {
         const Entry* e = current_at(kv.first, t);
         if (e && !e->absent) out.push_back({kv.first, *e});
     }
+    for (auto& kv : untimed_) out.push_back({kv.first, kv.second});
     return out;
 }
 
@@ -467,6 +507,11 @@ void ProjectStore::normalize_for_writing() {
     fs::create_directories(log.parent_path());
     {
         std::ofstream out(log, std::ios::trunc);
+        for (auto& kv : untimed_) {
+            json j = {{"untimed", true}, {"key", kv.first}, {"hash", kv.second.hash.hex()},
+                      {"file", kv.second.meta_rel.substr(0, kv.second.meta_rel.size() - 5)}};
+            out << j.dump() << "\n";
+        }
         for (auto& kv : timelines_)
             for (auto& e : kv.second) {
                 json j = {{"t", e.t}, {"key", kv.first},
@@ -493,6 +538,10 @@ bool ProjectStore::stage_item(const std::string& key, const std::string& meta, c
                               size_t n) {
     if (!in_batch_) throw StoreError("item outside a batch");
     if (!valid_key(key)) throw StoreError("invalid key: " + key);
+    {
+        std::shared_lock<std::shared_mutex> lk(mu_);
+        if (untimed_.count(key)) throw StoreError("key is untimed (use PUT): " + key);
+    }
     Hash128 h = item_hash(meta, data, n);
     // Later items for the same key in one batch replace earlier ones.
     for (auto it = staged_.begin(); it != staged_.end(); ++it)
@@ -663,6 +712,59 @@ void ProjectStore::write_overall_header(const std::string& key) {
     std::string tmp = out.string() + ".tmp";
     write_file(tmp, latest.dump());
     fs::rename(tmp, out);
+}
+
+// ---------------------------------------------------------------- untimed items
+
+bool ProjectStore::put_untimed(const std::string& key, const std::string& meta, const uint8_t* data,
+                               size_t n, bool* changed, std::string* err) {
+    *changed = false;
+    if (!valid_key(key)) { *err = "invalid key: " + key; return false; }
+    json j = json::parse(meta.empty() ? std::string("{}") : meta, nullptr, false);
+    if (j.is_discarded() || !j.is_object()) { *err = "meta is not a JSON object"; return false; }
+    Hash128 h = item_hash(meta, data, n);
+    {
+        std::shared_lock<std::shared_mutex> lk(mu_);
+        if (timelines_.count(key)) { *err = "key has timed entries: " + key; return false; }
+        auto it = untimed_.find(key);
+        if (it != untimed_.end() && it->second.hash == h) return true;   // unchanged
+    }
+    j["dm_hash"] = h.hex();
+    fs::path base = dir_ / fs::path(key + ".u");
+    fs::create_directories(base.parent_path());
+    std::string meta_tmp = base.string() + ".json.tmp", data_tmp = base.string() + ".bin.tmp";
+    write_file(meta_tmp, j.dump());
+    write_file(data_tmp, data, n);
+    Entry e;
+    e.hash = h;
+    e.meta_rel = key + ".u.json";
+    e.data_rel = key + ".u.bin";
+    e.data_size = n;
+    std::unique_lock<std::shared_mutex> lk(mu_);
+    fs::rename(meta_tmp, dir_ / e.meta_rel);
+    fs::rename(data_tmp, dir_ / e.data_rel);
+    untimed_[key] = e;
+    fs::create_directories(dir_ / ".dm");
+    std::ofstream out(dir_ / ".dm" / "timeline.log", std::ios::app);
+    out << json({{"untimed", true}, {"key", key}, {"hash", h.hex()}, {"file", key + ".u"}}).dump() << "\n";
+    *changed = true;
+    return true;
+}
+
+bool ProjectStore::remove_untimed(const std::string& key, bool* changed, std::string* err) {
+    *changed = false;
+    if (!valid_key(key)) { *err = "invalid key: " + key; return false; }
+    std::unique_lock<std::shared_mutex> lk(mu_);
+    auto it = untimed_.find(key);
+    if (it == untimed_.end()) return true;
+    std::error_code ec;
+    fs::remove(dir_ / it->second.meta_rel, ec);
+    fs::remove(dir_ / it->second.data_rel, ec);
+    untimed_.erase(it);
+    std::ofstream out(dir_ / ".dm" / "timeline.log", std::ios::app);
+    out << json({{"untimed", true}, {"key", key}, {"absent", true}, {"file", key + ".u"}}).dump() << "\n";
+    *changed = true;
+    return true;
 }
 
 // ---------------------------------------------------------------- listing

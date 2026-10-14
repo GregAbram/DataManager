@@ -82,6 +82,12 @@ void ClientCore::handle_frame(Frame& f) {
         e->type = 9;
         e->batch_id = r.u64();
         break;
+    case kPutStored:
+        e->type = 11;
+        e->batch_id = r.u64();
+        e->code = r.u16();
+        if (e->code != 0 && r.remaining() >= 4) e->message = r.str();
+        break;
     case kProjectList: {
         e->type = 10;
         uint32_t n = r.u32();
