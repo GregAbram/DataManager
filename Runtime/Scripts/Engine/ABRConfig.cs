@@ -384,6 +384,12 @@ namespace IVLab.ABREngine
                 JsonConvert.PopulateObject(json, cfg);
                 Debug.Log("Using external configuration file: " + cfgFile);
 
+                // First, so a missing field below cannot leave ABR without its data source.
+                if (cfg.dataManager != null)
+                {
+                    dataManager = cfg.dataManager;
+                }
+
                 mediaPath = cfg.mediaDirectory;
                 serverUrl = cfg.serverURL;
                 stateFile = cfg.stateFile;
@@ -403,11 +409,6 @@ namespace IVLab.ABREngine
                 if (!System.IO.Path.IsPathRooted(mediaPath))
                 {
                     mediaPath = Path.Combine(abr_root, mediaPath);
-                }
-
-                if (cfg.dataManager != null)
-                {
-                    dataManager = cfg.dataManager;
                 }
             }
             catch (Exception e)

@@ -539,6 +539,10 @@ namespace IVLab.ABREngine
                 meshFilter.mesh = mesh;
                 meshRenderer.material = ImpressionMaterials[0];            
                 
+                // PhysX rejects a collider without area (e.g. a two-point line's ribbon).
+                if (!HasArea(lineResources.vertices[i], lineResources.indices[i]))
+                    continue;
+
                 GameObject colliderObject = new GameObject();
                 colliderObject.name =  "ABR Line Collider Object "  + i;
 
@@ -553,6 +557,17 @@ namespace IVLab.ABREngine
                 InstanceId instanceId = colliderObject.AddComponent<InstanceId>();
                 instanceId.id = i;
             }
+        }
+
+        private static bool HasArea(Vector3[] vertices, int[] triangles)
+        {
+            for (int t = 0; t + 2 < triangles.Length; t += 3)
+            {
+                Vector3 a = vertices[triangles[t]];
+                if (Vector3.Cross(vertices[triangles[t + 1]] - a, vertices[triangles[t + 2]] - a).sqrMagnitude > 1e-20f)
+                    return true;
+            }
+            return false;
         }
 
         // Updates line styling based on scalars, color, texture and ribbon brightness,

@@ -44,7 +44,7 @@ public class ABRDMTests
         var go = new GameObject("ABR");
         go.SetActive(false);
         var engine = go.AddComponent<ABREngine>();
-        engine.configPrototype = ScriptableObject.CreateInstance<ABRConfig>();
+        engine.Config = ScriptableObject.CreateInstance<ABRConfig>();
         go.SetActive(true);
         Environment.SetEnvironmentVariable("ABR_ROOT", root);
         yield return WaitFor(() => ABREngine.Instance != null && ABREngine.Instance.IsInitialized, 20, "ABREngine");

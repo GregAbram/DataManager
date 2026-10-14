@@ -383,12 +383,12 @@ namespace IVLab.ABREngine
 
             try
             {
-                if (Config.stateFile != null)
+                if (!string.IsNullOrEmpty(Config.stateFile))
                 {
                     string statePath = Config.stateFile;
                     LoadState<PathStateFileLoader>(statePath);
                 }
-                else
+                else if (!string.IsNullOrEmpty(Config.serverUrl))
                 {
                     LoadState<HttpStateFileLoader>(Config.serverUrl.ToString());
                     _notifier = new Notifier(Config.ServerUrl);
@@ -1236,34 +1236,20 @@ namespace IVLab.ABREngine
         /// </summary>
         public void ReapplyState()
         {
-            JObject current;
+            // As LoadState: the state lock is held for the whole load.
             lock (_stateLock)
             {
-                current = previouslyLoadedState;
-            }
-            if (current == null) return;
-            lock (_stateUpdatingLock)
-            {
-                stateUpdating = true;
-            }
-            try
-            {
-                JObject applied = stateParser.LoadState<TextStateFileLoader>(current.ToString(), null);
-                lock (_stateLock)
+                JObject current = previouslyLoadedState;
+                if (current == null) return;
+                try
                 {
+                    JObject applied = stateParser.LoadState<TextStateFileLoader>(current.ToString(), null);
                     previouslyLoadedState = applied ?? current;
+                    Render();
                 }
-                Render();
-            }
-            catch (Exception e)
-            {
-                Debug.LogError(e);
-            }
-            finally
-            {
-                lock (_stateUpdatingLock)
+                catch (Exception e)
                 {
-                    stateUpdating = false;
+                    Debug.LogError(e);
                 }
             }
         }

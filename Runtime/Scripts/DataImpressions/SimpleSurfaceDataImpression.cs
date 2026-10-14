@@ -409,8 +409,10 @@ namespace IVLab.ABREngine
                 meshFilter.mesh = mesh;
             }
 
+            // Re-enabling makes the collider pick up the new mesh; an empty
+            // mesh (the data is absent at this time) gets no collider.
             collider.enabled = false;
-            collider.enabled = true; 
+            collider.enabled = meshFilter.mesh != null && meshFilter.mesh.vertexCount > 0;
             
             base.SetupGameObject(currentGameObject);
         }
