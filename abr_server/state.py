@@ -103,8 +103,45 @@ class State():
         self.undo_stack = []
         self.redo_stack = []
 
-        # Publish state changes to a DataManager, if configured ([DataManager])
-        dm_publisher.start_from_settings(settings)
+        # Publish state changes to a DataManager, if configured ([DataManager]),
+        # starting from the state the project already has there
+        dm_publisher.start_from_settings(settings, self._use_stored_state)
+
+    # Take the state stored in the DataManager project as the current state.
+    # Called once, on the publisher's thread, before it has published anything;
+    # usually during startup, but later if the DataManager was unreachable then.
+    # Returns False if the stored state can't be used.
+    def _use_stored_state(self, data):
+        try:
+            stored = json.loads(data)
+            jsonschema.validate(stored, self.state_schema)
+        except (ValueError, jsonschema.ValidationError) as e:
+            logger.error('DataManager: ignoring the stored state, and publishing nothing so that it is '
+                         'not overwritten. Fix or remove State/abr in the project and restart: {}'.format(e))
+            return False
+
+        # Edits made while the DataManager was unreachable lose to the project's
+        # state: there's no telling which is newer, and these started from nothing
+        if self._state != self._default_state:
+            logger.warning('DataManager: replacing edits made while it was unreachable with the '
+                           'project\'s state; they are in the backup file ' + str(self.backup_path))
+            self.make_backup()
+
+        with self._state_lock:
+            self._state = stored
+            self._pending_state = deepcopy(stored)
+            self.undo_stack.clear()
+            self.redo_stack.clear()
+            # Under the lock: a request that finishes after this publishes the
+            # new state, so only states from before it are discarded
+            dm_publisher.discard_queued()
+        logger.info('DataManager: using the state stored in the project')
+
+        try:
+            notifier.notify(NotifierMessage(MessageTarget.State))
+        except Exception as e:
+            logger.warning('Unable to notify clients of the stored state: {}'.format(e))
+        return True
 
     # Validate the pending state, back it up, populate the undo stack, etc.
     # Returns a string of any validation errors
