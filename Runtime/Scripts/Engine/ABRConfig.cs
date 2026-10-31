@@ -342,13 +342,13 @@ namespace IVLab.ABREngine
                 }
             }
 
-            if (abr_root == null)
+            if (string.IsNullOrEmpty(abr_root))
             {
                 Debug.Log("trying env var");
                 abr_root = Environment.GetEnvironmentVariable("ABR_ROOT");
             }
 
-            if (abr_root == null)
+            if (string.IsNullOrEmpty(abr_root))
             {
                 Debug.Log("nope... " + Application.dataPath);
                 abr_root = Application.dataPath;
