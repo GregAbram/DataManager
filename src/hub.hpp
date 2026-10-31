@@ -5,6 +5,7 @@
 #pragma once
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <functional>
 #include <list>
@@ -57,6 +58,10 @@ private:
     void sender_loop();
     void send_batch();
     void notify();
+    bool stalled_locked() const {   // mu_ held
+        return outstanding_ != 0 && std::chrono::steady_clock::now() - last_progress_ > kStalledAfter;
+    }
+    static constexpr std::chrono::seconds kStalledAfter{2};
 
     Hub& hub_;
     std::shared_ptr<Sink> sink_;
@@ -73,6 +78,10 @@ private:
     uint64_t outstanding_ = 0;                   // unacknowledged batch id, 0 if none
     uint64_t sent_generation_ = 0;               // project generation of the last batch sent
     uint64_t acked_generation_ = 0;
+    // Last sign of life during a batch: sending progress or its ack. A client
+    // with a batch out and none of this for kStalledAfter is stalled: asleep or
+    // gone, and neither paced for nor sent playback state until it acks.
+    std::chrono::steady_clock::time_point last_progress_{};
     double last_time_ = std::numeric_limits<double>::quiet_NaN();
     bool closing_ = false;
     std::thread sender_;
@@ -110,7 +119,7 @@ private:
     void changed_locked(bool position_changed);   // bump generation, wake clients, broadcast state
     void broadcast_state();
     void ticker_loop();
-    bool all_clients_caught_up_locked();
+    bool can_advance_at_client_pace_locked();
 
     [[maybe_unused]] Hub& hub_;
     std::shared_ptr<ProjectStore> store_;

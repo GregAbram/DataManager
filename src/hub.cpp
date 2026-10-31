@@ -162,6 +162,7 @@ void ClientSession::send_batch() {
         outstanding_ = id;
         sent_generation_ = gen;
         last_time_ = t;
+        last_progress_ = std::chrono::steady_clock::now();
     }
 
     Writer bb;
@@ -198,6 +199,8 @@ void ClientSession::send_batch() {
         } else {
             sink_->send(kItem, 0, encode_client_item(s->key, s->entry.hash, meta, data.data(), data.size()));
         }
+        std::lock_guard<std::mutex> lk(mu_);
+        last_progress_ = std::chrono::steady_clock::now();
     }
 
     Writer be;
@@ -205,6 +208,7 @@ void ClientSession::send_batch() {
     sink_->send(kBatchEnd, 0, be.buf);
 
     std::lock_guard<std::mutex> lk(mu_);
+    last_progress_ = std::chrono::steady_clock::now();
     pending_ = std::move(delivered);
     hub_.log("client " + peer_ + ": batch " + std::to_string(id) + " t=" + time_to_name(t) + " (" +
                  std::to_string(to_send.size()) + "/" + std::to_string(snap.size()) + " items sent)",
@@ -224,10 +228,11 @@ void ClientSession::on_frame(Frame& f) {
         uint32_t n = r.u32();
         std::vector<std::string> dropped;
         for (uint32_t i = 0; i < n; ++i) dropped.push_back(r.str());
-        bool acked = false;
+        bool acked = false, was_stalled = false;
         {
             std::lock_guard<std::mutex> lk(mu_);
             if (id == outstanding_) {
+                was_stalled = stalled_locked();
                 held_ = pending_;
                 for (auto& k : dropped) held_.erase(k);
                 outstanding_ = 0;
@@ -241,6 +246,10 @@ void ClientSession::on_frame(Frame& f) {
             }
         }
         if (!dropped.empty()) hub_.log("client " + peer_ + " dropped " + std::to_string(dropped.size()) + " item(s)");
+        if (was_stalled) {
+            hub_.log("client " + peer_ + " resumed");
+            if (p) sink_->send(kPlaybackState, 0, encode_playback_state(p->state()));
+        }
         if (acked) {
             cv_.notify_all();
             if (p) p->on_client_ack();
@@ -343,14 +352,19 @@ void ServedProject::remove_client(ClientSession* c) {
 
 void ServedProject::on_client_ack() { cv_.notify_all(); }
 
-bool ServedProject::all_clients_caught_up_locked() {
+// Rate 0: at least one client is keeping up, and all that are not stalled have
+// shown the current position. With none responsive there is nothing to pace by.
+bool ServedProject::can_advance_at_client_pace_locked() {
+    bool any = false;
     for (auto& w : clients_) {
         auto c = w.lock();
         if (!c || c->hello_.role != kRoleClient) continue;
         std::lock_guard<std::mutex> lk(c->mu_);
+        if (c->stalled_locked()) continue;
+        any = true;
         if (c->acked_generation_ < generation_) return false;
     }
-    return true;
+    return any;
 }
 
 // Must be called with mu_ held via `lk`; releases it to notify.
@@ -368,9 +382,17 @@ void ServedProject::broadcast_state() {
     }
     Bytes payload = encode_playback_state(s);
     for (auto& c : cl) {
-        try {
-            c->sink_->send(kPlaybackState, 0, payload);
-        } catch (...) {
+        // A stalled client's socket may be full; it gets the state when it acks.
+        bool stalled;
+        {
+            std::lock_guard<std::mutex> lk(c->mu_);
+            stalled = c->stalled_locked();
+        }
+        if (!stalled) {
+            try {
+                c->sink_->send(kPlaybackState, 0, payload);
+            } catch (...) {
+            }
         }
         c->notify();
     }
@@ -481,12 +503,12 @@ void ServedProject::ticker_loop() {
             if (stopping_ || !st_.playing) continue;
             if (generation_ != gen_at_start) continue;   // someone seeked; restart the interval
         } else {
-            // As fast as the slowest client acknowledges.
-            cv_.wait(lk, [&] {
-                return stopping_ || !st_.playing ||
-                       (!clients_.empty() && all_clients_caught_up_locked());
+            // As fast as the slowest responsive client acknowledges. Timed, since
+            // a client becoming stalled wakes nobody.
+            bool ready = cv_.wait_for(lk, std::chrono::milliseconds(250), [&] {
+                return stopping_ || !st_.playing || st_.rate > 0 || can_advance_at_client_pace_locked();
             });
-            if (stopping_ || !st_.playing) continue;
+            if (!ready || stopping_ || !st_.playing || st_.rate > 0) continue;
         }
         lk.unlock();
         auto times = store_->times();

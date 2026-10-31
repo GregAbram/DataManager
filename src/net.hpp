@@ -38,6 +38,7 @@ public:
     void close();
     void shutdown();   // unblocks a thread blocked in recv on this socket
     void set_nodelay();
+    void set_send_timeout(int seconds);   // a send blocked this long fails
 
     void send_all(const void* p, size_t n);
     // Returns false if the peer closed cleanly before any byte was read.

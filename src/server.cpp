@@ -71,6 +71,8 @@ void Server::accept_loop() {
             std::this_thread::sleep_for(std::chrono::milliseconds(50));
             continue;
         }
+        // A client that stops reading must not hold up anything sending to it.
+        s.set_send_timeout(15);
         auto sp = std::make_shared<Socket>(std::move(s));
         {
             std::lock_guard<std::mutex> lk(conns_mu_);

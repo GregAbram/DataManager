@@ -74,6 +74,16 @@ void Socket::shutdown() {
     if (valid()) ::shutdown(s_, DM_SHUT);
 }
 
+void Socket::set_send_timeout(int seconds) {
+#ifdef _WIN32
+    DWORD t = DWORD(seconds) * 1000;
+#else
+    timeval t{};
+    t.tv_sec = seconds;
+#endif
+    setsockopt(s_, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&t), sizeof t);
+}
+
 void Socket::set_nodelay() {
     int one = 1;
     setsockopt(s_, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&one), sizeof one);

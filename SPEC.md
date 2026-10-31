@@ -299,7 +299,7 @@ Client or control → DM:
 | 31 | `PAUSE` | — |
 | 32 | `SEEK` | `f64 time` |
 | 33 | `STEP` | `i32 delta` (±timesteps, over the union of all items' entry times) |
-| 34 | `SET_RATE` | `f64 timesteps_per_second` (0 = as fast as the slowest client acks) |
+| 34 | `SET_RATE` | `f64 timesteps_per_second` (0 = as fast as the slowest responsive client acks; a client with a batch out and no progress for 2 s is not waited for until it acks) |
 | 35 | `SET_LOOP` | `u8 loop` |
 | 36 | `FOLLOW_LIVE` | `u8 follow` — when on, the position tracks the newest time a source has written |
 | 37 | `SELECT_PROJECT` | `string project` — switch this connection to another project; the client's map is cleared |
