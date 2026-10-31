@@ -282,7 +282,7 @@ namespace IVLab.ABREngine
         {
             get
             {
-                if (Config.mediaPath != null)
+                if (!string.IsNullOrEmpty(Config.mediaPath))
                 {
                     return Path.GetFullPath(Config.mediaPath);
                 }
@@ -461,6 +461,13 @@ namespace IVLab.ABREngine
         void Update()
         {
             DataSource?.Update();
+        }
+
+        // A hidden engine is disconnected (OnDisable); reconnect when it is shown
+        // again, e.g. an AR room re-anchoring. At startup Awake has done this.
+        void OnEnable()
+        {
+            if (IsInitialized && DataSource == null) DataSource = DMDataSource.Start(Config);
         }
 
         void OnDisable()

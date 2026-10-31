@@ -97,6 +97,8 @@ namespace IVLab.ABREngine
             public int discoveryPort = 9011;
             [Tooltip("Playback rate for a local store, timesteps per second.")]
             public double rate = 5;
+            [Tooltip("Center the data and scale its longest axis to -1..1, from the project's Bounds/domain, instead of using center and scale.")]
+            public bool fitToBounds = false;
         };
 
         [System.Serializable]
@@ -272,14 +274,33 @@ namespace IVLab.ABREngine
             }
 
             // Load the schema
-            HttpResponseMessage resp = ABREngine.httpClient.GetAsync(SchemaUrl + schemaName).Result;
+            HttpResponseMessage resp = null;
             string schemaContents = null;
-            if (!resp.IsSuccessStatusCode)
+            try
             {
-                Debug.LogErrorFormat("Unable to load schema from {0}, using backup schema {1}", SchemaUrl + schemaName, backupSchema);
-                using (StreamReader reader = new StreamReader(backupSchema))
+                var timeout = new System.Threading.CancellationTokenSource(TimeSpan.FromSeconds(3));
+                resp = ABREngine.httpClient.GetAsync(SchemaUrl + schemaName, timeout.Token).Result;
+            }
+            catch (Exception e)
+            {
+                Debug.LogFormat("Unable to load schema from {0}: {1}", SchemaUrl + schemaName, e.GetBaseException().Message);
+            }
+            if (resp == null || !resp.IsSuccessStatusCode)
+            {
+                // The copy built into the package: StreamingAssets cannot be
+                // listed on Android, and a device may have no internet.
+                TextAsset bundled = Resources.Load<TextAsset>(System.IO.Path.GetFileNameWithoutExtension(schemaName));
+                if (bundled != null)
                 {
-                    schemaContents = reader.ReadToEnd();
+                    schemaContents = bundled.text;
+                }
+                else
+                {
+                    Debug.LogErrorFormat("Unable to load schema from {0}, using backup schema {1}", SchemaUrl + schemaName, backupSchema);
+                    using (StreamReader reader = new StreamReader(backupSchema))
+                    {
+                        schemaContents = reader.ReadToEnd();
+                    }
                 }
             }
             else
@@ -314,17 +335,30 @@ namespace IVLab.ABREngine
             }
             if (needBackup)
             {
-                string schemaName = DateTime.Now.ToString("s", System.Globalization.CultureInfo.InvariantCulture).Replace(":", "_") + ".json";
-                if (!Directory.Exists(backupSchemaDir))
+                // Best-effort only: on Android, streamingAssetsPath lives
+                // inside the read-only APK, so writing here always throws.
+                // That must not be allowed to abort Setup() (and thus
+                // Awake()) -- everything after Setup() in ABREngine.Awake(),
+                // including embedded DataStore startup, depends on this
+                // returning normally.
+                try
                 {
-                    Directory.CreateDirectory(backupSchemaDir);
+                    string schemaName = DateTime.Now.ToString("s", System.Globalization.CultureInfo.InvariantCulture).Replace(":", "_") + ".json";
+                    if (!Directory.Exists(backupSchemaDir))
+                    {
+                        Directory.CreateDirectory(backupSchemaDir);
+                    }
+                    string schemaBakPath = Path.Combine(backupSchemaDir, schemaName);
+                    using (StreamWriter writer = new StreamWriter(schemaBakPath))
+                    {
+                        writer.Write(schemaContents);
+                    }
+                    Debug.Log("Saved backup schema to " + schemaBakPath);
                 }
-                string schemaBakPath = Path.Combine(backupSchemaDir, schemaName);
-                using (StreamWriter writer = new StreamWriter(schemaBakPath))
+                catch (Exception e)
                 {
-                    writer.Write(schemaContents);
+                    Debug.LogFormat("Unable to save backup schema to {0}: {1}", backupSchemaDir, e.Message);
                 }
-                Debug.Log("Saved backup schema to " + schemaBakPath);
             }
 
             Debug.LogFormat("Using ABR Schema, version {0}", SchemaJson["properties"]["version"]["default"]);

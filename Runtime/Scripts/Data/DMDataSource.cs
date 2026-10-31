@@ -165,6 +165,7 @@ namespace IVLab.ABREngine
                 else if (it.Type == "VisAsset" && it.Files != null) visAssets.Add(it);
                 else if (it.Type == "State" && it.Text != null) _pendingState = it.Text;
             }
+            if (_opts.fitToBounds) FitTo(b);
             string project = Client.Project ?? "";
             string visAssetDir = Path.Combine(ABREngine.Instance.MediaPath, ABRConfig.Consts.VisAssetFolder);
             var written = new List<Guid>();
@@ -283,6 +284,19 @@ namespace IVLab.ABREngine
             if (Client == null || stateJson == null) return false;
             _appliedState = stateJson;   // do not re-apply our own state when it comes back
             return Client.Put("State/abr", "{}", System.Text.Encoding.UTF8.GetBytes(stateJson)) != 0;
+        }
+
+        // Before the data is built, which applies Config.center and scale.
+        private static void FitTo(DMBatch b)
+        {
+            if (!b.Items.TryGetValue("Bounds/domain", out DMItem item) || item.Bounds == null) return;
+            Bounds domain = item.Bounds.Value;
+            float longest = Mathf.Max(domain.size.x, Mathf.Max(domain.size.y, domain.size.z));
+            if (longest <= 0) return;
+            ABRConfig config = ABREngine.Instance.Config;
+            // The domain is in the ParaView frame; ABR's positions have z negated.
+            config.center = new Vector3(domain.center.x, domain.center.y, -domain.center.z);
+            config.scale = 2.0 / longest;
         }
 
         /// <summary>
