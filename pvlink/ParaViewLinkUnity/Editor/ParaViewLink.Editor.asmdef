@@ -1,0 +1,19 @@
+{
+    "name": "ParaViewLink.Editor",
+    "rootNamespace": "ParaViewLink.Editor",
+    "references": [
+        "ParaViewLink.Runtime"
+    ],
+    "includePlatforms": [
+        "Editor"
+    ],
+    "excludePlatforms": [],
+    "allowUnsafeCode": false,
+    "overrideReferences": false,
+    "precompiledReferences": [],
+    "autoReferenced": false,
+    "defineConstraints": [],
+    "versionDefines": [],
+    "noEngineReferences": false,
+    "optionalUnityReferences": []
+}
