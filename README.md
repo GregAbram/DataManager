@@ -88,6 +88,20 @@ cmake --build build-win
 Produces `dmcore.dll` (what the Unity Editor on Windows loads), `dm.exe`,
 `dm_probe.exe` and `dm_tests.exe`.
 
+### Prebuilt libraries
+
+`unity/com.tacc.datamanager/Plugins` and
+`pvlink/ParaViewLinkUnreal/Source/ThirdParty/DataManager/lib` hold prebuilt
+copies of `dmcore`, which do not update when `src/` changes. Rebuild them with
+`-DDM_BUILD_TOOLS=OFF -DDM_BUILD_TESTS=OFF` and copy them to both places:
+
+| Platform | Options | Notes |
+|---|---|---|
+| Windows | Release, `-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded` | |
+| macOS | Release, `-DCMAKE_OSX_ARCHITECTURES="x86_64;arm64" -DCMAKE_OSX_DEPLOYMENT_TARGET=11.0` | |
+| Android | As above, under Android | Then `llvm-strip --strip-unneeded` |
+| iOS (Unity only) | Release, `-DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_SYSROOT=iphoneos -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=13.0` | Then merge in zstd: `libtool -static -o libdmcore.a build-ios/libdmcore.a build-ios/_deps/zstd-build/lib/libzstd.a` |
+
 ### Firewalls
 
 Windows Defender Firewall blocks inbound connections to `dm.exe` until it is
