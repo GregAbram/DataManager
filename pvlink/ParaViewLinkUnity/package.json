@@ -1,6 +1,7 @@
 {
   "name": "com.paraviewlink.unity",
   "version": "0.1.0",
+  "license": "GPL-3.0-or-later",
   "displayName": "ParaViewLink",
   "description": "Shows DataManager projects (ParaView data streamed or stored by the DataManager) in Unity. Requires the com.tacc.datamanager package in the project's manifest.",
   "unity": "2021.3",

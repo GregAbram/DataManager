@@ -1,6 +1,7 @@
 {
   "name": "com.tacc.dmexample",
   "version": "0.1.0",
+  "license": "GPL-3.0-or-later",
   "displayName": "DataManager Example Support",
   "description": "What the ABR and PVLink examples share: the view, the DataManager address, and the Quest and iOS build settings.",
   "unity": "6000.3",

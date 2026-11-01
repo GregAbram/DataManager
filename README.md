@@ -195,3 +195,19 @@ built on Linux or iOS.
 Step 3: the ParaView plugin works headless in pvpython 6.1.1 (all checks in
 `tests/test_dmlink.py` pass); not yet tried in the ParaView GUI or against a
 remote pvserver.
+
+## License
+
+GPLv3 or later; see [LICENSE.txt](LICENSE.txt). `abr_server/`, `abrengine/` and
+the Unity packages carry their own copy of the same license.
+
+Third-party components keep their own licenses, which are compatible with it:
+
+- `third_party/`: xxHash (BSD 2-Clause), nlohmann/json (MIT) and zstd (BSD; its
+  source is fetched by CMake, its license is in `third_party/zstd/`). The `dmcore`
+  libraries in the Unity package and the Unreal plugin include xxHash and zstd.
+- `abr_server/THIRD-PARTY.txt` and `abrengine/THIRD-PARTY.txt` list the
+  components those folders use.
+- Unity and Unreal Engine are not covered, nor is engine or template content in
+  `pvlink/Demos`, such as `Demos/Unreal/Content/XRFramework`, which stays under
+  its publisher's terms.
