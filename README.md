@@ -22,6 +22,26 @@ play them back later, over the network or in-process. The design is in
 | `tests/unit_tests.cpp` | Unit tests |
 | `tests/test_dmlink.py` | End-to-end test of the ParaView plugin (run with pvpython) |
 | `third_party/` | xxHash 0.8.3, nlohmann/json 3.12.0 (zstd 1.5.7 is fetched by CMake) |
+| `unity/com.tacc.datamanager` | Unity package that connects to a DataManager; ABREngine and PVLink both use it |
+| `abrengine/` | ABR rendering in Unity (URP) |
+| `pvlink/` | ParaView-type rendering: `ParaViewLinkUnity`, `ParaViewLinkUnreal`, and demos |
+| `abr_server/` | Browser UI for editing ABR state, published through the DataManager |
+
+## Unity packages
+
+Every package in this repo matches the others at the same commit. Add them from
+git, using one commit for all of them:
+
+```
+https://github.com/GregAbram/DataManager.git?path=unity/com.tacc.datamanager#<commit>
+https://github.com/GregAbram/DataManager.git?path=abrengine#<commit>
+https://github.com/GregAbram/DataManager.git?path=pvlink/ParaViewLinkUnity#<commit>
+```
+
+Or, while developing, add them from disk, with `file:` paths in `manifest.json`
+relative to the project's `Packages` folder. Unity picks up pulled changes when
+you return to the Editor. On Windows, close the Editor before pulling a change
+to the native library.
 
 ## Build
 

@@ -109,4 +109,8 @@ if(DM_BUILD_TESTS)
     target_link_libraries(dm_tests PRIVATE ws2_32)
   endif()
   add_test(NAME unit COMMAND dm_tests)
+  add_test(NAME vendored_dmlink COMMAND ${CMAKE_COMMAND}
+    -DORIGINAL=${CMAKE_CURRENT_SOURCE_DIR}/paraview/DMLink.py
+    -DVENDORED=${CMAKE_CURRENT_SOURCE_DIR}/abr_server/abr_server/DMLink.py
+    -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/check_vendored.cmake)
 endif()
