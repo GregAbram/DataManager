@@ -13,11 +13,11 @@ number of apps. Each app renders the data in one of two ways:
 | **ABR** | Styled with colormaps, glyphs and textures | A browser, using `abr_server` |
 
 ```
-   ParaView                    +--------------+
-   + DMLink.py                 | Browser      |
-       |                       |              |
-       |                       |  abr_server  |
-       |                       +--------------+
+  +--------------+             +--------------+
+  | ParaView     |             | Browser      |
+  |              |             |              |
+  |  DMLink.py   |             |  abr_server  |
+  +--------------+             +--------------+
        |                               |
        | data                          | state and VisAssets
        v                               v
@@ -50,6 +50,37 @@ number of apps. Each app renders the data in one of two ways:
 | **`abr_server`** | Browser tool for styling data for ABR. Publishes the result, called a state, through `dm` | `abr_server` |
 | **Examples** | One small Unity project per renderer, used in this guide | `examples/unity` |
 
+### How an app reaches the data
+
+An app contains a renderer and the DataManager library, `dmcore`. Unity apps can use
+PVLink or ABREngine; Unreal apps use PVLink. The library works in one of two ways:
+
+```
+  External DataManager              Internal DataManager
+
+  +-------------------------+       +-------------------------+
+  | Unity or Unreal app     |       | Unity or Unreal app     |
+  |                         |       |                         |
+  |   PVLink or ABREngine   |       |   PVLink or ABREngine   |
+  |            |            |       |            |            |
+  |            v            |       |            v            |
+  |   dmcore, as a client   |       |   dmcore, as a dm       |
+  +------------|------------+       +-----|-------------.-----+
+               |                          |             .
+               | network                  |             . optional:
+               v                          v             . not built yet
+        +-------------+            +-------------+      v
+        |     dm      |            | local store |  +-------------+
+        | (dm.exe)    |            | (files)     |  | external dm |
+        +-------------+            +-------------+  +-------------+
+```
+
+| Mode | What it's for | Status |
+|---|---|---|
+| **External** | Live data, and apps sharing one playback. This guide uses this mode | Available |
+| **Internal** | Playing stored data with no network and no `dm.exe` | Available |
+| **Internal, connected to an external `dm`** | An app with its own copy of the data that also stays connected | Not built yet |
+
 ### Using this guide
 
 Do [Part 1](#part-1-set-up) first, then [Part 2: PVLink](#part-2-pvlink),
@@ -60,7 +91,8 @@ Do [Part 1](#part-1-set-up) first, then [Part 2: PVLink](#part-2-pvlink),
 ### Install
 
 - [Git](https://git-scm.com/download/win)
-- Visual Studio 2022 Build Tools, with **Desktop development with C++**
+- Visual Studio 2022 Build Tools, with **Desktop development with C++**. This
+  includes CMake and Ninja.
 - [ParaView](https://www.paraview.org/download/) (tested with 6.1.1)
 - Unity Hub, with Unity **6000.3.10f1** and **Android Build Support**, including
   OpenJDK and the Android SDK & NDK. Android is only needed for Quest.
@@ -79,13 +111,31 @@ where your data is stored.
 
 ### Build `dm`
 
-Open **x64 Native Tools Command Prompt for VS 2022**, go to the `DataManager`
-folder, and run:
+The compiler, CMake and Ninja all come with Visual Studio Build Tools, so you don't
+need to install them separately. They aren't available in a normal window until you
+set them up, though.
+
+Open a **Command Prompt** (not PowerShell), and set up the tools:
+
+```bat
+call "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat"
+```
+
+It prints a short Visual Studio banner. You need this line again in each new window.
+If you installed the full Visual Studio instead of Build Tools, replace `BuildTools`
+in the path with your edition, such as `Community`.
+
+Then, in the same window, go to the `DataManager` folder and build. The first command
+downloads zstd, so you need internet access:
 
 ```bat
 cmake -S . -B build-win -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo
 cmake --build build-win
 ```
+
+If CMake reports that it can't find Ninja or `CMAKE_C_COMPILER not set`, the setup line
+didn't run in that window. Run it, delete the partial build with
+`rmdir /s /q build-win`, and build again.
 
 ### Allow `dm` through the firewall
 
@@ -111,10 +161,15 @@ build-win\dm.exe --store media\datasets
 1. In ParaView, open **Tools > Manage Plugins > Load New**, choose
    `paraview\DMLink.py`, and tick **Auto Load**.
 2. Build a pipeline. For example, **Sources > Wavelet**, then:
-   1. Add a **DMLink Domain** filter. Set its host to `127.0.0.1` and its project to
-      `Demo/wavelet`, and press **Apply**.
-   2. Add a **Contour** filter after it.
-   3. Add a **DMLink Sender** filter after the Contour, and press **Apply**.
+   1. Add a **DMLink Domain** filter. Set its host to `127.0.0.1`, its **Institution** to
+      `Demo` and its **Project** to `wavelet`, and press **Apply**. Both names are
+      required, and the store holds the project as `Demo/wavelet`.
+   2. Add a **Calculator** filter after it. Set **Result Array Name** to `X` and the
+      expression to `coordsX`, and press **Apply**.
+   3. Add a second **Calculator** after the first. Set **Result Array Name** to `Y` and
+      the expression to `coordsY`, and press **Apply**.
+   4. Add a **Contour** filter after the second Calculator.
+   5. Add a **DMLink Sender** filter after the Contour, and press **Apply**.
 3. To see it change over time, step through the animation. Each timestep is stored.
 
 To check that it arrived:
@@ -123,7 +178,11 @@ To check that it arrived:
 build-win\dm.exe ls --store media\datasets
 ```
 
-`Demo/wavelet` should be listed.
+`Demo/wavelet` should be listed. To see its timesteps and items, name the project:
+
+```powershell
+build-win\dm.exe ls --store media\datasets Demo/wavelet
+```
 
 ## Part 2: PVLink
 
@@ -236,6 +295,7 @@ seconds and rejoins when it's back.
 
 | What you see | What to try |
 |---|---|
+| `dm: bind port 9010: winsock error 10048` | Another `dm` is already running. Stop it, or find it with `Get-Process dm`. If stopping it says access is denied, use an administrator PowerShell |
 | Nothing appears, on any app | Check `dm` is running, and that `dm.exe ls --store media\datasets` lists your project |
 | Works in the Editor but not on Quest | Check the firewall rule, that the network is **Private**, and that the Quest is on the same network |
 | "DataManager(s) announcing" warning in the log | Discovery needs exactly one `dm` on the network. Stop the extra one, or enter an address |

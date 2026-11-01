@@ -9,16 +9,16 @@ Replaces PVLink.py and SendToABR.py (SPEC.md section 12). One file, three uses:
   * Library (plain Python, no ParaView needed): DMSource, the source side of
     the DataManager protocol.
   * Command line: stream an existing ABR media project into a DataManager:
-        python3 DMLink.py --project GDA/live --from-abr path/to/GDA/series
+        python3 DMLink.py --institution GDA --project live --from-abr path/to/GDA/series
 
 Pipeline use
 ------------
     Reader -> DMLink Domain -> ... -> Contour -> DMLink Sender
                                    -> Slice   -> DMLink Sender
 
-DMLink Domain holds the DataManager address and the project name and sends
-the domain bounds. A ParaView session writes one project: with several
-DMLink Domain filters, use the same address and project in each. Each DMLink Sender sends its input as one KeyData item
+DMLink Domain holds the DataManager address, the institution and the project
+(both required), and sends the domain bounds. A ParaView session writes one project: with several
+DMLink Domain filters, use the same address, institution and project in each. Each DMLink Sender sends its input as one KeyData item
 (SPEC.md 6.1-6.2): all point arrays by default ("Arrays" chooses), cell data
 converted to point data, normals computed for surfaces, and the display's
 color-by array and colormap. Everything that changed during one render is
@@ -65,6 +65,19 @@ class DMError(Exception):
 def _str(s):
     b = s.encode('utf-8')
     return struct.pack('<I', len(b)) + b
+
+
+def project_name(institution, project):
+    """The store's name for a project, 'Institution/Project'. Both parts are
+    required, and each is one folder in the store."""
+    # ParaView passes None for an empty field.
+    parts = {'Institution': str(institution or '').strip(), 'Project': str(project or '').strip()}
+    for label, part in parts.items():
+        if not part:
+            raise ValueError('%s is required' % label)
+        if '/' in part or '\\' in part:
+            raise ValueError('%s cannot contain a slash: %s' % (label, part))
+    return '%s/%s' % (parts['Institution'], parts['Project'])
 
 
 class DMSource:
@@ -415,7 +428,7 @@ class DMLinkManager:
     RETRY_SECONDS = 5.0
 
     def __init__(self):
-        self.host, self.port, self.project = '127.0.0.1', DEFAULT_PORT, 'default'
+        self.host, self.port, self.project = '127.0.0.1', DEFAULT_PORT, ''
         self._src = None
         self._staged = {}          # key -> (meta, data); None means REMOVE
         self._backlog = []         # [(time, batch)] not yet stored by the DataManager
@@ -431,10 +444,10 @@ class DMLinkManager:
 
     # -- configuration --
     def configure(self, host, port, project):
-        host, port, project = str(host), int(port), str(project) or 'default'
+        host, port, project = str(host), int(port), str(project)
         if (host, port, project) == (self.host, self.port, self.project):
             return
-        if project != self.project and self._last:
+        if self.project and project != self.project and self._last:
             print('DMLink: project changed from %s to %s; every DMLink Sender in this session '
                   'now writes to %s (one project per session)' % (self.project, project, project),
                   flush=True)
@@ -480,6 +493,11 @@ class DMLinkManager:
             return True
         now = time.time()
         if now < self._next_retry:
+            return False
+        if not self.project:
+            self._next_retry = now + self.RETRY_SECONDS
+            print('DMLink: keeping data until DMLink Domain has an Institution and a Project',
+                  flush=True)
             return False
         try:
             self._src = DMSource(self.host, self.port, self.project, peer_name='ParaView DMLink',
@@ -733,12 +751,17 @@ if _HAVE_PARAVIEW:
 
         def __init__(self):
             super().__init__()
-            self._host, self._port, self._project = '127.0.0.1', DEFAULT_PORT, 'default'
+            self._host, self._port = '127.0.0.1', DEFAULT_PORT
+            self._institution, self._project = '', ''
             self._override = False
             self._range = [0.0, 1.0, 0.0, 1.0, 0.0, 1.0]
 
         def _configure(self):
-            get_manager().configure(self._host, self._port, self._project)
+            try:
+                name = project_name(self._institution, self._project)
+            except ValueError:
+                return   # reported when the filter runs
+            get_manager().configure(self._host, self._port, name)
 
         @smproperty.stringvector(name="Host", default_values="127.0.0.1")
         def SetHost(self, v):
@@ -753,11 +776,19 @@ if _HAVE_PARAVIEW:
             self._configure()
             self.Modified()
 
-        @smproperty.stringvector(name="Project", default_values="default")
-        @smdomain.xml('<Documentation>Project to write in the DataManager store, '
-                      'e.g. Org/Run1. One writer per project.</Documentation>')
+        @smproperty.stringvector(name="Institution", default_values="")
+        @smdomain.xml('<Documentation>Required. Institution that owns the project, '
+                      'e.g. TACC. The store holds it as Institution/Project.</Documentation>')
+        def SetInstitution(self, v):
+            self._institution = v
+            self._configure()
+            self.Modified()
+
+        @smproperty.stringvector(name="Project", default_values="")
+        @smdomain.xml('<Documentation>Required. Project to write in the DataManager store, '
+                      'e.g. Run1. One writer per project.</Documentation>')
         def SetProject(self, v):
-            self._project = v or "default"
+            self._project = v
             self._configure()
             self.Modified()
 
@@ -800,6 +831,11 @@ if _HAVE_PARAVIEW:
             inp = self._pass(inInfo, outInfo)
             if inp is None:
                 return 1
+            try:
+                project_name(self._institution, self._project)
+            except ValueError as exc:
+                print('DMLink Domain: %s' % exc, flush=True)
+                return 0
             self._configure()
             b = tuple(self._range) if self._override else inp.GetBounds()
             get_manager().stage('Bounds/domain', {}, struct.pack('<6f', *b),
@@ -1010,13 +1046,18 @@ def main():
     ap = argparse.ArgumentParser(description='Stream an ABR media project into a DataManager.')
     ap.add_argument('--host', default='127.0.0.1')
     ap.add_argument('--port', type=int, default=DEFAULT_PORT)
-    ap.add_argument('--project', required=True, help='project name to write, e.g. GDA/live')
+    ap.add_argument('--institution', required=True, help='institution that owns the project, e.g. GDA')
+    ap.add_argument('--project', required=True, help='project to write, e.g. live')
     ap.add_argument('--from-abr', required=True, help='ABR project dir (contains KeyData/)')
     ap.add_argument('--delay', type=float, default=0.0, help='seconds between batches')
     args = ap.parse_args()
+    try:
+        project = project_name(args.institution, args.project)
+    except ValueError as exc:
+        ap.error(str(exc))
 
     by_time = read_abr_project(args.from_abr)
-    src = DMSource(args.host, args.port, args.project, peer_name='DMLink.py')
+    src = DMSource(args.host, args.port, project, peer_name='DMLink.py')
     total, t0 = 0, time.time()
     for t in sorted(by_time):
         src.begin(t)

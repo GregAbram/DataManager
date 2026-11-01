@@ -147,7 +147,7 @@ its `datasets` directory.
 Stream an ABR project in as a live source, and watch with the probe:
 
 ```bash
-python3 paraview/DMLink.py --project GDA/live --from-abr path/to/datasets/GDA/series
+python3 paraview/DMLink.py --institution GDA --project live --from-abr path/to/datasets/GDA/series
 ./build/dm_probe --project GDA/live --play --rate 10
 ./build/dm_probe --local ~/dm-store --project GDA/live --play   # in-process, no network
 ```
@@ -162,7 +162,8 @@ Reader → DMLink Domain → … → Contour → DMLink Sender
                            → Slice   → DMLink Sender
 ```
 
-- **DMLink Domain**: DataManager host, TCPPort (9010) and Project; sends the
+- **DMLink Domain**: DataManager host, TCPPort (9010), and the required
+  Institution and Project, stored as `Institution/Project`; sends the
   domain bounds. One project per ParaView session.
 - **DMLink Sender**: sends its input as one KeyData item, named after
   ItemName or after its input (e.g. `Contour1`). Points, lines and surfaces;

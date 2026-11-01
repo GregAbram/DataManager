@@ -85,7 +85,14 @@ dm = start_dm()
 try:
     # ---- 1. topologies, animation, visibility, colormap, empty output, deletion
     wav = Wavelet()
-    dom = DMLinkDomain(Input=wav); dom.TCPPort = PORT; dom.Project = 'T/main'
+    dom = DMLinkDomain(Input=wav); dom.TCPPort = PORT
+    s_unnamed = DMLinkSender(Input=dom); s_unnamed.ItemName = 'unnamed'
+    UpdatePipeline(proxy=s_unnamed)
+    Render(); time.sleep(0.5)
+    check(not os.path.exists(STORE) or not os.listdir(STORE),
+          'nothing stored without an institution and a project')
+    Delete(s_unnamed)
+    dom.Institution = 'T'; dom.Project = 'main'
     con = Contour(Input=dom); con.ContourBy = ['POINTS', 'RTData']; con.Isosurfaces = [150]
     con.ComputeScalars = 1
     s_con = DMLinkSender(Input=con)
