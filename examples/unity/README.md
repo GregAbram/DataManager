@@ -1,0 +1,44 @@
+# Unity examples
+
+Two very small Unity projects that show data from a DataManager, each with one
+scene that runs in the Editor, on Quest and on iOS:
+
+| Project | Renderer |
+|---|---|
+| `PVLink` | ParaView-type rendering (`pvlink/ParaViewLinkUnity`) |
+| `ABR` | ABR rendering (`abrengine`) |
+
+Each project's own code is a few lines in `Assets/Scripts`. What they share (the
+view, the address box, and the build settings) is in `com.tacc.dmexample`. AR
+examples, placed in a room by AprilTags, are in a separate repo.
+
+Open a project with Unity 6000.3.10f1. Its packages load from this repo, so
+keep the repo's folders as they are.
+
+## Running
+
+The [user guide](../../USER_GUIDE.md) goes through this from the start, on Windows.
+Start a DataManager with a project in its store, then:
+
+- **Editor:** open `Assets/Scenes/Example.unity` and press Play. Drag to turn the
+  data; scroll to zoom. Leave the address empty to find the DataManager on the
+  LAN, or enter `host` or `host:port` and press Connect.
+- **Quest:** run **Tools > Example > Build Quest**, then install
+  `Builds/Quest/<name>.apk`. The data appears 1 m in front of you when the app
+  starts, and the DataManager is found on the LAN.
+- **iOS:** run **Tools > Example > Build iOS** on a Mac, then build `Builds/iOS` in
+  Xcode. Drag to turn the data; pinch to zoom. Enter the DataManager's address:
+  iOS blocks LAN discovery unless an app has Apple's multicast entitlement.
+
+ABR needs a project with a state in the store; `abr_server` publishes one.
+
+## Test
+
+With a DataManager running, this checks that data appears, and saves what the
+camera sees:
+
+```bash
+DM_TEST_ADDRESS=127.0.0.1 DM_TEST_SCREENSHOT=$PWD/shot.png Unity -batchmode \
+  -projectPath examples/unity/PVLink -runTests -testPlatform PlayMode \
+  -testResults results.xml -logFile test.log
+```

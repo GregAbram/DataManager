@@ -5,6 +5,8 @@ writes timesteps into a store; Unity and Unreal clients watch them live or
 play them back later, over the network or in-process. The design is in
 [SPEC.md](SPEC.md).
 
+To get started, see the [user guide](USER_GUIDE.md).
+
 ## Layout
 
 | Path | What it is |

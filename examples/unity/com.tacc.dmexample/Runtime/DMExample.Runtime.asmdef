@@ -1,0 +1,5 @@
+{
+  "name": "DMExample.Runtime",
+  "references": ["Unity.InputSystem"],
+  "autoReferenced": true
+}
