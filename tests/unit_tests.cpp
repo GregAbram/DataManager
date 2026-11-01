@@ -1,13 +1,22 @@
-// Unit tests for the core: codec, naming, store. No framework; exits non-zero on failure.
+// Unit tests for the core: codec, naming, store, and playback pacing over real
+// sockets. No framework; exits non-zero on failure.
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <cstdio>
 #include <fstream>
 #include <iostream>
+#include <memory>
+#include <mutex>
 #include <random>
+#include <thread>
+#include <vector>
 
 #include "codec.hpp"
+#include "hub.hpp"
+#include "net.hpp"
+#include "server.hpp"
 #include "store.hpp"
 #include "nlohmann/json.hpp"
 
@@ -216,6 +225,330 @@ static void test_untimed() {
     fs::remove_all(root);
 }
 
+// ---------------------------------------------------------------- playback pacing
+
+using test_clock = std::chrono::steady_clock;
+
+static double since(test_clock::time_point t) {
+    return std::chrono::duration<double>(test_clock::now() - t).count();
+}
+
+static void sleep_s(double s) {
+    std::this_thread::sleep_for(std::chrono::duration<double>(s));
+}
+
+// Polls until pred holds; false if it did not within the time.
+template <class F>
+static bool wait_until(double seconds, F pred) {
+    auto start = test_clock::now();
+    while (!pred()) {
+        if (since(start) > seconds) return false;
+        sleep_s(0.002);
+    }
+    return true;
+}
+
+static const char* const kPacedProject = "Org/Paced";
+
+// A DataManager on a free local port, with a project of a few timesteps and
+// playback at rate 0. A big item, at the first timestep, overfills socket buffers.
+class TestServer {
+public:
+    explicit TestServer(const std::string& name, int send_timeout_seconds = 15, size_t big_item = 0)
+        : root_(temp_dir(name)) {
+        auto ps = ProjectStore::open(root_, kPacedProject, true);
+        CHECK(ps->try_lock_writer("test"));
+        for (int t = 0; t < 4; ++t) {
+            Bytes d = {uint8_t(t), 2, 3, 4};
+            ps->begin_batch(t);
+            ps->stage_item("KeyData/a", meta_for("v", 0, t + 1), d.data(), d.size());
+            if (t == 0 && big_item) {
+                Bytes big(big_item);
+                ps->stage_item("KeyData/big", meta_for("v", 0, 1), big.data(), big.size());
+            }
+            ps->commit_batch();
+        }
+        ps->unlock_writer();
+
+        HubOptions ho;
+        ho.store_root = root_;
+        ho.default_rate = 0;
+        hub_ = std::make_unique<Hub>(ho);
+        std::mt19937 rng{std::random_device{}()};
+        for (int attempt = 0; !server_; ++attempt) {
+            ServerOptions so;
+            so.host = "127.0.0.1";
+            so.port = uint16_t(20000 + rng() % 40000);
+            so.discovery = false;
+            so.send_timeout_seconds = send_timeout_seconds;
+            auto s = std::make_unique<Server>(*hub_, so);
+            try {
+                s->start();
+                server_ = std::move(s);
+            } catch (const NetError&) {
+                if (attempt == 20) throw;
+            }
+        }
+    }
+    ~TestServer() {
+        server_->stop();
+        server_.reset();
+        hub_.reset();
+        std::error_code ec;
+        fs::remove_all(root_, ec);
+    }
+    uint16_t port() const { return server_->port(); }
+    int connections() const { return server_->connections(); }
+
+private:
+    fs::path root_;
+    std::unique_ptr<Hub> hub_;
+    std::unique_ptr<Server> server_;
+};
+
+static Socket connect_with_hello(uint16_t port, uint8_t role) {
+    Socket s = Socket::connect_tcp("127.0.0.1", port, 2000);
+    Hello h;
+    h.role = role;
+    h.peer_name = "unit_tests";
+    h.project = kPacedProject;
+    send_frame(s, kHello, encode_hello(h));
+    return s;
+}
+
+// Reads everything and acks every batch, until told to hold its acks.
+class TestClient {
+public:
+    TestClient(uint16_t port, uint8_t role = kRoleClient) : sock_(connect_with_hello(port, role)) {
+        reader_ = std::thread([this] { read_loop(); });
+    }
+    ~TestClient() {
+        sock_.shutdown();
+        reader_.join();
+    }
+
+    void play() { send(kPlay, {}); }
+    void pause() { send(kPause, {}); }
+    void set_rate(double r) {
+        Writer w;
+        w.f64(r);
+        send(kSetRate, w.buf);
+    }
+
+    void hold_acks() {
+        std::lock_guard<std::mutex> lk(mu_);
+        holding_ = true;
+    }
+    void release_acks() {
+        uint64_t id;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            holding_ = false;
+            id = held_batch_;
+            held_batch_ = 0;
+        }
+        if (id) ack(id);
+    }
+    bool has_held_batch() {
+        std::lock_guard<std::mutex> lk(mu_);
+        return held_batch_ != 0;
+    }
+
+    size_t batches() {
+        std::lock_guard<std::mutex> lk(mu_);
+        return batch_ends_.size();
+    }
+    std::vector<test_clock::time_point> batch_ends() {
+        std::lock_guard<std::mutex> lk(mu_);
+        return batch_ends_;
+    }
+    size_t state_count() {
+        std::lock_guard<std::mutex> lk(mu_);
+        return state_count_;
+    }
+    PlaybackState state() {
+        std::lock_guard<std::mutex> lk(mu_);
+        return state_;
+    }
+
+private:
+    void send(uint16_t type, const Bytes& payload) { send_frame(sock_, type, payload, &send_mu_); }
+    void ack(uint64_t id) {
+        Writer w;
+        w.u64(id);
+        w.u32(0);
+        send(kBatchAck, w.buf);
+    }
+    void read_loop() {
+        try {
+            Frame f;
+            while (recv_frame(sock_, f)) {
+                if (f.type == kPlaybackState) {
+                    PlaybackState s = decode_playback_state(f.payload);
+                    std::lock_guard<std::mutex> lk(mu_);
+                    state_ = s;
+                    ++state_count_;
+                } else if (f.type == kBatchEnd) {
+                    uint64_t id = Reader(f.payload).u64();
+                    bool hold;
+                    {
+                        std::lock_guard<std::mutex> lk(mu_);
+                        batch_ends_.push_back(test_clock::now());
+                        hold = holding_;
+                        if (hold) held_batch_ = id;
+                    }
+                    if (!hold) ack(id);
+                }
+            }
+        } catch (const std::exception&) {
+            // Closed by the destructor or the server; the checks see it stop.
+        }
+    }
+
+    Socket sock_;
+    std::mutex send_mu_;
+    std::mutex mu_;
+    bool holding_ = false;
+    uint64_t held_batch_ = 0;
+    std::vector<test_clock::time_point> batch_ends_;
+    size_t state_count_ = 0;
+    PlaybackState state_;
+    std::thread reader_;
+};
+
+// The longest time without a batch, from batch `from` on.
+static double longest_gap(const std::vector<test_clock::time_point>& ends, size_t from) {
+    double gap = 0;
+    for (size_t i = from + 1; i < ends.size(); ++i)
+        gap = std::max(gap, std::chrono::duration<double>(ends[i] - ends[i - 1]).count());
+    return gap;
+}
+
+// A client that stops acking pauses the others for about 2 s, and gets what it
+// missed when it acks.
+static void test_stalled_client() {
+    TestServer srv("stalled");
+    TestClient a(srv.port()), b(srv.port());
+    a.play();
+    CHECK(wait_until(2, [&] { return a.batches() >= 5 && b.batches() >= 5; }));
+
+    b.hold_acks();
+    CHECK(wait_until(2, [&] { return b.has_held_batch(); }));
+    sleep_s(1);   // well inside the pause; anything already sent has arrived
+    size_t a_before = a.batches(), b_batches = b.batches(), b_states = b.state_count();
+
+    CHECK(wait_until(3, [&] { return a.batches() > a_before; }));
+    auto ends = a.batch_ends();
+    if (ends.size() > a_before) {
+        double pause = std::chrono::duration<double>(ends[a_before] - ends[a_before - 1]).count();
+        std::cout << "  paced client paused " << pause << " s\n";
+        CHECK(pause > 1.7 && pause < 3);
+    }
+
+    // No longer than that: the responsive client runs on while the other is stalled.
+    size_t resumed_at = a_before;
+    sleep_s(0.5);
+    CHECK(a.batches() > resumed_at + 5);
+    CHECK(longest_gap(a.batch_ends(), resumed_at) < 1);
+    CHECK(b.batches() == b_batches);
+    CHECK(b.state_count() == b_states);   // not sent playback state while stalled
+
+    // A pause it did not hear about reaches it as soon as it acks.
+    CHECK(b.state().playing);
+    a.pause();
+    CHECK(wait_until(1, [&] { return !a.state().playing; }));
+    sleep_s(0.1);
+    CHECK(b.state().playing);
+    b.release_acks();
+    CHECK(wait_until(1, [&] { return !b.state().playing; }));
+
+    // Both are paced together again.
+    size_t a_again = a.batches(), b_again = b.batches();
+    a.play();
+    CHECK(wait_until(1, [&] { return a.batches() > a_again + 5 && b.batches() > b_again + 5; }));
+    CHECK(b.state().playing);
+}
+
+// A rate change is noticed during a wait at rate 0, not after it.
+static void test_rate_change_during_wait() {
+    TestServer srv("rate");
+    TestClient control(srv.port(), kRoleControl), held(srv.port());
+    held.hold_acks();   // the ticker waits on this client's ack
+    control.play();
+    CHECK(wait_until(2, [&] { return held.has_held_batch() && control.state().playing; }));
+
+    std::vector<double> latencies;
+    for (int round = 0; round < 5; ++round) {
+        control.set_rate(0);
+        CHECK(wait_until(1, [&] { return control.state().rate == 0; }));
+        sleep_s(0.04);   // the ticker is in its wait
+        double t = control.state().time;
+        auto start = test_clock::now();
+        control.set_rate(1000);
+        CHECK(wait_until(1, [&] { return control.state().time != t; }));
+        latencies.push_back(since(start));
+    }
+    std::sort(latencies.begin(), latencies.end());
+    std::cout << "  rate change took effect in " << latencies[latencies.size() / 2] << " s\n";
+    CHECK(latencies[latencies.size() / 2] < 0.1);   // the ticker's wait times out at 0.25 s
+}
+
+// Rate 0 needs a client to pace by; control connections are not.
+static void test_control_only_does_not_advance() {
+    TestServer srv("control");
+    TestClient control(srv.port(), kRoleControl);
+    control.play();
+    CHECK(wait_until(1, [&] { return control.state().playing; }));
+    double t = control.state().time;
+    size_t states = control.state_count();
+    sleep_s(0.75);
+    CHECK(control.state().time == t);
+    CHECK(control.state_count() == states);
+
+    // A client joining starts it; the last one leaving stops it.
+    {
+        TestClient client(srv.port());
+        CHECK(wait_until(1, [&] { return control.state().time != t; }));
+    }
+    CHECK(wait_until(1, [&] { return srv.connections() == 1; }));
+    sleep_s(0.1);
+    t = control.state().time;
+    states = control.state_count();
+    sleep_s(0.5);
+    CHECK(control.state().time == t);
+    CHECK(control.state_count() == states);
+}
+
+// A client that says HELLO and never reads fills its socket. The others carry on
+// once it is stalled, and it is disconnected when sends to it time out. That takes
+// more than one timeout: a send that timed out part way returns what it sent, and
+// send_all tries again.
+static void test_client_that_never_reads() {
+    CHECK(ServerOptions{}.send_timeout_seconds == 15);
+    const int timeout = 2;
+    TestServer srv("never_reads", timeout, size_t(32) << 20);
+    TestClient a(srv.port());
+    a.play();
+    CHECK(wait_until(5, [&] { return a.batches() >= 5; }));
+    CHECK(srv.connections() == 1);
+
+    auto start = test_clock::now();
+    Socket silent = connect_with_hello(srv.port(), kRoleClient);
+    CHECK(wait_until(1, [&] { return srv.connections() == 2; }));
+    size_t a_at_connect = a.batches();
+
+    CHECK(wait_until(15, [&] { return srv.connections() == 1; }));
+    double disconnected = since(start);
+    std::cout << "  silent client disconnected after " << disconnected << " s\n";
+    CHECK(disconnected > timeout - 0.5);
+
+    size_t a_gone = a.batches();
+    CHECK(wait_until(1, [&] { return a.batches() > a_gone + 5; }));
+    double gap = longest_gap(a.batch_ends(), a_at_connect - 1);
+    std::cout << "  other client's longest wait " << gap << " s\n";
+    CHECK(gap > 1.7 && gap < 3);   // stalled after 2 s, disconnected after 4 s or more
+}
+
 // Imports a copy of ABR media data if the sample exists on this machine.
 static void test_abr_import(const char* sample) {
     if (!sample || !fs::exists(sample)) {
@@ -263,6 +596,10 @@ int main(int argc, char** argv) {
     test_names();
     test_store();
     test_untimed();
+    test_stalled_client();
+    test_rate_change_during_wait();
+    test_control_only_does_not_advance();
+    test_client_that_never_reads();
     // Optional: an ABR media project to import, e.g. .../datasets/GDA/series
     test_abr_import(argc > 1 ? argv[1] : std::getenv("DM_ABR_SAMPLE"));
     if (failures) {
