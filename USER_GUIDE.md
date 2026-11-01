@@ -1,21 +1,59 @@
 # User guide: Windows
 
-From a GitHub clone to your data on screen and on a Quest. There are two ways to
-render it, and both start the same way:
+From a GitHub clone to your data on screen and on a Quest.
+
+## Overview
+
+ParaView sends data to a server called `dm`, which stores it and serves it to any
+number of apps. Each app renders the data in one of two ways:
 
 | Path | Looks | Set up in |
 |---|---|---|
 | **PVLink** | Colors and geometry as they are in ParaView | ParaView |
 | **ABR** | Styled with colormaps, glyphs and textures | A browser, using `abr_server` |
 
+```
+   ParaView                    +--------------+
+   + DMLink.py                 | Browser      |
+       |                       |              |
+       |                       |  abr_server  |
+       |                       +--------------+
+       |                               |
+       | data                          | state and VisAssets
+       v                               v
+  +-----------------------------------------+
+  |                   dm                    |
+  |   stores the data, serves it to apps,   |
+  |   and keeps their playback in step      |
+  +-----------------------------------------+
+       |                               |
+       | data                          | data, state and VisAssets
+       v                               v
+  +-------------------+         +-------------------+
+  | PVLink app        |         | ABR app           |
+  | Unity or Unreal   |         | Unity only        |
+  |                   |         |                   |
+  | PVLink            |         | ABREngine         |
+  | connection to dm  |         | connection to dm  |
+  +-------------------+         +-------------------+
+```
+
+### Components
+
+| Component | What it does | In this repo |
+|---|---|---|
+| **`dm`** | The server. Stores data and serves it to apps over the network | `src`, `tools`; you build `dm.exe` |
+| **`DMLink.py`** | ParaView plugin that sends your pipeline's data to `dm` | `paraview` |
+| **DataManager Unity package** | Connects a Unity app to `dm`. Both renderers use it | `unity/com.tacc.datamanager` |
+| **PVLink** | ParaView-type rendering, for Unity and for Unreal | `pvlink` |
+| **ABREngine** | ABR rendering in Unity | `abrengine` |
+| **`abr_server`** | Browser tool for styling data for ABR. Publishes the result, called a state, through `dm` | `abr_server` |
+| **Examples** | One small Unity project per renderer, used in this guide | `examples/unity` |
+
+### Using this guide
+
 Do [Part 1](#part-1-set-up) first, then [Part 2: PVLink](#part-2-pvlink),
 [Part 3: ABR](#part-3-abr), or both. They can run at once on the same project.
-
-```
-ParaView (DMLink.py)  ->  dm  ->  PVLink app (Editor or Quest)
-                           |  ->  ABR app (Editor or Quest)
-abr_server (browser)  ->   |
-```
 
 ## Part 1: Set up
 
