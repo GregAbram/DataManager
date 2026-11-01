@@ -58,6 +58,7 @@ Socket& Socket::operator=(Socket&& o) noexcept {
     if (this != &o) {
         close();
         s_ = o.s_;
+        send_timeout_seconds_ = o.send_timeout_seconds_;
         o.s_ = invalid();
     }
     return *this;
@@ -71,17 +72,21 @@ void Socket::close() {
 }
 
 void Socket::shutdown() {
-    if (valid()) ::shutdown(s_, DM_SHUT);
+    if (!valid()) return;
+    ::shutdown(s_, DM_SHUT);
+#ifdef _WIN32
+    // Winsock fails later calls after shutdown, but not a recv already blocked.
+    CancelIoEx(reinterpret_cast<HANDLE>(s_), nullptr);
+#endif
 }
 
 void Socket::set_send_timeout(int seconds) {
-#ifdef _WIN32
-    DWORD t = DWORD(seconds) * 1000;
-#else
-    timeval t{};
-    t.tv_sec = seconds;
+    send_timeout_seconds_ = seconds;
+#ifndef _WIN32
+    // send() on macOS can block even when passed MSG_DONTWAIT. send_timed and
+    // recv_exact wait with poll instead.
+    fcntl(s_, F_SETFL, fcntl(s_, F_GETFL, 0) | O_NONBLOCK);
 #endif
-    setsockopt(s_, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&t), sizeof t);
 }
 
 void Socket::set_nodelay() {
@@ -199,8 +204,45 @@ Socket Socket::accept(std::string* peer_addr) {
     return out;
 }
 
+// One deadline for the whole of n bytes. SO_SNDTIMEO alone is not one: the kernel
+// restarts it on any progress, and a peer that has stopped reading still takes a
+// little now and then as its receive window grows.
+void Socket::send_timed(const char* c, size_t n) {
+    using clock = std::chrono::steady_clock;
+    auto deadline = clock::now() + std::chrono::seconds(send_timeout_seconds_);
+    while (n > 0) {
+        auto left = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - clock::now()).count();
+        if (left <= 0) throw NetError("send: timed out");
+#ifdef _WIN32
+        DWORD t = DWORD(left);
+        setsockopt(s_, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&t), sizeof t);
+        ssize_t r = ::send(s_, c, int(n), 0);
+#else
+        pollfd pfd{s_, POLLOUT, 0};
+        if (poll(&pfd, 1, int(left)) <= 0) continue;
+#if defined(MSG_NOSIGNAL)
+        ssize_t r = ::send(s_, c, n, MSG_NOSIGNAL);
+#else
+        ssize_t r = ::send(s_, c, n, 0);
+#endif
+        if (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) continue;
+#endif
+        if (r <= 0) throw NetError("send: " + last_error());
+        c += r;
+        n -= size_t(r);
+    }
+}
+
 void Socket::send_all(const void* p, size_t n) {
     const char* c = static_cast<const char*>(p);
+    if (send_timeout_seconds_ > 0) {
+        // In pieces, so that a large item to a slow client that is still reading
+        // can take as long as it needs.
+        const size_t piece = size_t(1) << 20;
+        for (; n > piece; c += piece, n -= piece) send_timed(c, piece);
+        if (n > 0) send_timed(c, n);
+        return;
+    }
     while (n > 0) {
         size_t chunk = n > (1u << 30) ? (1u << 30) : n;
 #if defined(MSG_NOSIGNAL)
@@ -227,6 +269,11 @@ bool Socket::recv_exact(void* p, size_t n) {
         if (r < 0) {
 #ifndef _WIN32
             if (errno == EINTR) continue;
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {   // see set_send_timeout
+                pollfd pfd{s_, POLLIN, 0};
+                poll(&pfd, 1, -1);
+                continue;
+            }
 #endif
             throw NetError("recv: " + last_error());
         }

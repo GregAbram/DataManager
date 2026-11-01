@@ -25,7 +25,7 @@ public:
     Socket() = default;
     explicit Socket(socket_t s) : s_(s) {}
     ~Socket() { close(); }
-    Socket(Socket&& o) noexcept : s_(o.s_) { o.s_ = invalid(); }
+    Socket(Socket&& o) noexcept : s_(o.s_), send_timeout_seconds_(o.send_timeout_seconds_) { o.s_ = invalid(); }
     Socket& operator=(Socket&& o) noexcept;
     Socket(const Socket&) = delete;
     Socket& operator=(const Socket&) = delete;
@@ -38,7 +38,9 @@ public:
     void close();
     void shutdown();   // unblocks a thread blocked in recv on this socket
     void set_nodelay();
-    void set_send_timeout(int seconds);   // a send blocked this long fails
+    // Once set, send_all fails if a peer takes longer than this to accept 1 MB,
+    // however little it accepts along the way. Call before sharing the socket.
+    void set_send_timeout(int seconds);
 
     void send_all(const void* p, size_t n);
     // Returns false if the peer closed cleanly before any byte was read.
@@ -48,7 +50,10 @@ public:
     static socket_t invalid();
 
 private:
+    void send_timed(const char* p, size_t n);
+
     socket_t s_ = invalid();
+    int send_timeout_seconds_ = 0;   // 0: sends block for as long as it takes
 };
 
 // Frame I/O. send_frame holds `mu` (if given) for the whole frame so

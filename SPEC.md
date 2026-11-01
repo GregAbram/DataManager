@@ -286,6 +286,13 @@ playback position, skipping any positions the client missed. A slow client
 therefore shows fewer timesteps, never falls further behind, and never slows
 other clients.
 
+A client with a batch out and no progress for 2 s is **stalled**: playback at
+rate 0 does not wait for it, and it is not sent `PLAYBACK_STATE` until it acks,
+when it gets the current state. A client that takes more than 15 s to accept
+1 MB is disconnected, whatever it accepts along the way; a large item to a slow
+client that is still reading can take as long as it needs. Sending to one client
+never delays another. Clients reconnect (section 9).
+
 ### 5.5 Playback control
 
 Each project being served has one playback position, owned by the DM and
@@ -313,7 +320,8 @@ DM → client:
 | 41 | `PROJECT_LIST` | `u32 count`, then `count × string` |
 
 The DM sends `PLAYBACK_STATE` right after `WELCOME` and whenever any field
-changes. Times are the union of entry times over all items of the project
+changes. It always carries the latest values, so several quick changes can
+arrive as one, and it can arrive between the frames of a batch. Times are the union of entry times over all items of the project
 ("timesteps"). `STEP` and `SET_RATE` count in those timesteps.
 
 Default state for a project: paused at its latest time; `follow_live` on

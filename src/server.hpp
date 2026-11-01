@@ -20,7 +20,7 @@ struct ServerOptions {
     bool discovery = true;
     uint16_t discovery_port = 9011;
     std::string name;   // announced; defaults to the host name
-    int send_timeout_seconds = 15;   // a client that stops reading is disconnected
+    int send_timeout_seconds = 15;   // a client this long accepting 1 MB is disconnected
 };
 
 class Server {

@@ -520,12 +520,10 @@ static void test_control_only_does_not_advance() {
 }
 
 // A client that says HELLO and never reads fills its socket. The others carry on
-// once it is stalled, and it is disconnected when sends to it time out. That takes
-// more than one timeout: a send that timed out part way returns what it sent, and
-// send_all tries again.
+// once it is stalled, and it is disconnected when the send times out.
 static void test_client_that_never_reads() {
     CHECK(ServerOptions{}.send_timeout_seconds == 15);
-    const int timeout = 2;
+    const int timeout = 4;   // longer than the 2 s it takes to count as stalled
     TestServer srv("never_reads", timeout, size_t(32) << 20);
     TestClient a(srv.port());
     a.play();
@@ -537,16 +535,118 @@ static void test_client_that_never_reads() {
     CHECK(wait_until(1, [&] { return srv.connections() == 2; }));
     size_t a_at_connect = a.batches();
 
-    CHECK(wait_until(15, [&] { return srv.connections() == 1; }));
+    CHECK(wait_until(timeout + 11, [&] { return srv.connections() == 1; }));
     double disconnected = since(start);
     std::cout << "  silent client disconnected after " << disconnected << " s\n";
-    CHECK(disconnected > timeout - 0.5);
+    CHECK(disconnected > timeout - 0.5 && disconnected < timeout + 1);
 
     size_t a_gone = a.batches();
     CHECK(wait_until(1, [&] { return a.batches() > a_gone + 5; }));
     double gap = longest_gap(a.batch_ends(), a_at_connect - 1);
     std::cout << "  other client's longest wait " << gap << " s\n";
-    CHECK(gap > 1.7 && gap < 3);   // stalled after 2 s, disconnected after 4 s or more
+    CHECK(gap > 1.7 && gap < 3);   // stalled after 2 s, disconnected after 4 s
+}
+
+// With a timed rate nobody waits for a client's ack, so a client that never reads
+// must not delay anyone at all, even in the 2 s before it counts as stalled: not
+// the ticker, and not another client's control message.
+static void test_client_that_never_reads_at_timed_rate() {
+    const int timeout = 2;
+    TestServer srv("never_reads_timed", timeout, size_t(32) << 20);
+    TestClient a(srv.port());
+    a.set_rate(10);
+    a.play();
+    CHECK(wait_until(5, [&] { return a.batches() >= 3; }));
+
+    auto start = test_clock::now();
+    Socket silent = connect_with_hello(srv.port(), kRoleClient);
+    CHECK(wait_until(1, [&] { return srv.connections() == 2; }));
+    size_t a_at_connect = a.batches();
+
+    sleep_s(0.5);   // the silent client's socket is full by now, and it is not yet stalled
+    a.set_rate(20);
+    CHECK(wait_until(0.5, [&] { return a.state().rate == 20; }));
+
+    CHECK(wait_until(timeout + 11, [&] { return srv.connections() == 1; }));
+    double disconnected = since(start);
+    std::cout << "  silent client disconnected after " << disconnected << " s\n";
+    CHECK(disconnected > timeout - 0.5 && disconnected < timeout + 1);
+
+    size_t a_gone = a.batches();
+    CHECK(wait_until(1, [&] { return a.batches() > a_gone; }));
+    double gap = longest_gap(a.batch_ends(), a_at_connect - 1);
+    std::cout << "  other client's longest wait " << gap << " s\n";
+    CHECK(gap < 0.75);
+    CHECK(a.batches() > a_at_connect + 2 * size_t(timeout));
+}
+
+// A send fails on time when the peer is not reading, and a slow peer that is
+// reading gets through a large send that takes longer than the timeout.
+static void test_send_timeout() {
+    Socket listener;
+    uint16_t port = 0;
+    std::mt19937 rng{std::random_device{}()};
+    for (int attempt = 0; !listener.valid(); ++attempt) {
+        port = uint16_t(20000 + rng() % 40000);
+        try {
+            listener = Socket::listen_tcp("127.0.0.1", port);
+        } catch (const NetError&) {
+            if (attempt == 20) throw;
+        }
+    }
+    const int timeout = 1;
+    Bytes big(size_t(32) << 20);
+
+    // Reads nothing.
+    {
+        Socket peer = Socket::connect_tcp("127.0.0.1", port, 2000);
+        Socket s = listener.accept(nullptr);
+        s.set_send_timeout(timeout);
+        Socket moved = std::move(s);   // the server moves it after setting the timeout
+        auto start = test_clock::now();
+        bool threw = false;
+        try {
+            moved.send_all(big.data(), big.size());
+        } catch (const NetError&) {
+            threw = true;
+        }
+        std::cout << "  send to a client not reading failed after " << since(start) << " s\n";
+        CHECK(threw);
+        CHECK(since(start) > timeout - 0.5 && since(start) < timeout + 1);
+    }
+
+    // Reads all of it, at a pace that takes longer than the timeout.
+    {
+        Socket peer = Socket::connect_tcp("127.0.0.1", port, 2000);
+        Socket s = listener.accept(nullptr);
+        s.set_send_timeout(timeout);
+        size_t got = 0;
+        std::thread slow([&] {
+            std::vector<uint8_t> buf(size_t(1) << 20);
+            try {
+                while (got < big.size()) {
+                    size_t n = std::min(buf.size(), big.size() - got);
+                    if (!peer.recv_exact(buf.data(), n)) break;
+                    got += n;
+                    sleep_s(0.05);   // 20 MB/s: 1.6 s in all
+                }
+            } catch (const std::exception&) {
+            }
+        });
+        auto start = test_clock::now();
+        bool threw = false;
+        try {
+            s.send_all(big.data(), big.size());
+        } catch (const NetError&) {
+            threw = true;
+        }
+        double took = since(start);
+        s.shutdown();
+        slow.join();
+        CHECK(!threw);
+        CHECK(got == big.size());
+        CHECK(took > timeout);
+    }
 }
 
 // Imports a copy of ABR media data if the sample exists on this machine.
@@ -600,6 +700,8 @@ int main(int argc, char** argv) {
     test_rate_change_during_wait();
     test_control_only_does_not_advance();
     test_client_that_never_reads();
+    test_client_that_never_reads_at_timed_rate();
+    test_send_timeout();
     // Optional: an ABR media project to import, e.g. .../datasets/GDA/series
     test_abr_import(argc > 1 ? argv[1] : std::getenv("DM_ABR_SAMPLE"));
     if (failures) {

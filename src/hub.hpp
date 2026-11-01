@@ -58,6 +58,8 @@ private:
     void sender_loop();
     void send_batch();
     void notify();
+    void send_due_state();
+    void post_state();   // the sender thread sends it; never blocks the caller
     bool stalled_locked() const {   // mu_ held
         return outstanding_ != 0 && std::chrono::steady_clock::now() - last_progress_ > kStalledAfter;
     }
@@ -83,6 +85,7 @@ private:
     // gone, and neither paced for nor sent playback state until it acks.
     std::chrono::steady_clock::time_point last_progress_{};
     double last_time_ = std::numeric_limits<double>::quiet_NaN();
+    bool state_due_ = false;                     // PLAYBACK_STATE to send: the latest, when it goes
     bool closing_ = false;
     std::thread sender_;
 };

@@ -100,19 +100,41 @@ void ClientSession::notify() {
     cv_.notify_all();
 }
 
+void ClientSession::post_state() {
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        state_due_ = true;
+    }
+    cv_.notify_all();
+}
+
+void ClientSession::send_due_state() {
+    std::shared_ptr<ServedProject> p;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (!state_due_) return;
+        state_due_ = false;
+        p = project_;
+    }
+    if (p) sink_->send(kPlaybackState, 0, encode_playback_state(p->state()));
+}
+
 void ClientSession::sender_loop() {
     for (;;) {
+        bool batch_due;
         {
             std::unique_lock<std::mutex> lk(mu_);
-            cv_.wait(lk, [&] {
-                return closing_ ||
-                       (project_ && outstanding_ == 0 && hello_.role == kRoleClient &&
-                        project_->generation() != sent_generation_);
-            });
+            auto due = [&] {
+                return project_ && outstanding_ == 0 && hello_.role == kRoleClient &&
+                       project_->generation() != sent_generation_;
+            };
+            cv_.wait(lk, [&] { return closing_ || state_due_ || due(); });
             if (closing_) return;
+            batch_due = due();
         }
         try {
-            send_batch();
+            send_due_state();
+            if (batch_due) send_batch();
         } catch (const std::exception& e) {
             hub_.log("client " + peer_ + ": " + e.what());
             sink_->close();
@@ -199,8 +221,11 @@ void ClientSession::send_batch() {
         } else {
             sink_->send(kItem, 0, encode_client_item(s->key, s->entry.hash, meta, data.data(), data.size()));
         }
-        std::lock_guard<std::mutex> lk(mu_);
-        last_progress_ = std::chrono::steady_clock::now();
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            last_progress_ = std::chrono::steady_clock::now();
+        }
+        send_due_state();
     }
 
     Writer be;
@@ -248,7 +273,7 @@ void ClientSession::on_frame(Frame& f) {
         if (!dropped.empty()) hub_.log("client " + peer_ + " dropped " + std::to_string(dropped.size()) + " item(s)");
         if (was_stalled) {
             hub_.log("client " + peer_ + " resumed");
-            if (p) sink_->send(kPlaybackState, 0, encode_playback_state(p->state()));
+            post_state();
         }
         if (acked) {
             cv_.notify_all();
@@ -333,8 +358,7 @@ void ServedProject::add_client(const std::shared_ptr<ClientSession>& c) {
         std::lock_guard<std::mutex> lk(mu_);
         clients_.push_back(c);
     }
-    c->sink_->send(kPlaybackState, 0, encode_playback_state(state()));
-    c->notify();
+    c->post_state();
 }
 
 void ServedProject::remove_client(ClientSession* c) {
@@ -372,15 +396,15 @@ void ServedProject::changed_locked(bool) {
     ++generation_;
 }
 
+// Whatever is calling (the ticker, another client's connection) must not wait on
+// a client's socket, so each client's own sender thread does the sending.
 void ServedProject::broadcast_state() {
-    PlaybackState s = state();
     std::vector<std::shared_ptr<ClientSession>> cl;
     {
         std::lock_guard<std::mutex> lk(mu_);
         for (auto& w : clients_)
             if (auto c = w.lock()) cl.push_back(c);
     }
-    Bytes payload = encode_playback_state(s);
     for (auto& c : cl) {
         // A stalled client's socket may be full; it gets the state when it acks.
         bool stalled;
@@ -388,13 +412,8 @@ void ServedProject::broadcast_state() {
             std::lock_guard<std::mutex> lk(c->mu_);
             stalled = c->stalled_locked();
         }
-        if (!stalled) {
-            try {
-                c->sink_->send(kPlaybackState, 0, payload);
-            } catch (...) {
-            }
-        }
-        c->notify();
+        if (stalled) c->notify();
+        else c->post_state();
     }
     cv_.notify_all();
 }
