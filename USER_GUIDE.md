@@ -168,8 +168,11 @@ build-win\dm.exe --store media\datasets
       expression to `coordsX`, and press **Apply**.
    3. Add a second **Calculator** after the first. Set **Result Array Name** to `Y` and
       the expression to `coordsY`, and press **Apply**.
-   4. Add a **Contour** filter after the second Calculator.
+   4. Add a **Contour** filter after the second Calculator. Set **Contour By** to
+      `RTData` and the isosurface value to `150`, and press **Apply**.
    5. Add a **DMLink Sender** filter after the Contour, and press **Apply**.
+   6. With the DMLink Sender selected, set its coloring to `X`, using the **Coloring**
+      drop-down in the toolbar or Properties panel. Its colors are sent with the data.
 3. To see it change over time, step through the animation. Each timestep is stored.
 
 To check that it arrived:
@@ -195,6 +198,13 @@ build-win\dm.exe ls --store media\datasets Demo/wavelet
 The data appears in the Game view. Drag to turn it and scroll to zoom. The box at the
 top finds `dm` by itself when left empty. To name a machine, enter `host` or
 `host:port` and press **Connect**.
+
+Now change the data live. Leave Unity playing, and in ParaView:
+
+1. Select the DMLink Sender and set its coloring to `Y`. The colors change in the Game
+   view.
+2. Select the Contour, change its isosurface value, for example to `200`, and press
+   **Apply**. The surface changes in the Game view.
 
 ### On Quest
 
@@ -302,4 +312,5 @@ seconds and rejoins when it's back.
 | ABR shows nothing, PVLink shows data | The project has no state yet. Style it at <http://localhost:8000>, and check `project` in `abr_server.cfg` |
 | Browser edits don't reach the apps | Check `enabled = true` in `abr_server.cfg`, and that the firewall rule exists. Restart with `docker restart abr` |
 | `docker: ... name "/abr" is already in use` | It's already created. Run `docker start abr` |
+| ABR uses a project or settings you didn't choose, and its log says `Using external configuration file` | The `ABR_ROOT` environment variable points to an `abr.json`, which overrides the project's settings. Clear the variable, quit Unity Hub fully, including from the system tray, and reopen it |
 | Wrong project shown | Apps show the most recently written project. Write to it again, or stop the others |

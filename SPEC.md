@@ -7,7 +7,9 @@ server shared by PVLink and ABR. It replaces PVLink's
 `DataManager/datamanager.py` and the data loading, caching and socket
 listening built into ABREngine.
 
-Section 13 records decisions taken while drafting.
+Section 13 records decisions taken while drafting. Section 14 is a planned
+redesign of states and time, not yet implemented; sections 1–13 describe what
+the code does today.
 
 ---
 
@@ -790,3 +792,185 @@ Reviewed and accepted 2026-10-13.
     wins, no history; written by any connection with `PUT`, without the
     writer lock; a key is timed or untimed, never both. ABR state and
     VisAssets travel with the project, so recordings play anywhere.
+    Section 14 plans to replace this for states and VisAssets.
+
+---
+
+## 14. Planned: states and time
+
+**Status: agreed design, not implemented.** Protocol version 2.0. Nothing here
+is in the code yet. Message numbers are proposals.
+
+### 14.1 Goals
+
+- A state is independent of where its data is. It references KeyData, which can
+  come from several projects.
+- A state reaches apps only after it has a name.
+- Every connection references a state, and the clients of a state move through time
+  together. Clients decide what time to show and how to move through it; the DM
+  carries out those requests and keeps the clients of each state in step.
+
+### 14.2 Assumption: one time frame
+
+All datasets used together share one time frame: a time value means the same thing
+in each. The DM compares times as plain numbers, and states have no offsets or
+scales. Nothing enforces this. abr_server warns when data added to a state has a
+time range that doesn't overlap the rest of the state.
+
+### 14.3 States
+
+A state is stored in the DM by name, outside any project.
+
+- **Save As** in abr_server saves the state under a name and makes it the current
+  state. Until a state has a name, nothing is sent to apps.
+- After Save As, edits go live: each one saves to that name and reaches apps. Save
+  As again makes a copy, which becomes current.
+- A connection names the state it references. One that names none uses the DM's
+  **current state**, the default. Save As moves connections on the default to the new
+  state; connections that named a state stay on it.
+- A connection can switch states. It gets that state's current time, and only the data
+  it doesn't already hold.
+- A DM serves any number of states at once, so separate rooms can share a DM.
+- VisAssets are stored by UUID outside any project, shared by all states.
+- A state's data references are full item addresses, as they are today:
+  `Org/Project/KeyData/Name`.
+- abr_server's `project` setting goes away. It reads the current state on startup.
+- `State/abr` items in existing projects are ignored and not imported.
+
+An app no longer chooses a project. It gets its state from the DM, and requests the
+items that state references. It does the same when that state changes.
+
+The DM doesn't read inside a state. A stored state has two parts, used by clients:
+
+```json
+{
+  "data": ["Org/Project/*"],
+  "abr": { }
+}
+```
+
+- `data`: the items a PVLink app shows, by full address or `Org/Project/*`.
+- `abr`: the ABR state, edited through abr_server. It's absent until someone styles it.
+
+**States from ParaView.** DMLink Domain has an optional **State** field. Left empty, it
+uses `Institution-Project`. DMLink creates that state if it doesn't exist, adds its
+project to `data` if it isn't there, and leaves `abr` alone. A state it creates becomes
+current if the DM has none. So a ParaView user who never opens abr_server still has a
+state, and PVLink apps can use it.
+
+Store layout additions, with dot names so they can't collide with an `Org`:
+
+```
+<store>/
+  .states/<name>.json
+  .states/current             name of the current state
+  .visassets/<uuid>/
+```
+
+### 14.4 Clients choose their items
+
+A connection is no longer attached to one project for reading. A client declares
+the items it wants, by full address, and can change them at any time:
+
+- ABR: the KeyData its current state references, and the Colormap, Bounds and
+  Visibility items that go with them.
+- PVLink: the `data` list of its state, such as `Org/Project/*`.
+
+`MANIFEST` and `ITEM` keys become full addresses. Per-client tracking (5.4) is
+unchanged: the DM sends only what the client doesn't hold. Sources still write one
+project under its writer lock (7.6).
+
+### 14.5 Time
+
+The DM holds **one current time per state**, and runs a state's clock only when a client
+asks it to. Any client of the state may send a time command, and the latest one wins.
+A watch-only setting in an app keeps it from sending any. A slow client only affects
+clients of its own state.
+
+| Command | Meaning |
+|---|---|
+| Move to *t* | Go to time *t* and stop, ending any sweep. Pausing is a move to the current time |
+| Sweep *t0*, *t1*, *k*, *j*, *mode* | Go from *t0* to *t1* in *k* even intervals, at up to *j* per second |
+
+Sweep modes at the end of the range: **stop** on the last interval, **loop** back to
+*t0*, or **back and forth**. A sweep continues if the client that started it
+disconnects, and stops when the state's last client leaves. The state keeps its current
+time. `j` = 0 means as fast as the clients can go.
+
+**Every client ready.** The DM doesn't move a state to a new time until every responding
+client of that state has acknowledged the current one (5.3). So a slow client slows everyone, and
+every interval is shown to every client. This replaces the flow control in 5.4, where
+a slow client skips positions.
+
+- A client making no progress for 2 s is **stalled** and isn't waited for, until it
+  next acknowledges (as in 5.4).
+- A new connection receives the current time and its data. It doesn't count towards
+  "every client ready" until it has acknowledged that first batch.
+
+**What an item shows.** An interval needn't match a timestep. At time *t*, an item
+shows its nearest earlier timestep. It's hidden before its first timestep, and holds
+its last one after that. If nothing changed for a client, it gets the new time with
+no items.
+
+**Time range.** A client gives a list of items, and the DM replies with the overall
+range and the timesteps that exist. It's the union across the items, worked out on
+request, so it's never stale. The time range isn't stored in a state.
+
+**New data.** A write at the current time is sent to clients without any command, as
+it is today (5.8). When a source writes a newer time, or the current state changes,
+the DM sends a notice and clients decide what to do. To follow live data, a client
+responds to the notice with a move to the new time.
+
+### 14.6 Messages
+
+| Type | Name | Direction | Payload |
+|---|---|---|---|
+| 25 | `SET_ITEMS` | client → DM | `u32 count`, then `count × string` address or `Org/Project/*` |
+| 26 | `GET_TIME_RANGE` | client → DM | `u64 request_id, u32 count`, then `count × string` |
+| 27 | `TIME_RANGE` | DM → client | `u64 request_id, f64 min, f64 max, u32 count`, then `count × f64` |
+| 32 | `MOVE_TO` | client → DM | `f64 time` (was `SEEK`) |
+| 39 | `SWEEP` | client → DM | `f64 t0, f64 t1, u32 intervals, f64 per_second, u8 mode` (0 stop, 1 loop, 2 back and forth) |
+| 40 | `TIME_STATE` | DM → client | `f64 time, u8 sweeping` (was `PLAYBACK_STATE`). Sent after `WELCOME` and on any change |
+| 48 | `SET_STATE` | client → DM | `string name` (empty: the current state). Switches this connection's state. `HELLO` gains the same field |
+| 42 | `SAVE_STATE` | client → DM | `u64 request_id, string name`, UTF-8 JSON. Also makes it current |
+| 43 | `SET_CURRENT_STATE` | client → DM | `u64 request_id, string name` |
+| 44 | `LIST_STATES` | client → DM | — |
+| 45 | `STATE_LIST` | DM → client | `string current, u32 count`, then `count × string` |
+| 46 | `STATE` | DM → client | `string name`, UTF-8 JSON. This connection's state, sent after `WELCOME` and on any change |
+| 47 | `DATA_NOTICE` | DM → client | `f64 newest_time` |
+
+Removed: `PLAY`, `PAUSE`, `STEP`, `SET_RATE`, `SET_LOOP`, `FOLLOW_LIVE`
+and `SELECT_PROJECT`. `LIST_PROJECTS` and `PROJECT_LIST` stay, for tools that browse a store. `PUT` (5.8)
+writes VisAssets without a project.
+
+Clients and the DM move to 2.0 together. There's no compatibility with 1.0, because
+every client is in this repo.
+
+### 14.7 Internal mode
+
+An app with an internal DM (section 10) uses the same calls, and its clock works the
+same way. A pre-installed store has to include the states and VisAssets it uses, so
+an export copies `.states` and `.visassets` along with the projects.
+
+### 14.8 What changes
+
+| Component | Change |
+|---|---|
+| `dm` and `dmcore` | Sections 14.3–14.6. Store additions. Replaces per-project playback with a clock per state |
+| C API and `DMClient` | The new messages. Rebuild the native libraries |
+| `dm_probe` | New commands in place of `--play` and `--rate` |
+| `abr_server` | Save As, a list of saved states, publishing to the current state, a time-range warning. Removes the `project` setting |
+| ABREngine | Follows the current state, requests its items, loads data from several projects, and fits to the combined bounds |
+| PVLink, Unity and Unreal | Takes its items from its state's `data`. Replaces `Project` with a state name. Playback calls change |
+| `DMLink.py` | A **State** field on DMLink Domain, which creates or updates the state. abr_server's use of it for states changes |
+| Examples and user guide | A state name setting, time controls, Save As steps |
+
+### 14.9 Still to decide
+
+1. **Time at DM startup.** Proposed: a state starts paused at the newest time of its
+   data, as reported by the first client's range request. The current time isn't
+   saved across restarts.
+2. **Combined bounds.** With data from several projects, ABR's fit-to-bounds needs a
+   rule. Proposed: the union of the projects' `Bounds/domain`.
+3. **Deleting and renaming states.** Nothing above covers it. Proposed: abr_server
+   offers delete, and the current state can't be deleted.
