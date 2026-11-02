@@ -100,6 +100,8 @@ Do [Part 1](#part-1-set-up) first, then [Part 2: PVLink](#part-2-pvlink),
 
 ### Clone
 
+The repository is private. You need a GitHub account that has been added to it.
+
 ```powershell
 git clone -b unified https://github.com/GregAbram/DataManager.git
 cd DataManager

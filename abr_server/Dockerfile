@@ -21,13 +21,9 @@ RUN apt-get --yes update \
 COPY requirements.txt requirements.txt
 RUN python3 -m pip install -r requirements.txt 
 
-# abr_server is a folder of the DataManager repository. Its branch is unified
-# until that is merged into main.
-RUN git clone --depth 1 --branch unified --filter=blob:none --sparse \
-        https://github.com/GregAbram/DataManager.git /tmp/DataManager && \
-    git -C /tmp/DataManager sparse-checkout set abr_server && \
-    mv /tmp/DataManager/abr_server /usr/local/abr_server && \
-    rm -rf /tmp/DataManager
+# The repository is private, so the image takes this folder as it is checked
+# out rather than cloning it. Build from here: docker build .
+COPY . /usr/local/abr_server
 
 WORKDIR /usr/local/abr_server
 ENTRYPOINT ["./start.sh"]

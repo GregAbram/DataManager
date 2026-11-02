@@ -32,7 +32,8 @@ To get started, see the [user guide](USER_GUIDE.md).
 ## Unity packages
 
 Every package in this repo matches the others at the same commit. Add them from
-git, using one commit for all of them:
+git, using one commit for all of them. The repository is private, so the machine
+needs GitHub access to it:
 
 ```
 https://github.com/GregAbram/DataManager.git?path=unity/com.tacc.datamanager#<commit>
