@@ -171,5 +171,17 @@ finally:
     dm.terminate()
     shutil.rmtree(STORE, ignore_errors=True)
 
+# A contour at the data's maximum is one point and no cells: nothing to draw, not a point cloud.
+import importlib.util
+spec = importlib.util.spec_from_file_location('dmlink_lib', os.path.join(ROOT, 'paraview', 'DMLink.py'))
+lib = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(lib)
+wav = Wavelet()
+top = servermanager.Fetch(wav).GetPointData().GetArray('RTData').GetRange()[1]
+stray = Contour(Input=wav); stray.ContourBy = ['POINTS', 'RTData']; stray.Isosurfaces = [top]
+stray.UpdatePipeline()
+out = servermanager.Fetch(stray)
+check(out.GetNumberOfPoints() == 1 and lib.build_keydata(out) is None, 'point with no cells is not sent as points')
+
 print('%d failure(s)' % len(failures))
 sys.exit(1 if failures else 0)

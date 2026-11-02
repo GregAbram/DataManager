@@ -337,6 +337,8 @@ def build_keydata(data, array_enabled=None, color_by='', compute_normals=True):
         topology = TOPO_LINESTRIP
         cells = _legacy_cells(poly.GetLines())
         n_cells = n_lines
+    elif n_verts == 0:
+        return None   # points with no cells draw nothing, e.g. a contour at the data's maximum
     else:
         topology = TOPO_POINTS
         n = poly.GetNumberOfPoints()
