@@ -130,11 +130,9 @@ def list_datasets(request):
         if not org_disk_path.is_dir():
             continue
         for dataset in os.listdir(org_disk_path):
-            dataset_disk_path = org_disk_path.joinpath(dataset)
-            if dataset_disk_path.is_dir():
-                dataset_disk_path = dataset_disk_path.joinpath('KeyData')
-            else:
-                # Skip anything that's not a directory
+            dataset_disk_path = org_disk_path.joinpath(dataset, 'KeyData')
+            # Skip anything without key data, e.g. a project with only a state
+            if not dataset_disk_path.is_dir():
                 continue
             if dataset in org_data:
                 keydata_dict = org_data[dataset]
