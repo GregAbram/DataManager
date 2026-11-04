@@ -76,9 +76,10 @@ namespace IVLab.ABREngine
 
         /// <summary>
         /// Where ABR gets its data: a DataManager (see SPEC.md in the
-        /// DataManager repository). With `store` set, a local store is played
+        /// DataManager repository). With `store` set, a local store is served
         /// in-process; otherwise ABR connects to `host`, or with `discovery`
-        /// on, to the one DataManager announcing on the LAN.
+        /// on, to the one DataManager announcing on the LAN. ABR follows a
+        /// DataManager state, which holds the ABR state and names the data.
         /// </summary>
         [System.Serializable]
         public class DataManagerOptions
@@ -86,18 +87,18 @@ namespace IVLab.ABREngine
             [Tooltip("DataManager host. Empty: use discovery (if on) or the local store.")]
             public string host = "";
             public int port = 9010;
-            [Tooltip("Project to show, e.g. `GDA/series`. Empty: the DataManager's default.")]
-            public string project = "";
-            [Tooltip("Play this local store in-process instead of connecting (relative paths are relative to ABR_ROOT).")]
+            [Tooltip("DataManager state to follow, e.g. `Demo`. Empty: the DataManager's current state.")]
+            public string state = "";
+            [Tooltip("Serve this local store in-process instead of connecting (relative paths are relative to ABR_ROOT).")]
             public string store = "";
             [Tooltip("Ask for compressed data (worth it on Wi-Fi; not for a DataManager on this machine).")]
             public bool compress = false;
             [Tooltip("With no host or store: connect to the one DataManager announcing on the LAN.")]
             public bool discovery = false;
             public int discoveryPort = 9011;
-            [Tooltip("Playback rate for a local store, timesteps per second.")]
-            public double rate = 5;
-            [Tooltip("Center the data and scale its longest axis to -1..1, from the project's Bounds/domain, instead of using center and scale.")]
+            [Tooltip("Move to the newest time whenever new data is written.")]
+            public bool followLive = false;
+            [Tooltip("Center the data and scale its longest axis to -1..1, from the Bounds/domain of the projects it uses, instead of using center and scale.")]
             public bool fitToBounds = false;
         };
 

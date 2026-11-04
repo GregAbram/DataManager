@@ -109,6 +109,7 @@ Bytes encode_hello(const Hello& h) {
     w.str(h.peer_name);
     w.str(h.project);
     w.str(h.token);
+    w.str(h.state);
     return w.buf;
 }
 
@@ -122,36 +123,18 @@ Hello decode_hello(const Bytes& payload) {
     h.peer_name = r.str();
     h.project = r.str();
     h.token = r.str();
+    if (r.remaining()) h.state = r.str();
     return h;
 }
 
-Bytes encode_playback_state(const PlaybackState& s) {
-    Writer w;
-    w.str(s.project);
-    w.u8(s.playing);
-    w.f64(s.time);
-    w.f64(s.rate);
-    w.u8(s.loop);
-    w.u8(s.follow_live);
-    w.f64(s.min_time);
-    w.f64(s.max_time);
-    w.u8(s.source_connected);
-    return w.buf;
-}
-
-PlaybackState decode_playback_state(const Bytes& payload) {
-    Reader r(payload);
-    PlaybackState s;
-    s.project = r.str();
-    s.playing = r.u8();
-    s.time = r.f64();
-    s.rate = r.f64();
-    s.loop = r.u8();
-    s.follow_live = r.u8();
-    s.min_time = r.f64();
-    s.max_time = r.f64();
-    s.source_connected = r.u8();
-    return s;
+bool valid_state_name(const std::string& n) {
+    if (n.empty() || n.size() > 128 || n[0] == '.' || n[0] == ' ' || n.back() == ' ' || n.back() == '.')
+        return false;
+    for (unsigned char c : n)
+        if (c < 32 || c == '/' || c == '\\' || c == ':' || c == '*' || c == '?' || c == '"' || c == '<' ||
+            c == '>' || c == '|')
+            return false;
+    return true;
 }
 
 }  // namespace dm

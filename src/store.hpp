@@ -50,6 +50,9 @@ public:
     // index from timeline.log, or by scanning files if there is none.
     static std::unique_ptr<ProjectStore> open(const fs::path& root, const std::string& project,
                                               bool create);
+    // Opens (creating if needed) a directory that holds only untimed items,
+    // such as <store>/.visassets (SPEC.md 14.3). Its name is not a project name.
+    static std::unique_ptr<ProjectStore> open_untimed_dir(const fs::path& dir, const std::string& name);
     ~ProjectStore();
 
     const std::string& name() const { return name_; }
@@ -58,6 +61,10 @@ public:
     // ---- reading (thread-safe) ----
     std::vector<SnapshotItem> snapshot(double t) const;
     std::vector<double> times() const;       // sorted, unique
+    // Entry times of one key (empty if none), sorted.
+    std::vector<double> item_times(const std::string& key) const;
+    // Timed and untimed keys.
+    std::vector<std::string> keys() const;
     bool empty() const;
     double min_time() const;
     double max_time() const;
@@ -125,5 +132,8 @@ private:
 // Lists projects under a store root: directories containing format.json,
 // a .dm directory, or (ABR media) any of the known type directories.
 std::vector<std::string> list_projects(const fs::path& root);
+
+// Whether <root>/<name> is a project directory (the test list_projects uses).
+bool is_project(const fs::path& root, const std::string& name);
 
 }  // namespace dm

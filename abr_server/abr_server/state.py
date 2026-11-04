@@ -103,45 +103,83 @@ class State():
         self.undo_stack = []
         self.redo_stack = []
 
-        # Publish state changes to a DataManager, if configured ([DataManager]),
-        # starting from the state the project already has there
-        dm_publisher.start_from_settings(settings, self._use_stored_state)
+        # Follow a DataManager's current state, if configured ([DataManager]):
+        # edit its ABR part, and save edits to it once it has a name
+        dm_publisher.start_from_settings(settings, self._use_dm_state)
 
-    # Take the state stored in the DataManager project as the current state.
-    # Called once, on the publisher's thread, before it has published anything;
-    # usually during startup, but later if the DataManager was unreachable then.
-    # Returns False if the stored state can't be used.
-    def _use_stored_state(self, data):
+    # Take the ABR part of the DataManager's current state as the state being
+    # edited (SPEC.md 14.3). Called on the link's thread when the current state
+    # changes, or someone else saves it. abr is None for a state with no ABR
+    # styling yet: editing starts from nothing. Returns False if the state
+    # can't be used.
+    def _use_dm_state(self, name, abr):
+        new_state = deepcopy(self._default_state) if abr is None else abr
         try:
-            stored = json.loads(data)
-            jsonschema.validate(stored, self.state_schema)
-        except (ValueError, jsonschema.ValidationError) as e:
-            logger.error('DataManager: ignoring the stored state, and publishing nothing so that it is '
-                         'not overwritten. Fix or remove State/abr in the project and restart: {}'.format(e))
+            jsonschema.validate(new_state, self.state_schema)
+        except jsonschema.ValidationError as e:
+            logger.error('DataManager: ignoring state {}, and saving nothing to it so that it is '
+                         'not overwritten. Fix it, or open another state: {}'.format(name, e))
             return False
 
-        # Edits made while the DataManager was unreachable lose to the project's
-        # state: there's no telling which is newer, and these started from nothing
-        if self._state != self._default_state:
-            logger.warning('DataManager: replacing edits made while it was unreachable with the '
-                           'project\'s state; they are in the backup file ' + str(self.backup_path))
+        # Unsaved edits lose to the state being opened; they are in the backup.
+        if self._state != self._default_state and self._state != new_state:
             self.make_backup()
 
         with self._state_lock:
-            self._state = stored
-            self._pending_state = deepcopy(stored)
+            self._state = deepcopy(new_state)
+            self._pending_state = deepcopy(new_state)
             self.undo_stack.clear()
             self.redo_stack.clear()
-            # Under the lock: a request that finishes after this publishes the
+            # Under the lock: a request that finishes after this saves the
             # new state, so only states from before it are discarded
             dm_publisher.discard_queued()
-        logger.info('DataManager: using the state stored in the project')
+        logger.info('DataManager: editing state {}'.format(name))
 
         try:
             notifier.notify(NotifierMessage(MessageTarget.State))
         except Exception as e:
-            logger.warning('Unable to notify clients of the stored state: {}'.format(e))
+            logger.warning('Unable to notify clients of the state: {}'.format(e))
         return True
+
+    # ---- DataManager states (SPEC.md 14.3). Each raises ValueError or
+    # DMError with a message for the user, or RuntimeError if no DataManager
+    # is configured.
+
+    def _dm(self):
+        link = dm_publisher.link()
+        if link is None:
+            raise RuntimeError('No DataManager is configured ([DataManager] in abr_server.cfg)')
+        return link
+
+    def dm_status(self):
+        link = dm_publisher.link()
+        if link is None:
+            return {'enabled': False}
+        status = {'enabled': True, 'connected': link.connected, 'current': link.name,
+                  'data': link.data, 'warning': link.warning, 'states': []}
+        if link.connected:
+            try:
+                status['current'], status['states'] = link.list()
+            except Exception as e:
+                logger.warning('DataManager: cannot list states: {}'.format(e))
+        return status
+
+    def dm_save_as(self, name):
+        name = (name or '').strip()
+        with self._state_lock:
+            current = deepcopy(self._state)
+        current['name'] = name
+        self._dm().save_as(name, current)
+        with self._state_lock:
+            self._state['name'] = name
+            self._pending_state = deepcopy(self._state)
+        notifier.notify(NotifierMessage(MessageTarget.State))
+
+    def dm_open(self, name):
+        self._dm().open(name)
+
+    def dm_delete(self, name):
+        self._dm().delete(name)
 
     # Validate the pending state, back it up, populate the undo stack, etc.
     # Returns a string of any validation errors

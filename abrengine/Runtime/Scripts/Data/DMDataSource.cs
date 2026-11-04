@@ -20,8 +20,10 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using System.Threading.Tasks;
 using DataManager;
+using Newtonsoft.Json.Linq;
 using UnityEngine;
 
 namespace IVLab.ABREngine
@@ -29,15 +31,18 @@ namespace IVLab.ABREngine
     /// <summary>
     /// Feeds ABR from a DataManager (see SPEC.md in the DataManager
     /// repository): over the network, by discovery, or in-process from a
-    /// local store. Each batch is converted to RawDatasets on a worker thread,
-    /// then applied, rendered and acknowledged on the main thread.
+    /// local store.
     ///
-    /// Data paths are the DataManager project plus the item key, so project
-    /// `GDA/series` and key `KeyData/contour` become `GDA/series/KeyData/contour`.
-    /// KeyData items become RawDatasets. The ABR state travels as the untimed
-    /// item `State/abr`, and the VisAssets it uses as `VisAsset/<uuid>` file
-    /// bundles, which are unpacked into the media folder's VisAsset directory
-    /// (SPEC.md 5.8, 6.4). Colormap items (PVLink's) are ignored.
+    /// ABR follows a DataManager state (SPEC.md 14): the current one, or the
+    /// one named in the configuration. The state's `abr` part is the ABR state.
+    /// From the ABR state (that one, or one the app loaded itself) this source
+    /// asks for the KeyData it references, with their Visibility and their
+    /// projects' Bounds/domain, and the VisAssets it uses.
+    /// Item addresses are ABR data paths, so `GDA/series/KeyData/contour` is
+    /// both. VisAssets arrive as `VisAsset/&lt;uuid&gt;` file bundles and are
+    /// unpacked into the media folder's VisAsset directory (SPEC.md 6.4). Each
+    /// batch is converted to RawDatasets on a worker thread, then applied,
+    /// rendered and acknowledged on the main thread.
     /// </summary>
     public class DMDataSource : IDisposable
     {
@@ -46,15 +51,28 @@ namespace IVLab.ABREngine
         /// <summary>Time of the batch currently shown.</summary>
         public double CurrentTime { get; private set; }
 
+        /// <summary>Time range of the data the state uses (NaN until known).</summary>
+        public double MinTime { get; private set; } = double.NaN;
+        public double MaxTime { get; private set; } = double.NaN;
+
+        /// <summary>The DataManager state followed, and its `data` list.</summary>
+        public DMState State => Client?.State;
+
         private readonly ABRConfig.DataManagerOptions _opts;
         private Task<List<DMAnnouncement>> _discovery;
         private float _nextDiscovery;
 
         private DMBatch _pendingBatch;
         private Task<List<Built>> _pendingBuild;
-        private string _pendingState;               // State/abr in the pending batch, if any
         private List<Guid> _pendingVisAssets;       // VisAssets written for the pending batch
-        private string _appliedState;               // last state applied (or published) from here
+
+        private string[] _items = new string[0];    // asked for with SetItems
+        private string _stateToApply;               // ABR state waiting for its data and VisAssets
+        private float _applyBy;                     // apply it by then even if no batch came
+        private string _appliedState;               // last ABR state applied (or published) from here
+        private JToken _engineState;                // the state ABREngine has loaded, from anywhere
+        private readonly Dictionary<string, Bounds> _bounds = new Dictionary<string, Bounds>();
+        private ulong _rangeRequest;
 
         private struct Built
         {
@@ -75,11 +93,17 @@ namespace IVLab.ABREngine
         private DMDataSource(ABRConfig.DataManagerOptions o, string abrRoot)
         {
             _opts = o;
+            var engine = ABREngine.Instance;
+            if (engine != null)
+            {
+                _engineState = engine.State;   // loaded before this source started, if any
+                engine.OnStateChanged += OnEngineState;
+            }
             if (!string.IsNullOrEmpty(o.store))
             {
                 string store = Path.IsPathRooted(o.store) || abrRoot == null ? o.store : Path.Combine(abrRoot, o.store);
-                Debug.Log($"[ABR DataManager] playing store {store}, project '{o.project}'");
-                Attach(DMClient.OpenStore(store, o.project ?? "", o.rate, decodeKeyData: false));
+                Debug.Log($"[ABR DataManager] serving store {store}, state '{o.state}'");
+                Attach(DMClient.OpenStore(store, o.state ?? "", decodeKeyData: false));
             }
             else if (!string.IsNullOrEmpty(o.host))
             {
@@ -94,23 +118,37 @@ namespace IVLab.ABREngine
         public void Connect(string host, int port)
         {
             Client?.Dispose();
-            Debug.Log($"[ABR DataManager] connecting to {host}:{port}, project '{_opts.project}'");
-            Attach(DMClient.Connect(host, port, _opts.project ?? "", "ABR " + SystemInfo.deviceName,
+            Debug.Log($"[ABR DataManager] connecting to {host}:{port}, state '{_opts.state}'");
+            Attach(DMClient.Connect(host, port, _opts.state ?? "", "ABR " + SystemInfo.deviceName,
                                     compress: _opts.compress, decodeKeyData: false));
         }
 
         private void Attach(DMClient c)
         {
             Client = c;
-            c.Connected += p => Debug.Log($"[ABR DataManager] connected, project '{p}'");
+            c.Connected += s => Debug.Log($"[ABR DataManager] connected, state '{s}'");
             c.Disconnected += r => Debug.Log($"[ABR DataManager] connection lost ({r}); reconnecting");
             c.Rejected += (code, m) => Debug.LogWarning($"[ABR DataManager] refused: {m}");
             c.Error += (code, m) => Debug.LogWarning($"[ABR DataManager] {m}");
+            c.StateChanged += OnState;
             c.BatchReady += OnBatch;
+            c.TimeRangeReceived += r =>
+            {
+                if (r.RequestId != _rangeRequest) return;
+                MinTime = r.Times.Length > 0 ? r.Min : double.NaN;
+                MaxTime = r.Times.Length > 0 ? r.Max : double.NaN;
+            };
+            c.DataNotice += t =>
+            {
+                RequestTimeRange();
+                if (_opts.followLive) c.MoveTo(t);
+            };
         }
 
         public void Dispose()
         {
+            var engine = ABREngine.Instance;
+            if (engine != null) engine.OnStateChanged -= OnEngineState;
             Client?.Dispose();
             Client = null;
         }
@@ -128,6 +166,7 @@ namespace IVLab.ABREngine
                 if (!_pendingBuild.IsCompleted) return;
                 ApplyPending();
             }
+            if (_stateToApply != null && Time.realtimeSinceStartup >= _applyBy) ApplyState();
             Client.Dispatch(1);
         }
 
@@ -150,30 +189,157 @@ namespace IVLab.ABREngine
                 Debug.LogWarning($"[ABR DataManager] {found.Count} DataManagers announcing; set dataManager.host to choose one");
         }
 
-        // ------------------------------------------------------------ batches
+        // ------------------------------------------------------------ state
 
-        private string PathOf(string key) => (Client.Project ?? "") + "/" + key;
+        /// <summary>
+        /// VisAssets an ABR state uses that live in files: those named by data
+        /// impression inputs and by gradients, less gradients and local
+        /// VisAssets, which the state itself holds.
+        /// </summary>
+        public static SortedSet<string> FileVisAssets(JToken abr)
+        {
+            var uuids = new SortedSet<string>();
+            if (abr == null || abr.Type != JTokenType.Object) return uuids;
+            foreach (var input in abr.SelectTokens("impressions.*.inputValues.*"))
+                if ((string)input["inputGenre"] == "VisAsset" && input["inputValue"]?.Type == JTokenType.String)
+                    uuids.Add((string)input["inputValue"]);
+            foreach (var v in abr.SelectTokens("visAssetGradients.*.visAssets[*]"))
+                if (v.Type == JTokenType.String) uuids.Add((string)v);
+            foreach (var section in new[] { "visAssetGradients", "localVisAssets" })
+                if (abr[section] is JObject o)
+                    foreach (var p in o.Properties()) uuids.Remove(p.Name);
+            return uuids;
+        }
+
+        /// <summary>
+        /// The items an ABR state needs (SPEC.md 14.4): every KeyData path it
+        /// names, with its Visibility and its project's Bounds/domain, and the
+        /// VisAssets it uses from files.
+        /// </summary>
+        public static List<string> ItemsFor(JToken abr)
+        {
+            var items = new SortedSet<string>();
+            if (abr == null || abr.Type != JTokenType.Object) return items.ToList();
+            foreach (var v in abr.SelectTokens("$..*").OfType<JValue>())
+            {
+                if (v.Type != JTokenType.String) continue;
+                string path = (string)v;
+                if (!DataPath.FollowsConvention(path, DataPath.DataPathType.KeyData)) continue;
+                items.Add(path);
+                DMAddress.Split(path, out string project, out _, out string name);
+                items.Add(project + "/Visibility/" + name);
+                items.Add(project + "/Bounds/domain");
+            }
+            foreach (var u in FileVisAssets(abr)) items.Add("VisAsset/" + u);
+            return items.ToList();
+        }
+
+        private bool VisAssetsOnDisk(JToken abr)
+        {
+            string dir = Path.Combine(ABREngine.Instance.MediaPath, ABRConfig.Consts.VisAssetFolder);
+            return FileVisAssets(abr).All(u => Directory.Exists(Path.Combine(dir, u)));
+        }
+
+        private void OnState(DMState st)
+        {
+            JToken abr = null;
+            if (st.Exists)
+            {
+                try { abr = JObject.Parse(st.Json)["abr"]; }
+                catch (Exception e) { Debug.LogWarning($"[ABR DataManager] state '{st.Name}' is not valid JSON: {e.Message}"); }
+            }
+            string abrText = abr != null && abr.Type == JTokenType.Object ? abr.ToString() : null;
+            if (abrText == null)
+            {
+                _stateToApply = null;
+                if (_appliedState != null)
+                {
+                    _appliedState = null;
+                    ABREngine.Instance.ClearState();
+                }
+                SetItemsFor(_engineState);   // a state the app loaded itself, if any
+                if (!st.Exists) Debug.Log($"[ABR DataManager] state '{st.Name}' doesn't exist yet");
+                else Debug.Log($"[ABR DataManager] state '{st.Name}' has no ABR styling yet; style it with abr_server");
+                return;
+            }
+            if (abrText == _appliedState) return;
+            bool newItems = SetItemsFor(abr);
+            // New data or VisAssets: apply once their batch is in, so VisAssets
+            // are on disk and data impressions link to their data directly. A
+            // batch that changes nothing never comes, hence the time limit.
+            _stateToApply = abrText;
+            _applyBy = Time.realtimeSinceStartup + (newItems || !VisAssetsOnDisk(abr) ? 2f : 0f);
+        }
+
+        // An ABR state loaded by anyone (this source or the app): ask for what it uses.
+        private void OnEngineState(JObject state)
+        {
+            _engineState = state;
+            if (_stateToApply == null && Client != null) SetItemsFor(state);
+        }
+
+        private bool SetItemsFor(JToken abr)
+        {
+            var items = ItemsFor(abr).ToArray();
+            if (items.SequenceEqual(_items)) return false;
+            _items = items;
+            Client.SetItems(items);
+            RequestTimeRange();
+            return true;
+        }
+
+        private void ApplyState()
+        {
+            string s = _stateToApply;
+            _stateToApply = null;
+            if (s == null || s == _appliedState) return;
+            _appliedState = s;
+            ABREngine.Instance.LoadState<TextStateFileLoader>(s);
+        }
+
+        private void RequestTimeRange() => _rangeRequest = Client.GetTimeRange(
+            _items.Where(i => i.Contains("/KeyData/")));
+
+        /// <summary>
+        /// Saves `abrStateJson` as the ABR part of the state followed, for
+        /// every client of it, keeping its `data`. Returns false if not
+        /// connected or there is no state to save to (use abr_server's Save As).
+        /// </summary>
+        public bool PublishState(string abrStateJson)
+        {
+            var st = Client?.State;
+            if (st == null || string.IsNullOrEmpty(st.Name) || abrStateJson == null) return false;
+            JObject doc;
+            try { doc = st.Exists ? JObject.Parse(st.Json) : new JObject(); }
+            catch (Exception) { doc = new JObject(); }
+            if (doc["data"] == null) doc["data"] = new JArray();
+            doc["abr"] = JObject.Parse(abrStateJson);
+            _appliedState = doc["abr"].ToString();   // do not re-apply our own state when it comes back
+            return Client.SaveState(st.Name, doc.ToString()) != 0;
+        }
+
+        // ------------------------------------------------------------ batches
 
         private void OnBatch(DMBatch b)
         {
             var items = new List<DMItem>();
             var visAssets = new List<DMItem>();
-            _pendingState = null;
             foreach (var it in b.Items.Values)
             {
                 if (it.Type == "KeyData" && it.Data != null) items.Add(it);
                 else if (it.Type == "VisAsset" && it.Files != null) visAssets.Add(it);
-                else if (it.Type == "State" && it.Text != null) _pendingState = it.Text;
+                else if (it.Type == "Bounds" && it.Bounds != null) _bounds[it.Project] = it.Bounds.Value;
             }
-            if (_opts.fitToBounds) FitTo(b);
-            string project = Client.Project ?? "";
+            foreach (var key in b.Removed)
+                if (key.EndsWith("/Bounds/domain")) _bounds.Remove(DMAddress.ProjectOf(key));
+            if (_opts.fitToBounds) FitTo(_bounds.Values);
             string visAssetDir = Path.Combine(ABREngine.Instance.MediaPath, ABRConfig.Consts.VisAssetFolder);
             var written = new List<Guid>();
             _pendingVisAssets = written;
             _pendingBatch = b;
             _pendingBuild = Task.Run(() =>
             {
-                // VisAssets first: the state loaded below refers to them.
+                // VisAssets first: the state loaded after them refers to them.
                 foreach (var va in visAssets)
                 {
                     try
@@ -198,7 +364,7 @@ namespace IVLab.ABREngine
                 var built = new List<Built>();
                 foreach (var it in items)
                 {
-                    var r = new Built { Path = project + "/" + it.Key };
+                    var r = new Built { Path = it.Key };
                     try { r.Data = ToRawDataset(it.Meta, it.Data); }
                     catch (Exception e) { r.Error = e.Message; }
                     built.Add(r);
@@ -219,10 +385,9 @@ namespace IVLab.ABREngine
 
             foreach (var key in b.Removed)
             {
-                if (!key.StartsWith("KeyData/")) continue;
-                string path = PathOf(key);
-                store.SetRawDatasetAbsent(path);
-                changed.Add(path);
+                if (!key.Contains("/KeyData/")) continue;
+                store.SetRawDatasetAbsent(key);
+                changed.Add(key);
             }
             if (task.IsFaulted)
             {
@@ -252,45 +417,29 @@ namespace IVLab.ABREngine
                 if (ABREngine.Instance.VisAssets.TryGetVisAsset(uuid, out IVisAsset _))
                     ABREngine.Instance.VisAssets.LoadVisAsset(uuid, true);
 
-            bool stateRemoved = b.Removed.Contains("State/abr");
-            if (stateRemoved)
-            {
-                _appliedState = null;
-                ABREngine.Instance.ClearState();
-            }
-            if (_pendingState != null && _pendingState != _appliedState)
-            {
-                // After the data, so impressions link to it directly.
-                _appliedState = _pendingState;
-                ABREngine.Instance.LoadState<TextStateFileLoader>(_pendingState);
-            }
+            if (_stateToApply != null) ApplyState();   // after the data and VisAssets it uses
             // Impressions created before their data arrived have no KeyData yet:
             // re-apply the state so they pick it up.
             else if (newData && ABREngine.Instance.State != null) ABREngine.Instance.ReapplyState();
             else if (changed.Count > 0 || (_pendingVisAssets?.Count ?? 0) > 0) ABREngine.Instance.Render();
-            _pendingState = null;
             _pendingVisAssets = null;
 
             CurrentTime = b.Time;
             Client.Ack(b);
         }
 
-        /// <summary>
-        /// Writes `stateJson` as the project's ABR state (`State/abr`), for every
-        /// client of the project. Returns false if not connected.
-        /// </summary>
-        public bool PublishState(string stateJson)
+        // Before the data is built, which applies Config.center and scale. With
+        // data from several projects, the union of their domains (SPEC.md 14.9).
+        private static void FitTo(IEnumerable<Bounds> domains)
         {
-            if (Client == null || stateJson == null) return false;
-            _appliedState = stateJson;   // do not re-apply our own state when it comes back
-            return Client.Put("State/abr", "{}", System.Text.Encoding.UTF8.GetBytes(stateJson)) != 0;
-        }
-
-        // Before the data is built, which applies Config.center and scale.
-        private static void FitTo(DMBatch b)
-        {
-            if (!b.Items.TryGetValue("Bounds/domain", out DMItem item) || item.Bounds == null) return;
-            Bounds domain = item.Bounds.Value;
+            Bounds? all = null;
+            foreach (var d in domains)
+            {
+                if (all == null) all = d;
+                else { var u = all.Value; u.Encapsulate(d); all = u; }
+            }
+            if (all == null) return;
+            Bounds domain = all.Value;
             float longest = Mathf.Max(domain.size.x, Mathf.Max(domain.size.y, domain.size.z));
             if (longest <= 0) return;
             ABRConfig config = ABREngine.Instance.Config;
@@ -298,7 +447,6 @@ namespace IVLab.ABREngine
             config.center = new Vector3(domain.center.x, domain.center.y, -domain.center.z);
             config.scale = 2.0 / longest;
         }
-
         /// <summary>
         /// KeyData (ParaView frame, SPEC.md 4) → RawDataset in the frame ABR
         /// has always received: positions with z negated, as SendToABR.py used

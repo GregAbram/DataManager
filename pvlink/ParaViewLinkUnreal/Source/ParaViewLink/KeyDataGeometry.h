@@ -13,7 +13,7 @@
  */
 struct FDMMesh
 {
-    FString Name;
+    FString Name;                // the KeyData item's full address
     TArray<FVector> Vertices;    // Unreal frame
     TArray<int32>   Triangles;   // ParaView winding
     TArray<FVector> Normals;     // Unreal frame; empty = computed by the actor
@@ -36,8 +36,9 @@ struct FDMBatch
     TArray<FString>     Removed;      // keys in the previous manifest but not this one
     TArray<FDMMesh>     Meshes;
     TArray<FDMColormap> Colormaps;
-    TOptional<FBox>     Bounds;       // Unreal frame
-    TMap<FString, bool> Visibility;   // item name -> visible
+    TOptional<FBox>     Bounds;       // Unreal frame: the union of the projects' domains, when it changed
+    bool                bDomainChanged = false;
+    TMap<FString, bool> Visibility;   // KeyData address -> visible
 };
 
 namespace PVLinkKeyData

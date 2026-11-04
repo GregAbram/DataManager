@@ -14,27 +14,32 @@
 # You should have received a copy of the GNU General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Publishes the ABR state, and the VisAssets it uses, to a DataManager.
+"""abr_server's link to a DataManager's states (SPEC.md 14.3 in its repository).
 
-The DataManager (see SPEC.md in its repository) keeps them with the project
-as the untimed items `State/abr` and `VisAsset/<uuid>`, and forwards them to
-every ABR client of the project, so recordings carry their appearance.
+abr_server follows the DataManager's current state. A state is a JSON object
+stored by name in the DataManager:
 
-Publishing runs on its own thread and always sends the latest state, so a
-burst of edits costs one send and the web server never waits on it. Each
-VisAsset the state names is sent once per connection, before the state, if
-it is in the VisAsset folder.
+    {"data": ["Org/Project/*", ...], "abr": {...the ABR state...}}
 
-The project's stored state comes first: the thread sends nothing until it has
-read `State/abr` (retrying while the DataManager is unreachable) and the owner
-of the state has taken it, so a restarted server cannot replace the project's
-state with its own empty one. Configured in abr_server.cfg:
+The state's `abr` part is what abr_server edits. When the current state
+changes, or someone else saves it, abr_server loads its `abr` part.
+
+Nothing reaches apps until the state has a name: Save As stores the edited
+state under a name and makes it current. After that every edit is saved to
+that name and goes live. Save As again makes a copy, which becomes current.
+
+Saving runs on its own thread and always sends the latest state, so a burst
+of edits costs one save and the web server never waits on it. Each VisAsset
+the state names is written once per connection, before the state, if it is in
+the VisAsset folder; VisAssets are stored for every state.
+
+Nothing is saved until the current state has been read, so a restarted server
+cannot replace a state with its own empty one. Configured in abr_server.cfg:
 
     [DataManager]
     enabled = true
     host = 127.0.0.1
     port = 9010
-    project = GDA/series
 """
 
 import json
@@ -45,15 +50,16 @@ import struct
 import threading
 import time
 
-from .DMLink import DMSource, DMError, ROLE_CLIENT, ROLE_CONTROL, bundle_dir
+from .DMLink import (DMSource, DMError, ROLE_CONTROL, bundle_dir, check_state_name, _str,
+                     PUT, PUT_STORED, STATE, STATE_LIST, TIME_RANGE, SAVE_STATE, SET_CURRENT_STATE,
+                     DELETE_STATE, LIST_STATES, GET_TIME_RANGE)
 
 logger = logging.getLogger('django.server')
 
 _UUID = re.compile(r'[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}')
+_KEYDATA = re.compile(r'^([^/]+/[^/]+)/KeyData/.+')
 
-STATE_KEY = 'State/abr'
-MANIFEST, ITEM, BATCH_END = 21, 22, 23    # DM -> client (SPEC.md 5.3)
-HASH_SIZE = 16
+REPLY_SECONDS = 10.0
 
 
 def referenced_visassets(state_json, visasset_dir):
@@ -65,174 +71,374 @@ def referenced_visassets(state_json, visasset_dir):
     return found
 
 
-def read_state(host, port, project, timeout=5.0):
-    """The bytes of the project's State/abr, or None if it has none.
+def referenced_projects(abr_state):
+    """Projects ('Org/Project') whose KeyData an ABR state names."""
+    found = []
 
-    Raises OSError or DMError when that cannot be determined. Connects as a
-    client, because control connections get no batches. Only the first batch
-    is read, and only up to State/abr: items come in increasing size, so a
-    small state arrives before the project's large KeyData.
-    """
-    try:
-        src = DMSource(host, port, project, peer_name='abr_server', role=ROLE_CLIENT, timeout=timeout)
-    except DMError as e:
-        if 'no such project' in str(e):
-            return None
-        raise
-    try:
-        src.sock.settimeout(timeout)
-        while True:
-            mtype, payload = src._recv()   # other messages (e.g. playback state) are skipped
-            if mtype == MANIFEST:
-                count = struct.unpack_from('<I', payload)[0]
-                off, keys = 4, set()
-                for _ in range(count):
-                    key, off = src._read_str(payload, off)
-                    off += HASH_SIZE
-                    keys.add(key)
-                if STATE_KEY not in keys:
-                    return None
-            elif mtype == ITEM:
-                key, off = src._read_str(payload, 0)
-                if key == STATE_KEY:
-                    off += HASH_SIZE
-                    off += 4 + struct.unpack_from('<I', payload, off)[0]
-                    size = struct.unpack_from('<Q', payload, off)[0]
-                    return payload[off + 8:off + 8 + size]
-            elif mtype == BATCH_END:
-                # Listed but not sent: the DataManager could not read it.
-                raise DMError('%s is in the project but was not sent' % STATE_KEY)
-    finally:
-        src.close()
+    def walk(v):
+        if isinstance(v, dict):
+            for x in v.values():
+                walk(x)
+        elif isinstance(v, list):
+            for x in v:
+                walk(x)
+        elif isinstance(v, str):
+            m = _KEYDATA.match(v)
+            if m and m.group(1) not in found:
+                found.append(m.group(1))
+    walk(abr_state)
+    return found
 
 
-class DMPublisher:
+def data_projects(data):
+    """Projects named by a state's `data` list."""
+    found = []
+    for d in data or []:
+        if isinstance(d, str):
+            m = re.match(r'^([^/]+/[^/]+)/', d)
+            if m and m.group(1) not in found:
+                found.append(m.group(1))
+    return found
+
+
+class _Reply:
+    def __init__(self):
+        self.event = threading.Event()
+        self.value = None
+
+
+class DMStateLink:
+    """One control connection to a DataManager, following its current state."""
     RETRY_SECONDS = 2.0
 
-    def __init__(self, host, port, project, visasset_dir, on_stored_state=None):
-        """on_stored_state(bytes) is called on the publisher's thread with the
-        project's stored state. It returns False if it cannot use it; nothing
-        is published then, because that would replace the stored state."""
-        self.host, self.port, self.project = host, int(port), project
+    def __init__(self, host, port, visasset_dir, on_state=None):
+        """on_state(name, abr_dict_or_None) is called on the link's reader
+        thread when the current state, or its content, changes other than by
+        this link's own saves. It returns False if it cannot use the state;
+        nothing is saved then, because that would replace it."""
+        self.host, self.port = host, int(port)
         self.visasset_dir = str(visasset_dir)
-        self._on_stored_state = on_stored_state
-        self._latest = None
+        self._on_state = on_state
+        self.name = ''            # the current state ('' until one is saved)
+        self.data = []            # its `data` list
+        self.warning = ''         # time ranges that don't overlap, if any
+        self.connected = False
+        self._held = False        # the current state could not be used: save nothing to it
+        self._saved_text = None   # the last `abr` this link saved or loaded, as JSON
+        self._latest = None       # the latest edited state not yet saved
         self._cond = threading.Condition()
         self._stopping = False
-        self._held = False
-        self._first_read_done = threading.Event()
-        self._thread = threading.Thread(target=self._run, name='DataManager publisher', daemon=True)
+        self._first_state = threading.Event()
+        self._src = None
+        self._send_lock = threading.Lock()
+        self._request_lock = threading.Lock()
+        self._replies = {}
+        self._state_list = None
+        self._sent_visassets = set()
+        self._reader = threading.Thread(target=self._read_loop, name='DataManager states', daemon=True)
+        self._writer = threading.Thread(target=self._write_loop, name='DataManager saves', daemon=True)
+
+    # ---------------------------------------------------------------- lifecycle
 
     def start(self):
-        self._thread.start()
+        self._reader.start()
+        self._writer.start()
 
-    def wait_for_first_read(self, seconds):
-        """Waits until the first attempt to read the stored state has finished."""
-        return self._first_read_done.wait(seconds)
-
-    def publish(self, state):
-        """Queues `state` (a dict) to be sent; only the latest queued state is sent."""
-        if self._held:
-            logger.warning('DataManager: not publishing, the state stored in project %s could not be used', self.project)
-            return
-        text = json.dumps(state, separators=(',', ':'))
-        with self._cond:
-            self._latest = text
-            self._cond.notify()
-
-    def discard_queued(self):
-        """Forgets a queued state that has not been sent."""
-        with self._cond:
-            self._latest = None
+    def wait_for_first_state(self, seconds):
+        return self._first_state.wait(seconds)
 
     def stop(self):
         with self._cond:
             self._stopping = True
             self._cond.notify()
-        self._thread.join(5)
+        src = self._src
+        if src is not None:
+            src.close()
+        self._writer.join(5)
 
-    def _read_stored_state(self):
-        """Blocks until the project's stored state, if any, has been handed over."""
+    # ---------------------------------------------------------------- connection
+
+    def _read_loop(self):
         warned = False
         while not self._stopping:
             try:
-                data = read_state(self.host, self.port, self.project)
+                src = DMSource(self.host, self.port, '', peer_name='abr_server', role=ROLE_CONTROL,
+                               timeout=5.0)
             except (OSError, DMError) as e:
                 if not warned:
-                    logger.warning('DataManager: cannot read the state of project %s (%s); '
-                                   'retrying, and publishing nothing until then', self.project, e)
+                    logger.warning('DataManager: cannot reach %s:%d (%s); retrying, and saving '
+                                   'nothing until then', self.host, self.port, e)
                     warned = True
-                self._first_read_done.set()
+                self._first_state.set()
                 time.sleep(self.RETRY_SECONDS)
                 continue
-            if data is not None and self._on_stored_state is not None:
-                if self._on_stored_state(data) is False:
-                    self._held = True
-                    self.discard_queued()
-            self._first_read_done.set()
-            return
+            warned = False
+            self._src = src
+            self._sent_visassets = set()
+            self.connected = True
+            logger.info('DataManager: connected to %s:%d', self.host, self.port)
+            try:
+                while True:
+                    mtype, payload = src._recv()
+                    self._handle(mtype, payload)
+            except (OSError, DMError) as e:
+                if not self._stopping:
+                    logger.warning('DataManager: connection lost (%s); reconnecting', e)
+            self.connected = False
+            self._src = None
+            src.close()
+            with self._request_lock:
+                for r in self._replies.values():
+                    r.event.set()   # value None: failed
+                self._replies.clear()
+            time.sleep(self.RETRY_SECONDS)
 
-    def _run(self):
-        self._read_stored_state()
-        src = None
-        sent_visassets = set()
+    def _send(self, mtype, payload):
+        src = self._src
+        if src is None:
+            raise DMError('not connected to the DataManager')
+        with self._send_lock:
+            src._send(mtype, payload)
+
+    def _request(self, mtype, body):
+        """Sends a request with a new id and waits for its reply's payload."""
+        with self._request_lock:
+            if self._src is None:
+                raise DMError('not connected to the DataManager')
+            self._src.request_id += 1
+            rid = self._src.request_id
+            reply = self._replies[rid] = _Reply()
+        try:
+            self._send(mtype, struct.pack('<Q', rid) + body)
+            if not reply.event.wait(REPLY_SECONDS) or reply.value is None:
+                raise DMError('no reply from the DataManager')
+            return reply.value
+        finally:
+            with self._request_lock:
+                self._replies.pop(rid, None)
+
+    def _status(self, mtype, body):
+        """Sends a request answered by PUT_STORED; raises DMError if refused."""
+        payload = self._request(mtype, body)
+        status = struct.unpack_from('<H', payload, 8)[0]
+        if status != 0:
+            raise DMError(DMSource._read_str(payload, 10)[0])
+
+    def _handle(self, mtype, payload):
+        if mtype in (PUT_STORED, TIME_RANGE):
+            rid = struct.unpack_from('<Q', payload)[0]
+            with self._request_lock:
+                r = self._replies.get(rid)
+            if r is not None:
+                r.value = payload
+                r.event.set()
+        elif mtype == STATE_LIST:
+            current, off = DMSource._read_str(payload, 0)
+            n = struct.unpack_from('<I', payload, off)[0]
+            off += 4
+            names = []
+            for _ in range(n):
+                s, off = DMSource._read_str(payload, off)
+                names.append(s)
+            r = self._state_list
+            if r is not None:
+                r.value = (current, names)
+                r.event.set()
+        elif mtype == STATE:
+            name, off = DMSource._read_str(payload, 0)
+            text, _ = DMSource._read_str(payload, off)
+            self._on_state_message(name, text)
+
+    def _on_state_message(self, name, text):
+        doc = None
+        if text:
+            try:
+                doc = json.loads(text)
+            except ValueError:
+                logger.error('DataManager: state %s is not valid JSON; ignoring it', name)
+        if not isinstance(doc, dict):
+            doc = {}
+        abr = doc.get('abr') if isinstance(doc.get('abr'), dict) else None
+        abr_text = json.dumps(abr, sort_keys=True) if abr is not None else None
+        changed_name = name != self.name
+        self.name = name
+        self.data = doc.get('data') if isinstance(doc.get('data'), list) else []
+        if changed_name:
+            logger.info('DataManager: current state is %s', name or '(none yet)')
+        # Our own save coming back (also Save As making a copy current) changes nothing.
+        if abr_text is not None and abr_text == self._saved_text:
+            self._first_state.set()
+            return
+        if name and (changed_name or abr_text is not None):
+            self._held = False
+            if self._on_state is not None and self._on_state(name, abr) is False:
+                self._held = True
+                self.discard_queued()
+            self._saved_text = abr_text
+        self._first_state.set()
+
+    # ---------------------------------------------------------------- saving edits
+
+    def publish(self, abr_state):
+        """Queues the edited ABR state to be saved to the current state; only
+        the latest queued one is saved. Nothing is saved until there is a
+        current state (Save As)."""
+        if self._held:
+            logger.warning('DataManager: not saving, the state %s could not be used', self.name)
+            return
+        with self._cond:
+            self._latest = abr_state
+            self._cond.notify()
+
+    def discard_queued(self):
+        with self._cond:
+            self._latest = None
+
+    def _put_visassets(self, abr_text):
+        for u in referenced_visassets(abr_text, self.visasset_dir):
+            if u not in self._sent_visassets:
+                path = os.path.join(self.visasset_dir, u)
+                self._status_put('VisAsset/' + u, {'uuid': u}, bundle_dir(path))
+                self._sent_visassets.add(u)
+
+    def _status_put(self, key, meta, data):
+        mb = json.dumps(meta, separators=(',', ':')).encode('utf-8')
+        data = bytes(data)
+        payload = self._request(PUT, _str(key) + struct.pack('<I', len(mb)) + mb
+                                + struct.pack('<Q', len(data)) + data)
+        status = struct.unpack_from('<H', payload, 8)[0]
+        if status != 0:
+            raise DMError(DMSource._read_str(payload, 10)[0])
+
+    def _save(self, name, abr_state, data):
+        abr_text = json.dumps(abr_state, sort_keys=True)
+        self._put_visassets(abr_text)
+        doc = {'data': data, 'abr': abr_state}
+        self._saved_text = abr_text   # before the save: its STATE echo may come first
+        self._status(SAVE_STATE, _str(name) + _str(json.dumps(doc, separators=(',', ':'))))
+
+    def _write_loop(self):
+        self._first_state.wait()
         while True:
             with self._cond:
-                while self._latest is None and not self._stopping:
-                    self._cond.wait()
+                while (self._latest is None or not self.name) and not self._stopping:
+                    self._cond.wait(1.0)
                 if self._stopping:
-                    break
-                text, self._latest = self._latest, None
+                    return
+                state, self._latest = self._latest, None
+            name = self.name
             try:
-                if src is None:
-                    src = DMSource(self.host, self.port, self.project, peer_name='abr_server',
-                                   role=ROLE_CONTROL, timeout=5.0)
-                    sent_visassets = set()
-                    logger.info('DataManager: connected to %s:%d, project %s', self.host, self.port, self.project)
-                for u in referenced_visassets(text, self.visasset_dir):
-                    if u not in sent_visassets:
-                        src.put('VisAsset/' + u, {'uuid': u}, bundle_dir(os.path.join(self.visasset_dir, u)))
-                        sent_visassets.add(u)
-                src.put('State/abr', {}, text.encode('utf-8'))
+                self._save(name, state, self._data_for(state))
+                self._check_time_ranges(state)
             except (OSError, DMError) as e:
-                logger.warning('DataManager: cannot publish state (%s); retrying', e)
-                if src is not None:
-                    src.close()
-                    src = None
+                logger.warning('DataManager: cannot save state %s (%s); retrying', name, e)
                 with self._cond:
                     if self._latest is None:
-                        self._latest = text   # retry this state unless a newer one arrived
+                        self._latest = state   # retry this state unless a newer one arrived
                 time.sleep(self.RETRY_SECONDS)
-        if src is not None:
-            src.close()
+
+    def _data_for(self, abr_state):
+        """The state's data list: kept as it is, or, for a state that has none,
+        the projects whose KeyData the ABR state uses."""
+        if self.data:
+            return self.data
+        return [p + '/*' for p in referenced_projects(abr_state)]
+
+    # ---------------------------------------------------------------- states
+
+    def save_as(self, name, abr_state):
+        """Saves the edited state under `name` and makes it current. Raises
+        ValueError or DMError."""
+        check_state_name(name)
+        self.discard_queued()
+        data = self._data_for(abr_state)
+        self._save(name, abr_state, data)
+        self.name, self.data, self._held = name, data, False
+        self._check_time_ranges(abr_state)
+
+    def open(self, name):
+        """Makes `name` the current state; its content arrives as a STATE."""
+        self._status(SET_CURRENT_STATE, _str(check_state_name(name)))
+
+    def delete(self, name):
+        self._status(DELETE_STATE, _str(check_state_name(name)))
+
+    def list(self):
+        """(current state, [state names])."""
+        with self._request_lock:
+            if self._state_list is not None:
+                raise DMError('busy')
+            reply = self._state_list = _Reply()
+        try:
+            self._send(LIST_STATES, b'')
+            if not reply.event.wait(REPLY_SECONDS) or reply.value is None:
+                raise DMError('no reply from the DataManager')
+            return reply.value
+        finally:
+            self._state_list = None
+
+    def time_range(self, items):
+        """(min, max, count) of the entry times of `items`."""
+        body = struct.pack('<I', len(items)) + b''.join(_str(i) for i in items)
+        payload = self._request(GET_TIME_RANGE, body)
+        lo, hi, n = struct.unpack_from('<ddI', payload, 8)
+        return lo, hi, n
+
+    def _check_time_ranges(self, abr_state):
+        """Warns when the projects a state uses have time ranges that don't
+        overlap: they are assumed to share one time frame (SPEC.md 14.2)."""
+        projects = referenced_projects(abr_state)
+        for p in data_projects(self.data):
+            if p not in projects:
+                projects.append(p)
+        ranges = {}
+        for p in projects:
+            lo, hi, n = self.time_range([p + '/*'])
+            if n:
+                ranges[p] = (lo, hi)
+        warning = ''
+        names = sorted(ranges)
+        for i, a in enumerate(names):
+            for b in names[i + 1:]:
+                (alo, ahi), (blo, bhi) = ranges[a], ranges[b]
+                if ahi < blo or bhi < alo:
+                    warning = ('%s has times %g to %g and %s has %g to %g: they do not overlap, '
+                               'and a state shows its data at one time' % (a, alo, ahi, b, blo, bhi))
+        if warning and warning != self.warning:
+            logger.warning('DataManager: state %s: %s', self.name, warning)
+        self.warning = warning
 
 
-_publisher = None
+_link = None
 
-# How long the web server's startup waits for the stored state. If it takes
+# How long the web server's startup waits for the current state. If it takes
 # longer the state is applied when it arrives.
 STARTUP_WAIT_SECONDS = 10.0
 
 
-def start_from_settings(settings, on_stored_state=None):
-    """Creates the publisher if [DataManager] is enabled in abr_server.cfg, and
-    gives the stored state a chance to arrive before returning."""
-    global _publisher
+def start_from_settings(settings, on_state=None):
+    """Creates the link if [DataManager] is enabled in abr_server.cfg, and
+    gives the current state a chance to arrive before returning."""
+    global _link
     dm = getattr(settings, 'DATAMANAGER', None)
     if not dm or not dm.get('enabled'):
         return None
-    _publisher = DMPublisher(dm['host'], dm['port'], dm['project'], settings.VISASSET_PATH, on_stored_state)
-    _publisher.start()
-    logger.info('DataManager: publishing state to %s:%s, project %s', dm['host'], dm['port'], dm['project'])
-    _publisher.wait_for_first_read(STARTUP_WAIT_SECONDS)
-    return _publisher
+    _link = DMStateLink(dm['host'], dm['port'], settings.VISASSET_PATH, on_state)
+    _link.start()
+    logger.info('DataManager: following the current state at %s:%s', dm['host'], dm['port'])
+    _link.wait_for_first_state(STARTUP_WAIT_SECONDS)
+    return _link
+
+
+def link():
+    return _link
 
 
 def publish(state):
-    if _publisher is not None:
-        _publisher.publish(state)
+    if _link is not None:
+        _link.publish(state)
 
 
 def discard_queued():
-    if _publisher is not None:
-        _publisher.discard_queued()
+    if _link is not None:
+        _link.discard_queued()

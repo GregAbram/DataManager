@@ -113,4 +113,9 @@ if(DM_BUILD_TESTS)
     -DORIGINAL=${CMAKE_CURRENT_SOURCE_DIR}/paraview/DMLink.py
     -DVENDORED=${CMAKE_CURRENT_SOURCE_DIR}/abr_server/abr_server/DMLink.py
     -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/check_vendored.cmake)
+  find_package(Python3 COMPONENTS Interpreter)
+  if(Python3_Interpreter_FOUND)
+    add_test(NAME abr_states COMMAND Python3::Interpreter
+      ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_abr_states.py $<TARGET_FILE:dm>)
+  endif()
 endif()

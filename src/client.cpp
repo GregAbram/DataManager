@@ -47,9 +47,37 @@ void ClientCore::handle_frame(Frame& f) {
         e->code = r.u16();
         e->message = r.str();
         break;
-    case kPlaybackState:
+    case kTimeState:
         e->type = 5;
-        e->state = decode_playback_state(f.payload);
+        e->time = r.f64();
+        e->code = r.u8();
+        break;
+    case kState:
+        e->type = 12;
+        e->key = r.str();
+        e->meta = r.str();
+        break;
+    case kStateList: {
+        e->type = 13;
+        e->message = r.str();
+        uint32_t n = r.u32();
+        for (uint32_t i = 0; i < n; ++i) e->keys.push_back(r.str());
+        fill_keys(*e);
+        break;
+    }
+    case kTimeRange: {
+        e->type = 14;
+        e->batch_id = r.u64();
+        e->time = r.f64();
+        e->time_max = r.f64();
+        uint32_t n = r.u32();
+        e->times.reserve(n);
+        for (uint32_t i = 0; i < n; ++i) e->times.push_back(r.f64());
+        break;
+    }
+    case kDataNotice:
+        e->type = 15;
+        e->time = r.f64();
         break;
     case kBatchBegin:
         e->type = 6;
@@ -207,14 +235,13 @@ private:
 };
 }  // namespace
 
-LocalClient::LocalClient(const std::string& store, const std::string& project, double rate) {
+LocalClient::LocalClient(const std::string& store, const std::string& state) {
     HubOptions o;
     o.store_root = store;
-    o.default_rate = rate;
     hub_ = std::make_unique<Hub>(o);
     Hello h;
     h.role = kRoleClient;
-    h.project = project;
+    h.state = state;
     h.peer_name = "local";
     Hub::Rejection rej{0, ""};
     session_ = hub_->accept_client(std::make_shared<LocalSink>(this), h, "in-process", rej);

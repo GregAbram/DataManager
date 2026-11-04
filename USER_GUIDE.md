@@ -23,8 +23,8 @@ number of apps. Each app renders the data in one of two ways:
        v                               v
   +-----------------------------------------+
   |                   dm                    |
-  |   stores the data, serves it to apps,   |
-  |   and keeps their playback in step      |
+  |   stores the data and states, serves    |
+  |   apps, and keeps their time in step    |
   +-----------------------------------------+
        |                               |
        | data                          | data, state and VisAssets
@@ -47,7 +47,7 @@ number of apps. Each app renders the data in one of two ways:
 | **DataManager Unity package** | Connects a Unity app to `dm`. Both renderers use it | `unity/com.tacc.datamanager` |
 | **PVLink** | ParaView-type rendering, for Unity and for Unreal | `pvlink` |
 | **ABREngine** | ABR rendering in Unity | `abrengine` |
-| **`abr_server`** | Browser tool for styling data for ABR. Publishes the result, called a state, through `dm` | `abr_server` |
+| **`abr_server`** | Browser tool for styling data for ABR. Saves the result as part of a state in `dm` | `abr_server` |
 | **Examples** | One small Unity project per renderer, used in this guide | `examples/unity` |
 
 ### How an app reaches the data
@@ -77,14 +77,27 @@ PVLink or ABREngine; Unreal apps use PVLink. The library works in one of two way
 
 | Mode | What it's for | Status |
 |---|---|---|
-| **External** | Live data, and apps sharing one playback. This guide uses this mode | Available |
-| **Internal** | Playing stored data with no network and no `dm.exe` | Available |
+| **External** | Live data, and apps moving through time together. This guide uses this mode | Available |
+| **Internal** | Showing stored data with no network and no `dm.exe` | Available |
 | **Internal, connected to an external `dm`** | An app with its own copy of the data that also stays connected | Not built yet |
+
+### States
+
+Apps don't choose data themselves: they follow a **state**, a named entry in `dm`
+that lists the data to show and how ABR styles it. Each state has its own time,
+shared by every app that follows it. One state is **current**, and apps follow it
+unless told otherwise.
+
+- ParaView makes a state for each project it writes, named `Institution-Project`
+  (`Demo-wavelet` below), listing that project's data. PVLink apps show it with no
+  other step. The first state made becomes current.
+- `abr_server` adds ABR styling to the current state. **Save As** names a new state
+  and makes it current. A state can use data from several projects.
 
 ### Using this guide
 
 Do [Part 1](#part-1-set-up) first, then [Part 2: PVLink](#part-2-pvlink),
-[Part 3: ABR](#part-3-abr), or both. They can run at once on the same project.
+[Part 3: ABR](#part-3-abr), or both. They can run at once on the same state.
 
 ## Part 1: Set up
 
@@ -165,7 +178,8 @@ build-win\dm.exe --store media\datasets
 2. Build a pipeline. For example, **Sources > Wavelet**, then:
    1. Add a **DMLink Domain** filter. Set its host to `127.0.0.1`, its **Institution** to
       `Demo` and its **Project** to `wavelet`, and press **Apply**. Both names are
-      required, and the store holds the project as `Demo/wavelet`.
+      required, and the store holds the project as `Demo/wavelet`. Its optional
+      **State** names the state that shows it; left empty, it's `Demo-wavelet`.
    2. Add a **Calculator** filter after it. Set **Result Array Name** to `X` and the
       expression to `coordsX`, and press **Apply**.
    3. Add a second **Calculator** after the first. Set **Result Array Name** to `Y` and
@@ -183,7 +197,8 @@ To check that it arrived:
 build-win\dm.exe ls --store media\datasets
 ```
 
-`Demo/wavelet` should be listed. To see its timesteps and items, name the project:
+`Demo/wavelet` should be listed, and under `states:`, `* Demo-wavelet` (the `*` marks
+the current state). To see the project's timesteps and items, name it:
 
 ```powershell
 build-win\dm.exe ls --store media\datasets Demo/wavelet
@@ -222,8 +237,8 @@ Then [install it](#install-on-a-quest) from
 
 ## Part 3: ABR
 
-ABR shows nothing until a project has a state, which says how to style the data. You
-make one in the browser with `abr_server`.
+ABR shows nothing until its state has ABR styling. You add it in the browser with
+`abr_server`.
 
 ### Start `abr_server`
 
@@ -234,7 +249,6 @@ make one in the browser with `abr_server`.
    enabled = true
    host = host.docker.internal
    port = 9010
-   project = Demo/wavelet
    ```
 
 2. Start Docker Desktop, then run:
@@ -243,11 +257,16 @@ make one in the browser with `abr_server`.
    docker run -d --name abr -p 8000:8000 -v "$PWD\abr_server:/usr/local/abr_server" -v "$PWD\media:/media" gregabram/abr_server
    ```
 
-3. Open <http://localhost:8000> and style your data. Each change is published to `dm`
-   as you make it.
+3. Open <http://localhost:8000>. The name of the current state, `Demo-wavelet`, is at
+   the top. Style your data: each change is saved to that state as you make it, and
+   reaches every ABR app following it.
 
-The server restores the project's saved state when it starts. If you change
-`project`, restart it with `docker restart abr`.
+In the ABR menu (the ABR button at the top left), **Save State As** saves what you see
+under a new name and makes it current, so every app following the current state
+moves to it. Your later edits go to the new state. The folder button lists the saved
+states, to open or delete one. Opening a state makes it current. A state's styling
+can use data from several projects: they're assumed to share one time frame, and
+`abr_server` warns if their times don't overlap.
 
 ### In the Editor
 
@@ -290,29 +309,35 @@ Then [install it](#install-on-a-quest) from
 The Quest must be on the same network as `dm`, which it finds by itself. The data
 appears 1 m in front of you when the app starts, so face where you want it first.
 
-## Playing over time
+## Moving through time
 
-A project starts paused each time `dm` starts. All connected apps share one playback.
-To play at 2 timesteps per second:
+Every app following a state shows the same time, and any of them can move it. A state
+starts at the newest time of its data each time `dm` starts. When ParaView writes a
+newer timestep, the example apps move to it.
+
+To go through the times 0 to 1 in 10 steps at 2 steps per second, once:
 
 ```powershell
-build-win\dm_probe.exe --project Demo/wavelet --play --rate 2 --seconds 1
+build-win\dm_probe.exe --sweep 0,1,10,2 --seconds 1
 ```
 
-`--rate 0` plays as fast as the slowest responding app can keep up. A headset that
-stops responding, for example when you take it off, is skipped after a couple of
-seconds and rejoins when it's back.
+Add `,1` after the rate to loop, or `,2` to go back and forth. A rate of `0` goes as
+fast as the slowest app can show each step. Every app shows every step: a slow app
+slows the others. A headset that stops responding, for example when you take it
+off, isn't waited for after a couple of seconds, and catches up when it's back. To go
+to one time, use `--move 0.5`. `dm_probe` acts on the current state, or the one given
+with `--state`.
 
 ## If something goes wrong
 
 | What you see | What to try |
 |---|---|
 | `dm: bind port 9010: winsock error 10048` | Another `dm` is already running. Stop it, or find it with `Get-Process dm`. If stopping it says access is denied, use an administrator PowerShell |
-| Nothing appears, on any app | Check `dm` is running, and that `dm.exe ls --store media\datasets` lists your project |
+| Nothing appears, on any app | Check `dm` is running, and that `dm.exe ls --store media\datasets` lists your project and a current state (marked `*`) |
 | Works in the Editor but not on Quest | Check the firewall rule, that the network is **Private**, and that the Quest is on the same network |
 | "DataManager(s) announcing" warning in the log | Discovery needs exactly one `dm` on the network. Stop the extra one, or enter an address |
-| ABR shows nothing, PVLink shows data | The project has no state yet. Style it at <http://localhost:8000>, and check `project` in `abr_server.cfg` |
+| ABR shows nothing, PVLink shows data | The state has no ABR styling yet. Style it at <http://localhost:8000> |
 | Browser edits don't reach the apps | Check `enabled = true` in `abr_server.cfg`, and that the firewall rule exists. Restart with `docker restart abr` |
 | `docker: ... name "/abr" is already in use` | It's already created. Run `docker start abr` |
-| ABR uses a project or settings you didn't choose, and its log says `Using external configuration file` | The `ABR_ROOT` environment variable points to an `abr.json`, which overrides the project's settings. Clear the variable, quit Unity Hub fully, including from the system tray, and reopen it |
-| Wrong project shown | Apps show the most recently written project. Write to it again, or stop the others |
+| ABR uses a state or settings you didn't choose, and its log says `Using external configuration file` | The `ABR_ROOT` environment variable points to an `abr.json`, which overrides the project's settings. Clear the variable, quit Unity Hub fully, including from the system tray, and reopen it |
+| Wrong data shown | Apps follow the current state. Open the one you want in `abr_server`'s state list, which makes it current |

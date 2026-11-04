@@ -21,6 +21,7 @@ public class ABRExample : MonoBehaviour
             port = port,
             discovery = host.Length == 0,
             fitToBounds = true,
+            followLive = true,
         });
     }
 }

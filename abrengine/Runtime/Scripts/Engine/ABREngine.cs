@@ -212,8 +212,8 @@ namespace IVLab.ABREngine
         }
 
         /// <summary>
-        /// Writes the current state to the DataManager project as `State/abr`,
-        /// so every client of the project (and its recording) gets it.
+        /// Saves the current state as the ABR part of the DataManager state
+        /// followed, so every client of that state gets it.
         /// </summary>
         public bool PublishState()
         {
@@ -306,27 +306,25 @@ namespace IVLab.ABREngine
         internal static readonly HttpClient httpClient = new HttpClient();
 
         /// <summary>
-        /// Shows the data at `fraction` (0..1) of the way through the
-        /// DataManager project's time range.
+        /// Moves every client of the DataManager state to `fraction` (0..1) of
+        /// the way through the time range of its data.
         /// </summary>
         public void SetScaleTime(float fraction)
         {
-            var c = DataSource?.Client;
-            if (c == null) return;
-            var st = c.State;
-            c.Seek(st.MinTime + fraction * (st.MaxTime - st.MinTime));
+            var src = DataSource;
+            if (src?.Client == null || double.IsNaN(src.MinTime)) return;
+            src.Client.MoveTo(src.MinTime + fraction * (src.MaxTime - src.MinTime));
         }
 
         public float GetScaleTime()
         {
-            var c = DataSource?.Client;
-            if (c == null) return 0f;
-            var st = c.State;
-            return st.MaxTime > st.MinTime ? (float)((DataSource.CurrentTime - st.MinTime) / (st.MaxTime - st.MinTime)) : 0f;
+            var src = DataSource;
+            if (src == null || double.IsNaN(src.MinTime) || src.MaxTime <= src.MinTime) return 0f;
+            return (float)((src.CurrentTime - src.MinTime) / (src.MaxTime - src.MinTime));
         }
 
-        /// <summary>Shows the data at time `t` (the DataManager's playback position).</summary>
-        public void SetCurrentTime(float t) => DataSource?.Client?.Seek(t);
+        /// <summary>Moves every client of the DataManager state to time `t`.</summary>
+        public void SetCurrentTime(float t) => DataSource?.Client?.MoveTo(t);
 
         /// <summary>Time of the data currently shown.</summary>
         public float GetCurrentTime() => (float)(DataSource?.CurrentTime ?? 0.0);

@@ -181,6 +181,15 @@ std::unique_ptr<ProjectStore> ProjectStore::open(const fs::path& root, const std
     return ps;
 }
 
+std::unique_ptr<ProjectStore> ProjectStore::open_untimed_dir(const fs::path& dir, const std::string& name) {
+    std::unique_ptr<ProjectStore> ps(new ProjectStore());
+    ps->name_ = name;
+    ps->dir_ = dir;
+    fs::create_directories(dir);
+    ps->load_index();
+    return ps;
+}
+
 ProjectStore::~ProjectStore() {
     abort_batch();
     unlock_writer();
@@ -383,6 +392,23 @@ std::vector<SnapshotItem> ProjectStore::snapshot(double t) const {
 std::vector<double> ProjectStore::times() const {
     std::shared_lock<std::shared_mutex> lk(mu_);
     return std::vector<double>(times_.begin(), times_.end());
+}
+
+std::vector<double> ProjectStore::item_times(const std::string& key) const {
+    std::shared_lock<std::shared_mutex> lk(mu_);
+    std::vector<double> out;
+    auto it = timelines_.find(key);
+    if (it != timelines_.end())
+        for (auto& e : it->second) out.push_back(e.t);
+    return out;
+}
+
+std::vector<std::string> ProjectStore::keys() const {
+    std::shared_lock<std::shared_mutex> lk(mu_);
+    std::vector<std::string> out;
+    for (auto& kv : timelines_) out.push_back(kv.first);
+    for (auto& kv : untimed_) out.push_back(kv.first);
+    return out;
 }
 
 bool ProjectStore::empty() const {
@@ -790,6 +816,13 @@ static void walk_projects(const fs::path& root, const fs::path& d, int depth,
         if (n.empty() || n[0] == '.') continue;
         walk_projects(root, e.path(), depth - 1, out);
     }
+}
+
+bool is_project(const fs::path& root, const std::string& name) {
+    if (!valid_project_name(name)) return false;
+    std::error_code ec;
+    fs::path d = root / fs::path(name);
+    return fs::is_directory(d, ec) && is_project_dir(d);
 }
 
 std::vector<std::string> list_projects(const fs::path& root) {

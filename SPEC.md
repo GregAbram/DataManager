@@ -1,15 +1,17 @@
 # DataManager Specification
 
-Status: **draft 0.6** (2026-10-13). Protocol version 1.0, store format version 1.
+Status: **draft 0.7** (2026-11-03). Protocol version 2.0, store format version 1.
 
 This document defines the DataManager (DM): a data library and playback
 server shared by PVLink and ABR. It replaces PVLink's
 `DataManager/datamanager.py` and the data loading, caching and socket
 listening built into ABREngine.
 
-Section 13 records decisions taken while drafting. Section 14 is a planned
-redesign of states and time, not yet implemented; sections 1–13 describe what
-the code does today.
+Section 13 records decisions taken while drafting. Section 14 describes states
+and time, protocol 2.0: a connection follows a named state and moves through
+time with the other clients of that state. It replaces per-project playback
+(5.5) and per-project ABR states (5.8, 6); where sections 1–13 disagree with it,
+section 14 is what the code does.
 
 ---
 
@@ -37,10 +39,12 @@ source side of the wire protocol (section 5.2); it does not use the core.
 
 - **Source**: writes data into a project. Normally the ParaView plugin
   (section 12).
-- **Client**: watches a project and displays it. Unity or Unreal apps.
-- **Control**: a client that sends playback commands but displays nothing
-  (scripts, a remote panel). Any client may also send playback commands.
-- **DM**: owns the store and the playback position, and serves clients.
+- **Client**: follows a state (section 14) and displays the items it asks for,
+  from any projects. Unity or Unreal apps.
+- **Control**: a connection that saves states and sends time commands but
+  displays nothing (abr_server, scripts, a remote panel). Any client may also
+  send time commands.
+- **DM**: owns the store, the states and each state's clock, and serves clients.
 
 A connection declares its role in its handshake (section 5.1).
 
@@ -161,15 +165,17 @@ reply.
 
 `HELLO` (type 1):
 ```
-u16    protocol_major      1
+u16    protocol_major      2
 u16    protocol_minor      0
 u8     role                1 = source, 2 = client, 3 = control
 u32    capabilities        bit 0: can decode zstd + shuffle (5.0.1)
                            bit 1: wants compressed ITEMs (clients only)
 string peer_name           free text for logs, e.g. "Quest3-Greg"
 string project             source: project to write (required)
-                           client/control: project to watch ("" = DM default)
+                           client/control: unused, ""
 string token               access token; "" if none (5.7)
+string state               client/control: state to follow ("" = the DM's current state)
+                           source: state to create or add this project to ("" = none) (14.3)
 ```
 
 The DM replies with `WELCOME` or `REJECT`.
@@ -180,7 +186,7 @@ u16    protocol_major
 u16    protocol_minor
 u32    capabilities        DM's capabilities (bit 0 as in HELLO)
 u64    session_id
-string project             project actually attached to
+string name                source: the project written; client/control: the state followed
 ```
 
 `REJECT` (type 3):
@@ -283,10 +289,10 @@ Consequences:
 - On disconnect, the DM discards the client's map.
 
 **Flow control.** The DM keeps at most **one unacknowledged batch** per
-client. When the ack arrives, the DM sends the snapshot at the *current*
-playback position, skipping any positions the client missed. A slow client
-therefore shows fewer timesteps, never falls further behind, and never slows
-other clients.
+client. When the ack arrives, the DM sends the snapshot at the state's
+*current* time. A state's clock does not move until every responding client
+has acknowledged the current time (14.5), so in 2.0 a slow client slows the
+other clients of its state rather than skipping times.
 
 A client with a batch out and no progress for 2 s is **stalled**: playback at
 rate 0 does not wait for it, and it is not sent `PLAYBACK_STATE` until it acks,
@@ -296,6 +302,12 @@ client that is still reading can take as long as it needs. Sending to one client
 never delays another. Clients reconnect (section 9).
 
 ### 5.5 Playback control
+
+**Protocol 1.0 only.** Replaced in 2.0 by states and time (14.5, 14.6):
+`PLAY`, `PAUSE`, `STEP`, `SET_RATE`, `SET_LOOP`, `FOLLOW_LIVE` and
+`SELECT_PROJECT` no longer exist, `SEEK` became `MOVE_TO` and `PLAYBACK_STATE`
+became `TIME_STATE`. `LIST_PROJECTS` and `PROJECT_LIST` remain. The 1.0
+description follows for reference.
 
 Each project being served has one playback position, owned by the DM and
 shared by every client watching that project.
@@ -360,6 +372,12 @@ Discovery (5.6) does not work across such links; configure the address.
 
 ### 5.8 Untimed items
 
+In 2.0, a `VisAsset/<uuid>` key from any connection is written to the store's
+VisAssets, shared by every state (14.3); clients and control connections may
+write nothing else. Sources may still write untimed items of their project, but
+project items under `State/` and `VisAsset/` are no longer served (14.3). The
+rest of this section is unchanged.
+
 Any connection (source, client or control) may write the untimed items of the
 project it is attached to. Writing does not need the project's writer lock
 (7.6): the DM applies writes one at a time, in arrival order, and the last
@@ -389,9 +407,12 @@ with the changed item.
 | 5 | `PING` / 6 `PONG` | either; `u64 nonce` |
 | 10–14 | source batch messages | source ↔ DM |
 | 20–24 | client batch messages | DM ↔ client |
-| 30–38 | playback control | client/control → DM |
+| 25–27 | `SET_ITEMS`, `GET_TIME_RANGE` → DM; `TIME_RANGE` → peer (14.6) | client/control |
+| 32, 39 | `MOVE_TO`, `SWEEP` (14.6) | client/control → DM |
+| 38, 41 | `LIST_PROJECTS` → DM; `PROJECT_LIST` → peer | client/control |
 | 15–17 | untimed items: `PUT`, `REMOVE_UNTIMED` → DM; `PUT_STORED` → peer (5.8) | any role |
-| 40–41 | playback state | DM → client/control |
+| 40 | `TIME_STATE` (14.6) | DM → client/control |
+| 42–49 | states (14.6) | client/control ↔ DM |
 | 50–99 | reserved: management/stats (section 11) | |
 | 1000+ | reserved: experimental | |
 
@@ -407,7 +428,7 @@ Types listed here are the ones receivers are expected to understand.
 | `Bounds` | 0 | `{}` | f32×6 `[xmin, xmax, ymin, ymax, zmin, zmax]`. Key `Bounds/domain` |
 | `Visibility` | 0 | `{}` | u8 visible. Key `Visibility/<KeyData name>` |
 | `VisAsset` | 0 | `{"uuid": ..., "type": ...}` (untimed) | File bundle (6.4). Key `VisAsset/<uuid>` |
-| `State` | 1 | `{}` (untimed) | UTF-8 JSON. Key `State/abr`: the ABR state |
+| `State` | 1 | `{}` (untimed) | Protocol 1.0 only: key `State/abr`, the ABR state. Not served in 2.0, where states are stored by name (14.3) |
 
 `KeyData` is the only geometry type. Both PVLink and ABR clients read it; ABR
 clients ignore `Colormap` items and the `colorBy` hint, because their
@@ -525,6 +546,11 @@ without modification (apart from the fixes in 12).
 
 ```
 <store>/
+  .states/<name>.json             states (14.3)
+  .states/current                 name of the current state
+  .visassets/                     VisAssets for every state (14.3), as untimed items (7.5a):
+    VisAsset/<uuid>.u.json, .u.bin
+    .dm/timeline.log
   <Org>/<Project>/
     format.json
     .dm/
@@ -796,10 +822,10 @@ Reviewed and accepted 2026-10-13.
 
 ---
 
-## 14. Planned: states and time
+## 14. States and time
 
-**Status: agreed design, not implemented.** Protocol version 2.0. Nothing here
-is in the code yet. Message numbers are proposals.
+**Status: implemented** (2026-11-03), protocol version 2.0. 14.10 records
+details settled while implementing.
 
 ### 14.1 Goals
 
@@ -864,7 +890,7 @@ Store layout additions, with dot names so they can't collide with an `Org`:
 <store>/
   .states/<name>.json
   .states/current             name of the current state
-  .visassets/<uuid>/
+  .visassets/                 untimed items VisAsset/<uuid> (7.5a)
 ```
 
 ### 14.4 Clients choose their items
@@ -938,6 +964,7 @@ responds to the notice with a move to the new time.
 | 45 | `STATE_LIST` | DM → client | `string current, u32 count`, then `count × string` |
 | 46 | `STATE` | DM → client | `string name`, UTF-8 JSON. This connection's state, sent after `WELCOME` and on any change |
 | 47 | `DATA_NOTICE` | DM → client | `f64 newest_time` |
+| 49 | `DELETE_STATE` | client → DM | `u64 request_id, string name`. Refused for the current state |
 
 Removed: `PLAY`, `PAUSE`, `STEP`, `SET_RATE`, `SET_LOOP`, `FOLLOW_LIVE`
 and `SELECT_PROJECT`. `LIST_PROJECTS` and `PROJECT_LIST` stay, for tools that browse a store. `PUT` (5.8)
@@ -965,12 +992,57 @@ an export copies `.states` and `.visassets` along with the projects.
 | `DMLink.py` | A **State** field on DMLink Domain, which creates or updates the state. abr_server's use of it for states changes |
 | Examples and user guide | A state name setting, time controls, Save As steps |
 
-### 14.9 Still to decide
+### 14.9 Decided while implementing
 
-1. **Time at DM startup.** Proposed: a state starts paused at the newest time of its
-   data, as reported by the first client's range request. The current time isn't
-   saved across restarts.
-2. **Combined bounds.** With data from several projects, ABR's fit-to-bounds needs a
-   rule. Proposed: the union of the projects' `Bounds/domain`.
-3. **Deleting and renaming states.** Nothing above covers it. Proposed: abr_server
-   offers delete, and the current state can't be deleted.
+1. **Time at DM startup.** A state starts with no time, and the DM sends no
+   batches for it until it has one. It takes the time the first client to move
+   to it was at (Save As, switching state, or the current state changing), or
+   else the newest entry time of the items the first client asks for, or else
+   the newest time a source writes to a project a client wants. The current
+   time isn't saved across restarts.
+2. **Combined bounds.** The union of the `Bounds/domain` of the projects a
+   client's items come from, in ABR and in PVLink.
+3. **Deleting and renaming states.** `DELETE_STATE` (type 49) deletes a state;
+   the current state can't be deleted. abr_server offers it. There is no
+   rename: Save As under the new name, then delete the old one.
+
+### 14.10 Implementation notes
+
+- **Replies.** `SAVE_STATE`, `SET_CURRENT_STATE` and `DELETE_STATE` are
+  answered with `PUT_STORED` (5.8) carrying their request id. `DELETE_STATE`
+  is `u64 request_id, string name`. `GET_TIME_RANGE` for items with no times
+  answers `min = max = 0` and no times.
+- **State names**: one path part, no `/ \ : * ? " < > |` or control
+  characters, not starting with `.` or a space, not ending with `.` or a space,
+  at most 128 bytes. They are file names in `.states`.
+- **No state yet.** Before any state exists, clients following the current
+  state share an unnamed clock, so they can still ask for items and move
+  through time together. The first state saved becomes current, and they move
+  to it.
+- **A missing state.** A connection may name a state that doesn't exist. It
+  gets `STATE` with that name and empty JSON, and its content when someone
+  saves it.
+- **Sources and states.** A source's `HELLO.state` names a state the DM
+  creates if needed, with `"<project>/*"` added to its `data` unless an entry
+  already starts with `"<project>/"`. It becomes current if the DM has no
+  current state. This is the only time the DM reads inside a state.
+  DMLink sends `Institution-Project` when DMLink Domain's State is empty.
+- **Who paces a state.** A client counts towards "every client ready" once it
+  has asked for items and acknowledged a batch from that state, and while it is
+  not stalled. Control connections never count.
+- **Sweeps.** A stop-mode sweep reports `sweeping = 0` as it reaches its last
+  interval. A sweep with `t0 = t1` or no intervals is a move to `t0`. With no
+  client to wait for and `per_second = 0`, a sweep advances every 0.25 s.
+- **Retired project items.** Items under `State/` and `VisAsset/` in a project
+  are never served.
+- **Clients.** ABR asks for the KeyData its ABR state names, each with its
+  `Visibility` item and its project's `Bounds/domain`, and for the VisAssets the
+  state uses from files: those named by data impression inputs and by
+  gradients. It uses the ABR state of its DataManager state, or else one the
+  app loaded itself. PVLink (Unity and Unreal) asks for its state's `data` list.
+  Both name colormaps by project and variable, and follow live data by moving
+  to the time in a `DATA_NOTICE` unless told not to.
+- **abr_server** follows the current state over one control connection,
+  loads its `abr` part when it changes, and saves each edit to it once it has a
+  name. Save As keeps the state's `data`; a state with none gets
+  `"<project>/*"` for each project its ABR state uses.

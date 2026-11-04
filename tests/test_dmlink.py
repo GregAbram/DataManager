@@ -72,6 +72,11 @@ def cells_ok(meta, cells):
     return count == meta['num_cells']
 
 
+def read_state(name):
+    path = os.path.join(STORE, '.states', name + '.json')
+    return json.load(open(path)) if os.path.exists(path) else None
+
+
 def times(project):
     out = subprocess.run([DM, 'ls', '--store', STORE, project], capture_output=True, text=True).stdout
     return out
@@ -130,6 +135,17 @@ try:
     check(vis and open(vis[0], 'rb').read() == b'\x00', 'hiding recorded as Visibility 0')
     check(len(glob.glob(os.path.join(STORE, 'T/main/Colormap/RTData-*.bin'))) == 2,
           'colormap change recorded')
+
+    # States (SPEC.md 14.3): DMLink made Institution-Project, current as the first.
+    st = read_state('T-main')
+    check(st == {'data': ['T/main/*']}, 'state T-main made with the project as its data: %s' % st)
+    check(open(os.path.join(STORE, '.states', 'current')).read().strip() == 'T-main',
+          'the first state made is current')
+    dom.State = 'Demo'; Render(view)
+    time.sleep(0.5)
+    check(read_state('Demo') == {'data': ['T/main/*']}, 'State field: project added to state Demo')
+    check(open(os.path.join(STORE, '.states', 'current')).read().strip() == 'T-main',
+          'a later state does not become current')
 
     # ---- 2. array selection, cell data, multiblock
     dom2 = dom   # one project per session

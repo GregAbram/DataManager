@@ -26,7 +26,7 @@ struct Hash128 {
 };
 
 constexpr uint32_t kMagic = 0x52474D44;   // bytes 'D','M','G','R' little-endian
-constexpr uint16_t kProtocolMajor = 1;
+constexpr uint16_t kProtocolMajor = 2;
 constexpr uint16_t kProtocolMinor = 0;
 constexpr size_t   kHeaderSize = 16;
 
@@ -56,12 +56,17 @@ enum MsgType : uint16_t {
     kPut = 15, kRemoveUntimed = 16, kPutStored = 17,
 
     kBatchBegin = 20, kManifest = 21, kItem = 22, kBatchEnd = 23, kBatchAck = 24,
+    kSetItems = 25, kGetTimeRange = 26, kTimeRange = 27,
 
-    kPlay = 30, kPause = 31, kSeek = 32, kStep = 33, kSetRate = 34,
-    kSetLoop = 35, kFollowLive = 36, kSelectProject = 37, kListProjects = 38,
-
-    kPlaybackState = 40, kProjectList = 41,
+    // States and time (SPEC.md 14). Replies to SAVE_STATE, SET_CURRENT_STATE
+    // and DELETE_STATE are PUT_STORED with the request id.
+    kMoveTo = 32, kListProjects = 38, kSweep = 39,
+    kTimeState = 40, kProjectList = 41,
+    kSaveState = 42, kSetCurrentState = 43, kListStates = 44, kStateList = 45,
+    kState = 46, kDataNotice = 47, kSetState = 48, kDeleteState = 49,
 };
+
+enum SweepMode : uint8_t { kSweepStop = 0, kSweepLoop = 1, kSweepBounce = 2 };
 
 // Little-endian writer.
 class Writer {
@@ -145,19 +150,14 @@ struct Hello {
     uint8_t role = kRoleClient;
     uint32_t capabilities = 0;
     std::string peer_name, project, token;
+    // Client/control: the state to follow ("" = the DM's current state).
+    // Source: a state to create or add this project to ("" = none).
+    std::string state;
 };
 Bytes encode_hello(const Hello& h);
 Hello decode_hello(const Bytes& payload);
 
-struct PlaybackState {
-    std::string project;
-    bool playing = false;
-    double time = 0, rate = 0;
-    bool loop = true, follow_live = false;
-    double min_time = 0, max_time = 0;
-    bool source_connected = false;
-};
-Bytes encode_playback_state(const PlaybackState& s);
-PlaybackState decode_playback_state(const Bytes& payload);
+// Valid state names: one path part (no '/'), not starting with '.', at most 128 bytes.
+bool valid_state_name(const std::string& name);
 
 }  // namespace dm

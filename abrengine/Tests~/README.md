@@ -12,6 +12,7 @@ package, `com.tacc.datamanager` and `com.unity.test-framework`), then:
   DMLink test project) and `pvstate.json` (state.json with paths mapped to Test/pv).
 - `<root>/statestore/GDA/series`: a second copy of the series data, and
   `<root>/visasset-src/48b0572c-034d-11eb-b837-005056bae6d8/` (the state's
-  colormap VisAsset), for the State/VisAsset step.
+  colormap VisAsset), for the state and VisAsset step. The test saves a
+  DataManager state there, in `statestore/.states`, and removes it on the next run.
 - `<root-nodata>`: `abr.json` with `mediaDirectory` pointing at `<root>/media`
   and no `dataManager` section.

@@ -56,6 +56,42 @@ def modify_state(request):
         else:
             return HttpResponse()
 
+def _dm_call(fn):
+    """Runs a DataManager state operation; JSON {ok, error, status}."""
+    try:
+        fn()
+        return JsonResponse({'ok': True, 'status': state.dm_status()})
+    except Exception as e:   # ValueError, DMError, RuntimeError: shown to the user
+        return JsonResponse({'ok': False, 'error': str(e)}, status=400)
+
+def dm_states(request):
+    """The DataManager's states: {enabled, connected, current, states, data, warning}."""
+    return JsonResponse(state.dm_status())
+
+def _dm_name(request):
+    try:
+        return json.loads(request.body).get('name', '')
+    except ValueError:
+        return ''
+
+@csrf_exempt
+def dm_save_as(request):
+    if request.method != 'POST':
+        return HttpResponse(status=405)
+    return _dm_call(lambda: state.dm_save_as(_dm_name(request)))
+
+@csrf_exempt
+def dm_open(request):
+    if request.method != 'POST':
+        return HttpResponse(status=405)
+    return _dm_call(lambda: state.dm_open(_dm_name(request)))
+
+@csrf_exempt
+def dm_delete(request):
+    if request.method != 'POST':
+        return HttpResponse(status=405)
+    return _dm_call(lambda: state.dm_delete(_dm_name(request)))
+
 @csrf_exempt
 def remove_path(request):
     item_path_parts = clean_state_path('/api/remove-path', request.path)

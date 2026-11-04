@@ -141,7 +141,7 @@ MonoBehaviour:
   DataManagerHost: 
   DataManagerPort: 9010
   DiscoveryPort: 9011
-  Project: 
+  State: 
   Compress: 1
   LocalStorePath: 
   PlayOnStart: 0

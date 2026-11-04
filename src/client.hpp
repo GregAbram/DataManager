@@ -21,14 +21,14 @@ struct Event {
     int32_t type = 0;
     int32_t code = 0;
     uint64_t batch_id = 0;
-    double time = 0;
+    double time = 0, time_max = 0;
     std::string key, meta, message;
     Hash128 hash;
     Bytes data;
     std::vector<std::string> keys;
     std::vector<const char*> key_ptrs;
     Bytes hashes;
-    PlaybackState state;
+    std::vector<double> times;
 };
 
 class ClientCore {
@@ -71,7 +71,7 @@ private:
 
 class LocalClient : public ClientCore {
 public:
-    LocalClient(const std::string& store, const std::string& project, double rate);
+    LocalClient(const std::string& store, const std::string& state);
     ~LocalClient() override;
     bool send(uint16_t type, const Bytes& payload) override;
     void close() override;

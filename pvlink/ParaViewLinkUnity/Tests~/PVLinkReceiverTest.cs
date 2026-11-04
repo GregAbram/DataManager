@@ -22,7 +22,8 @@ public static class PVLinkReceiverTest
         return false;
     }
 
-    static Transform Pair(string name) => rx.transform.Find(name + "_Pair");
+    // Meshes are named by item address, "Test/pv/KeyData/<name>", with '/' as '_'.
+    static Transform Pair(string name) => rx.transform.Find("Test_pv_KeyData_" + name + "_Pair");
     static MeshFilter Front(string name)
     {
         var p = Pair(name);
@@ -35,11 +36,11 @@ public static class PVLinkReceiverTest
         go.AddComponent<SimContainerObject>();
         rx = go.AddComponent<MeshReceiver>();
         rx.LocalStorePath = Environment.GetEnvironmentVariable("DM_TEST_STORE");
-        rx.Project = "Test/pv";
+        rx.State = "Test-pv";   // made by DMLink for project Test/pv
         rx.BaseScalarMaterial = AssetDatabase.LoadAssetAtPath<Material>("Packages/com.paraviewlink.unity/Materials/M_ScalarField.mat");
         Check(rx.BaseScalarMaterial != null, "ScalarField material found");
         Call("Awake"); Call("OnEnable");
-        Check(Pump(() => rx.State.Project == "Test/pv"), "connected to the in-process store");
+        Check(Pump(() => rx.CurrentState?.Name == "Test-pv" && rx.Timesteps.Length > 0), "connected to the in-process store");
 
         rx.Seek(0);
         Check(Pump(() => rx.CurrentTime == 0 && Front("Contour1") != null && Front("isolines") != null), "t=0 shown");
@@ -48,9 +49,9 @@ public static class PVLinkReceiverTest
         var p = Front("MaskPoints1").sharedMesh;
         Check(p.vertexCount == 186 * 6, $"points drawn as octahedra: {p.vertexCount} vertices");
         var l = Front("isolines").sharedMesh;
-        Check(l.vertexCount == 286 * KeyDataGeometry.TubeSides, $"lines drawn as tubes (143 two-point segments): {l.vertexCount} vertices");
+        Check(l.vertexCount == 152 * KeyDataGeometry.TubeSides, $"lines drawn as tubes (7 polylines, 152 points): {l.vertexCount} vertices");
         var mat = Front("Contour1").GetComponent<MeshRenderer>().sharedMaterial;
-        Check(mat != null && mat.name == "M_RTData" && mat.GetTexture("_Colormap") != null, "contour uses the RTData colormap material");
+        Check(mat != null && mat.name == "M_Test_pv_RTData" && mat.GetTexture("_Colormap") != null, "contour uses the RTData colormap material");
         var cols = c.colors32;
         Check(cols.Select(x => x.r).Distinct().Count() > 1 || cols.All(x => x.r == cols[0].r), "vertex colour values present");
         var b = c.bounds;

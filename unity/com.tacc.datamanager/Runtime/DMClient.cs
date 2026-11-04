@@ -9,11 +9,44 @@ using UnityEngine;
 
 namespace DataManager
 {
-    public struct DMPlaybackState
+    /// <summary>The clock of the state this client follows (SPEC.md 14.5).</summary>
+    public struct DMTimeState
     {
-        public string Project;
-        public bool Playing, Loop, FollowLive, SourceConnected;
-        public double Time, Rate, MinTime, MaxTime;
+        public double Time;     // NaN until the state has a time
+        public bool Sweeping;
+        public bool HasTime => !double.IsNaN(Time);
+    }
+
+    public enum DMSweepMode { Stop = 0, Loop = 1, BackAndForth = 2 }
+
+    /// <summary>Reply to <see cref="DMClient.GetTimeRange"/>.</summary>
+    public struct DMTimeRange
+    {
+        public ulong RequestId;
+        public double Min, Max;
+        public double[] Times;  // every entry time, sorted; empty if the items have none
+    }
+
+    /// <summary>A state (SPEC.md 14.3): its name and JSON, and the `data` list from it.</summary>
+    public class DMState
+    {
+        public string Name = "";
+        public string Json = "";       // "" if the state doesn't exist (yet)
+        public bool Exists => Json.Length > 0;
+        public string[] Data = new string[0];
+
+        [Serializable] private class DataOnly { public string[] data; }
+
+        public static DMState From(string name, string json)
+        {
+            var s = new DMState { Name = name ?? "", Json = json ?? "" };
+            if (s.Exists)
+            {
+                try { s.Data = JsonUtility.FromJson<DataOnly>(s.Json)?.data ?? new string[0]; }
+                catch (Exception) { s.Data = new string[0]; }
+            }
+            return s;
+        }
     }
 
     public struct DMAnnouncement
@@ -45,27 +78,39 @@ namespace DataManager
     /// background thread; call <see cref="Dispatch"/> from the main thread
     /// (e.g. in Update) to receive events there.
     ///
+    /// A client follows a state (the DataManager's current one by default),
+    /// says which items it wants, and moves through time with the other clients
+    /// of that state (SPEC.md 14).
+    ///
     /// <code>
-    /// client = DMClient.Connect("10.0.0.49", 9010, "Org/Run1", "Quest");
+    /// client = DMClient.Connect("10.0.0.49", 9010, peerName: "Quest");
+    /// client.StateChanged += s => client.SetItems(s.Data);
     /// client.BatchReady += batch => { Apply(batch); client.Ack(batch); };
     /// void Update() => client.Dispatch();
     /// </code>
     /// </summary>
     public sealed class DMClient : IDisposable
     {
-        public event Action<string> Connected;              // project ("" if none yet)
+        public event Action<string> Connected;              // state followed ("" if none yet)
         public event Action<string> Disconnected;           // reason; reconnects by itself
         public event Action<int, string> Rejected;
         public event Action<int, string> Error;
-        public event Action<DMPlaybackState> PlaybackStateChanged;
+        public event Action<DMState> StateChanged;          // on connecting and on any change
+        public event Action<DMTimeState> TimeStateChanged;
         public event Action<DMBatch> BatchReady;
         public event Action<string[]> ProjectListReceived;
-        /// <summary>Result of Put/RemoveUntimed: request id, stored, reason if refused.</summary>
+        public event Action<string, string[]> StateListReceived;   // current, all names
+        public event Action<DMTimeRange> TimeRangeReceived;
+        /// <summary>Newest time written to a project this client wants. To follow
+        /// live data, move to it.</summary>
+        public event Action<double> DataNotice;
+        /// <summary>Result of Put, RemoveUntimed, SaveState, SetCurrentState or
+        /// DeleteState: request id, done, reason if refused.</summary>
         public event Action<ulong, bool, string> PutStored;
 
-        public DMPlaybackState State { get; private set; }
+        public DMTimeState Time { get; private set; } = new DMTimeState { Time = double.NaN };
+        public DMState State { get; private set; } = new DMState();
         public bool IsConnected { get; private set; }
-        public string Project { get; private set; } = "";
 
         private IntPtr _handle;
         private Thread _thread;
@@ -84,26 +129,26 @@ namespace DataManager
         /// <summary>Connects to a DataManager; reconnects automatically.</summary>
         /// <param name="decodeKeyData">false: KeyData items keep their raw meta/data
         /// (DMItem.Data) for clients with their own decoder, such as ABR.</param>
-        public static DMClient Connect(string host, int port = 9010, string project = "", string peerName = "",
+        /// <param name="state">The state to follow; "" for the DataManager's current one.</param>
+        public static DMClient Connect(string host, int port = 9010, string state = "", string peerName = "",
                                        string token = "", bool compress = false, bool controlOnly = false,
                                        bool decodeKeyData = true)
         {
             CheckLayout();
             uint flags = (compress ? DMNative.WantCompression : 0) | (controlOnly ? DMNative.ControlOnly : 0);
-            var h = DMNative.dm_connect(host, (ushort)port, project ?? "",
+            var h = DMNative.dm_connect(host, (ushort)port, state ?? "",
                                         string.IsNullOrEmpty(peerName) ? SystemInfo.deviceName : peerName,
                                         token ?? "", flags);
             if (h == IntPtr.Zero) throw new ArgumentException("dm_connect failed");
             return new DMClient(h, decodeKeyData);
         }
 
-        /// <summary>Plays a project from a local store, in-process, no network.</summary>
-        public static DMClient OpenStore(string storePath, string project, double rate = 5,
-                                         bool decodeKeyData = true)
+        /// <summary>Serves a local store in-process, with no network (SPEC.md 14.7).</summary>
+        public static DMClient OpenStore(string storePath, string state = "", bool decodeKeyData = true)
         {
             CheckLayout();
             var err = new byte[512];
-            var h = DMNative.dm_open_store(storePath, project ?? "", rate, err, (UIntPtr)err.Length);
+            var h = DMNative.dm_open_store(storePath, state ?? "", err, (UIntPtr)err.Length);
             if (h == IntPtr.Zero)
                 throw new InvalidOperationException("dm_open_store: " + Encoding.UTF8.GetString(err).TrimEnd('\0'));
             return new DMClient(h, decodeKeyData);
@@ -197,18 +242,80 @@ namespace DataManager
             }
         }
 
-        public void Play() => Native(DMNative.dm_play);
-        public void Pause() => Native(DMNative.dm_pause);
-        public void Seek(double time) => Native(h => DMNative.dm_seek(h, time));
-        public void Step(int delta) => Native(h => DMNative.dm_step(h, delta));
-        public void SetRate(double timestepsPerSecond) => Native(h => DMNative.dm_set_rate(h, timestepsPerSecond));
-        public void SetLoop(bool loop) => Native(h => DMNative.dm_set_loop(h, loop ? 1 : 0));
-        public void FollowLive(bool follow) => Native(h => DMNative.dm_follow_live(h, follow ? 1 : 0));
-        public void SelectProject(string project) => Native(h => DMNative.dm_select_project(h, project));
+        /// <summary>The items to receive (SPEC.md 14.4): full addresses such as
+        /// "Org/Project/KeyData/Name", "Org/Project/*" for a whole project,
+        /// "VisAsset/&lt;uuid&gt;" or "VisAsset/*". Replaces the previous list.
+        /// No batches arrive until this is called.</summary>
+        public void SetItems(IEnumerable<string> items)
+        {
+            WithStrings(items, (p, n) => { Native(h => DMNative.dm_set_items(h, p, n)); return 0UL; });
+        }
+
+        /// <summary>Asks for the time range of items given as for SetItems. Returns
+        /// a request id matched by <see cref="TimeRangeReceived"/>, or 0 if not connected.</summary>
+        public ulong GetTimeRange(IEnumerable<string> items)
+        {
+            return WithStrings(items, (p, n) =>
+            {
+                lock (_nativeLock) return _handle == IntPtr.Zero ? 0 : DMNative.dm_get_time_range(_handle, p, n);
+            });
+        }
+
+        /// <summary>Moves every client of this state to time t, ending any sweep.
+        /// Pausing is a move to the current time.</summary>
+        public void MoveTo(double time) => Native(h => DMNative.dm_move_to(h, time));
+
+        /// <summary>Goes from t0 to t1 in `intervals` even steps, at up to
+        /// perSecond per second (0: as fast as every client can go).</summary>
+        public void Sweep(double t0, double t1, int intervals, double perSecond, DMSweepMode mode = DMSweepMode.Stop)
+            => Native(h => DMNative.dm_sweep(h, t0, t1, (uint)Math.Max(0, intervals), perSecond, (int)mode));
+
+        /// <summary>Stops a sweep where it is.</summary>
+        public void Pause()
+        {
+            if (Time.HasTime) MoveTo(Time.Time);
+        }
+
+        /// <summary>Follows another state; "" for the DataManager's current one.</summary>
+        public void SetState(string state) => Native(h => DMNative.dm_set_state(h, state ?? ""));
+
+        /// <summary>Saves JSON as the named state and makes it the current one.
+        /// Returns a request id matched by <see cref="PutStored"/>.</summary>
+        public ulong SaveState(string state, string json)
+        {
+            lock (_nativeLock) return _handle == IntPtr.Zero ? 0 : DMNative.dm_save_state(_handle, state, json);
+        }
+
+        public ulong SetCurrentState(string state)
+        {
+            lock (_nativeLock) return _handle == IntPtr.Zero ? 0 : DMNative.dm_set_current_state(_handle, state);
+        }
+
+        public ulong DeleteState(string state)
+        {
+            lock (_nativeLock) return _handle == IntPtr.Zero ? 0 : DMNative.dm_delete_state(_handle, state);
+        }
+
+        public void ListStates() => Native(DMNative.dm_list_states);
         public void ListProjects() => Native(DMNative.dm_list_projects);
 
-        /// <summary>Writes the current version of an untimed item (SPEC.md 5.8),
-        /// e.g. "State/abr". Returns a request id matched by <see cref="PutStored"/>,
+        private static ulong WithStrings(IEnumerable<string> items, Func<IntPtr[], uint, ulong> f)
+        {
+            var list = new List<string>(items ?? new string[0]);
+            var ptrs = new IntPtr[list.Count];
+            try
+            {
+                for (int i = 0; i < ptrs.Length; i++) ptrs[i] = StringToUtf8(list[i]);
+                return f(ptrs, (uint)ptrs.Length);
+            }
+            finally
+            {
+                foreach (var p in ptrs) if (p != IntPtr.Zero) Marshal.FreeHGlobal(p);
+            }
+        }
+
+        /// <summary>Writes a VisAsset, "VisAsset/&lt;uuid&gt;", for every state
+        /// (SPEC.md 5.8, 14.3). Returns a request id matched by <see cref="PutStored"/>,
         /// or 0 if not connected.</summary>
         public ulong Put(string key, string metaJson, byte[] data)
         {
@@ -276,14 +383,15 @@ namespace DataManager
             {
                 case DMNative.EvConnected:
                 {
-                    string project = DMNative.Str(ev.message);
-                    Post(() => { IsConnected = true; Project = project; Connected?.Invoke(project); });
+                    string state = DMNative.Str(ev.message);
+                    Post(() => { IsConnected = true; Connected?.Invoke(state); });
                     break;
                 }
                 case DMNative.EvDisconnected:
                 {
                     string reason = DMNative.Str(ev.message);
                     _building = null;   // a partial batch is never delivered
+                    _lastManifest = new HashSet<string>();   // a reconnect starts from nothing
                     Post(() => { IsConnected = false; Disconnected?.Invoke(reason); });
                     break;
                 }
@@ -299,16 +407,37 @@ namespace DataManager
                     Post(() => Error?.Invoke(code, msg));
                     break;
                 }
-                case DMNative.EvPlaybackState:
+                case DMNative.EvTimeState:
                 {
-                    var s = ev.state;
-                    var st = new DMPlaybackState
-                    {
-                        Project = DMNative.Str(s.project), Playing = s.playing != 0, Loop = s.loop != 0,
-                        FollowLive = s.follow_live != 0, SourceConnected = s.source_connected != 0,
-                        Time = s.time, Rate = s.rate, MinTime = s.min_time, MaxTime = s.max_time,
-                    };
-                    Post(() => { State = st; PlaybackStateChanged?.Invoke(st); });
+                    var ts = new DMTimeState { Time = ev.time, Sweeping = ev.code != 0 };
+                    Post(() => { Time = ts; TimeStateChanged?.Invoke(ts); });
+                    break;
+                }
+                case DMNative.EvState:
+                {
+                    var st = DMState.From(DMNative.Str(ev.key), ev.meta_length > 0 ? DMNative.Str(ev.meta) : "");
+                    Post(() => { State = st; StateChanged?.Invoke(st); });
+                    break;
+                }
+                case DMNative.EvStateList:
+                {
+                    string current = DMNative.Str(ev.message);
+                    var names = Strings(ev.keys, ev.count);
+                    Post(() => StateListReceived?.Invoke(current, names));
+                    break;
+                }
+                case DMNative.EvTimeRange:
+                {
+                    var r = new DMTimeRange { RequestId = ev.batch_id, Min = ev.time, Max = ev.time_max,
+                                              Times = new double[ev.count] };
+                    if (ev.count > 0) Marshal.Copy(ev.times, r.Times, 0, (int)ev.count);
+                    Post(() => TimeRangeReceived?.Invoke(r));
+                    break;
+                }
+                case DMNative.EvDataNotice:
+                {
+                    double t = ev.time;
+                    Post(() => DataNotice?.Invoke(t));
                     break;
                 }
                 case DMNative.EvBatchBegin:
@@ -352,9 +481,7 @@ namespace DataManager
                 }
                 case DMNative.EvProjectList:
                 {
-                    var names = new string[ev.count];
-                    for (int i = 0; i < names.Length; i++)
-                        names[i] = DMNative.Str(Marshal.ReadIntPtr(ev.keys, i * IntPtr.Size));
+                    var names = Strings(ev.keys, ev.count);
                     Post(() => ProjectListReceived?.Invoke(names));
                     break;
                 }
@@ -362,15 +489,24 @@ namespace DataManager
             return null;
         }
 
+        private static string[] Strings(IntPtr keys, uint count)
+        {
+            var names = new string[count];
+            for (int i = 0; i < names.Length; i++)
+                names[i] = DMNative.Str(Marshal.ReadIntPtr(keys, i * IntPtr.Size));
+            return names;
+        }
+
         private static DMItem CopyItem(ref DMNative.Event ev)
         {
             string key = DMNative.Str(ev.key);
-            int slash = key.IndexOf('/');
+            DMAddress.Split(key, out string project, out string type, out string name);
             var item = new DMItem
             {
                 Key = key,
-                Type = slash < 0 ? key : key.Substring(0, slash),
-                Name = slash < 0 ? "" : key.Substring(slash + 1),
+                Project = project,
+                Type = type,
+                Name = name,
                 Hash = new Hash128(ev.hash0, ev.hash1),
                 Meta = ev.meta_length > 0 ? DMNative.Str(ev.meta) : "{}",
             };

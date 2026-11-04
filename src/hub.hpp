@@ -1,13 +1,15 @@
-// The hub: projects being served, their shared playback position, connected
-// clients with their per-client tracking, and live ingest from sources.
-// Used by the network server (server.cpp) and by in-process playback
-// (client.cpp), which differ only in the Sink a client's frames go to.
+// The hub: the store's projects, the states being served with one clock each,
+// connected clients with their per-client tracking, and live ingest from
+// sources (SPEC.md 5 and 14). Used by the network server (server.cpp) and by
+// in-process playback (client.cpp), which differ only in the Sink a client's
+// frames go to.
 #pragma once
 
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <functional>
+#include <limits>
 #include <list>
 #include <map>
 #include <memory>
@@ -15,7 +17,7 @@
 #include <set>
 #include <string>
 #include <thread>
-#include <unordered_map>
+#include <vector>
 
 #include "store.hpp"
 #include "wire.hpp"
@@ -33,36 +35,54 @@ public:
 
 struct HubOptions {
     fs::path store_root;
-    double default_rate = 5.0;              // timesteps per second
     size_t compress_threshold = 64 * 1024;  // bytes
     size_t compressed_cache_bytes = size_t(512) << 20;
     bool verbose = false;
 };
 
 class Hub;
-class ServedProject;
+class StateClock;
+
+// One item in effect at some time, as served to a client.
+struct ServeItem {
+    std::string addr;                      // full address: "Org/Project/KeyData/x" or "VisAsset/<uuid>"
+    std::shared_ptr<ProjectStore> store;
+    std::string key;                       // key within that store
+    Entry entry;
+};
+
+constexpr double kNoTime = std::numeric_limits<double>::quiet_NaN();
 
 class ClientSession : public std::enable_shared_from_this<ClientSession> {
 public:
     ClientSession(Hub& hub, std::shared_ptr<Sink> sink, const Hello& hello, std::string peer);
     ~ClientSession();
-    // Handles one frame from the client (acks and playback control).
     void on_frame(Frame& f);
     void close();
     const std::string& peer() const { return peer_; }
 
 private:
     friend class Hub;
-    friend class ServedProject;
-    void attach(std::shared_ptr<ServedProject> p);
+    friend class StateClock;
+    void attach(std::shared_ptr<StateClock> clock);
     void sender_loop();
     void send_batch();
     void notify();
-    void send_due_state();
-    void post_state();   // the sender thread sends it; never blocks the caller
+    void post_time_state();
+    void post_state();
+    void post_notice(double newest);
+    void send_due_messages();
+    std::string effective_state();                     // requested, or the DM's current
+    bool references_project(const std::string& project);
     bool stalled_locked() const {   // mu_ held
         return outstanding_ != 0 && std::chrono::steady_clock::now() - last_progress_ > kStalledAfter;
     }
+    // Counts towards "every client ready" (SPEC.md 14.5): a client receiving
+    // batches that has acknowledged one and is not stalled.
+    bool paces_locked() const {
+        return hello_.role == kRoleClient && items_set_ && ever_acked_ && !stalled_locked();
+    }
+    void reply_status(uint64_t id, bool ok, const std::string& err);
     static constexpr std::chrono::seconds kStalledAfter{2};
 
     Hub& hub_;
@@ -73,62 +93,75 @@ private:
 
     std::mutex mu_;
     std::condition_variable cv_;
-    std::shared_ptr<ServedProject> project_;
+    std::string requested_state_;                // "" = follow the DM's current state
+    std::shared_ptr<StateClock> clock_;
+    std::vector<std::string> items_;             // addresses or "Org/Project/*" (SET_ITEMS)
+    bool items_set_ = false;
+    uint64_t items_gen_ = 0;
     std::map<std::string, Hash128> held_;        // what the client holds (after acks)
     std::map<std::string, Hash128> pending_;     // manifest of the unacknowledged batch
     uint64_t next_batch_id_ = 1;
     uint64_t outstanding_ = 0;                   // unacknowledged batch id, 0 if none
-    uint64_t sent_generation_ = 0;               // project generation of the last batch sent
+    const StateClock* sent_clock_ = nullptr;     // clock of the last batch sent
+    uint64_t sent_generation_ = 0;               // its generation then
+    uint64_t sent_items_gen_ = 0;
     uint64_t acked_generation_ = 0;
+    bool ever_acked_ = false;
     // Last sign of life during a batch: sending progress or its ack. A client
     // with a batch out and none of this for kStalledAfter is stalled: asleep or
-    // gone, and neither paced for nor sent playback state until it acks.
+    // gone, and neither waited for nor sent TIME_STATE until it acks.
     std::chrono::steady_clock::time_point last_progress_{};
-    double last_time_ = std::numeric_limits<double>::quiet_NaN();
-    bool state_due_ = false;                     // PLAYBACK_STATE to send: the latest, when it goes
+    double last_time_ = kNoTime;
+    bool time_due_ = false;                      // TIME_STATE to send: the latest, when it goes
+    bool state_due_ = false;                     // STATE to send
+    bool notice_due_ = false;                    // DATA_NOTICE to send
+    double notice_time_ = 0;
     bool closing_ = false;
     std::thread sender_;
 };
 
-class ServedProject : public std::enable_shared_from_this<ServedProject> {
+// The clock of one state (SPEC.md 14.5): its current time, moved only by
+// client commands, and the sweep in progress, if any.
+class StateClock : public std::enable_shared_from_this<StateClock> {
 public:
-    ServedProject(Hub& hub, std::shared_ptr<ProjectStore> store, double rate);
-    ~ServedProject();
+    StateClock(Hub& hub, std::string name);
+    ~StateClock();
     void start();
     void stop();
 
-    std::shared_ptr<ProjectStore> store() const { return store_; }
-    PlaybackState state();
-    uint64_t generation();
+    const std::string& name() const { return name_; }
+    uint64_t generation() const { return generation_.load(); }
+    double time();
+    bool sweeping();
+    void time_state(double& t, bool& sweeping);
 
     void add_client(const std::shared_ptr<ClientSession>& c);
     void remove_client(ClientSession* c);
-    void on_client_ack();
+    void on_client_ack() { cv_.notify_all(); }
 
-    // Playback control (SPEC.md 5.5).
-    void play();
-    void pause();
-    void seek(double t);
-    void step(int delta);
-    void set_rate(double r);
-    void set_loop(bool l);
-    void set_follow_live(bool f);
-
-    // Live ingest notifications.
-    void source_attached(bool attached);
-    void data_committed();
+    void move_to(double t);
+    void sweep(double t0, double t1, uint32_t intervals, double per_second, uint8_t mode);
+    void set_time_if_unset(double t);
+    void data_changed();   // something served may differ at the current time
 
 private:
-    void changed_locked(bool position_changed);   // bump generation, wake clients, broadcast state
-    void broadcast_state();
+    void set_position_locked(double t);
+    void broadcast_time_state();
     void ticker_loop();
-    bool can_advance_at_client_pace_locked();
+    bool every_client_ready_locked(bool& any);
+    double sweep_position(uint32_t i) const;
 
-    [[maybe_unused]] Hub& hub_;
-    std::shared_ptr<ProjectStore> store_;
+    Hub& hub_;
+    std::string name_;
     std::mutex mu_;
     std::condition_variable cv_;
-    PlaybackState st_;
+    double time_ = kNoTime;
+    bool sweeping_ = false;
+    double t0_ = 0, t1_ = 0, per_second_ = 0;
+    uint32_t intervals_ = 0, index_ = 0;
+    uint8_t mode_ = kSweepStop;
+    int dir_ = 1;
+    std::chrono::steady_clock::time_point moved_at_{};
     std::atomic<uint64_t> generation_{1};   // read without mu_ by client sender threads
     std::vector<std::weak_ptr<ClientSession>> clients_;
     bool stopping_ = false;
@@ -138,7 +171,7 @@ private:
 // A connected source writing one project (SPEC.md 5.2).
 class SourceSession {
 public:
-    SourceSession(Hub& hub, std::shared_ptr<Sink> sink, std::shared_ptr<ServedProject> project,
+    SourceSession(Hub& hub, std::shared_ptr<Sink> sink, std::shared_ptr<ProjectStore> store,
                   std::string peer);
     ~SourceSession();
     void on_frame(Frame& f);
@@ -146,7 +179,7 @@ public:
 private:
     Hub& hub_;
     std::shared_ptr<Sink> sink_;
-    std::shared_ptr<ServedProject> project_;
+    std::shared_ptr<ProjectStore> store_;
     std::string peer_;
     bool in_batch_ = false;
     uint64_t seq_ = 0;
@@ -162,18 +195,38 @@ public:
         uint16_t code;
         std::string reason;
     };
-    // Validates a HELLO and attaches the connection. On success returns the
-    // session (exactly one of the two pointers is set) and sends WELCOME.
+    // Validate a HELLO and attach the connection, sending WELCOME on success.
     std::shared_ptr<ClientSession> accept_client(std::shared_ptr<Sink> sink, const Hello& h,
                                                  const std::string& peer, Rejection& rej);
     std::unique_ptr<SourceSession> accept_source(std::shared_ptr<Sink> sink, const Hello& h,
                                                  const std::string& peer, Rejection& rej);
 
-    std::shared_ptr<ServedProject> project(const std::string& name, bool create);
-    std::string default_project();
+    // ---- data
+    std::shared_ptr<ProjectStore> store(const std::string& project, bool create);
+    std::shared_ptr<ProjectStore> visassets();
     std::vector<std::string> projects();
+    // Splits "Org/Project/Type/Name" at the project. False if no project matches.
+    bool split_address(const std::string& addr, std::string& project, std::string& key);
+    // The items in effect at t among `wanted` (SPEC.md 14.4).
+    std::vector<ServeItem> snapshot(const std::vector<std::string>& wanted, double t);
+    // Union of the entry times of `wanted`, sorted.
+    std::vector<double> times_of(const std::vector<std::string>& wanted);
+    void data_committed(const std::string& project, double newest_before, double newest_after);
+    void untimed_changed();
 
-    // Compressed ITEM payloads, keyed by key + hash (SPEC.md 5.0.1).
+    // ---- states (SPEC.md 14.3)
+    std::string current_state();
+    std::vector<std::string> states();
+    std::string state_json(const std::string& name);   // "" if there is no such state
+    bool save_state(const std::string& name, const std::string& json, std::string& err,
+                    double time_hint = kNoTime);
+    bool set_current_state(const std::string& name, std::string& err);
+    bool delete_state(const std::string& name, std::string& err);
+    // DMLink: creates the state if needed and adds "<project>/*" to its data.
+    void add_project_to_state(const std::string& name, const std::string& project);
+    std::shared_ptr<StateClock> clock(const std::string& name);   // "": clients with no state yet
+
+    // Compressed ITEM payloads, keyed by address + hash (SPEC.md 5.0.1).
     std::shared_ptr<const Bytes> compressed_item(const std::string& key, const Hash128& h,
                                                  const std::function<Bytes()>& make);
 
@@ -181,11 +234,20 @@ public:
     void shutdown();
 
 private:
+    friend class ClientSession;
+    std::vector<std::shared_ptr<ClientSession>> sessions();
+    void state_changed(const std::string& name, bool current_changed);
+    void write_state_file(const std::string& name, const std::string& json);
+    fs::path states_dir() const { return opts_.store_root / ".states"; }
+
     HubOptions opts_;
     std::mutex mu_;
-    std::map<std::string, std::shared_ptr<ServedProject>> projects_;
-    std::string last_written_;
-    std::vector<std::weak_ptr<ClientSession>> unattached_;   // waiting for a first project
+    std::map<std::string, std::shared_ptr<ProjectStore>> stores_;
+    std::shared_ptr<ProjectStore> visassets_;
+    std::map<std::string, std::shared_ptr<StateClock>> clocks_;
+    std::vector<std::weak_ptr<ClientSession>> sessions_;
+    std::mutex states_mu_;   // guards the .states directory
+    std::string current_;
 
     std::mutex cache_mu_;
     using CacheKey = std::pair<std::string, Hash128>;
@@ -194,7 +256,6 @@ private:
     size_t cache_bytes_ = 0;
 
     std::mutex log_mu_;
-    friend class SourceSession;
 };
 
 }  // namespace dm

@@ -9,9 +9,10 @@ using UnityEngine.Rendering;
 namespace ParaViewLink
 {
     /// <summary>
-    /// Shows a DataManager project (SPEC.md in the DataManager repository) in
-    /// the scene: every KeyData item becomes a mesh under this SimContainer,
-    /// coloured by its colour-by array through the ScalarField material.
+    /// Shows a DataManager state (SPEC.md 14 in the DataManager repository) in
+    /// the scene: every KeyData item its `data` list names becomes a mesh under
+    /// this SimContainer, coloured by its colour-by array through the
+    /// ScalarField material. The data can come from several projects.
     ///
     /// Data comes from a DataManager over the network (DataManagerHost, or
     /// discovery when empty) or, with LocalStorePath set, straight from a
@@ -31,16 +32,18 @@ namespace ParaViewLink
         public string DataManagerHost = "";
         public int DataManagerPort = 9010;
         public int DiscoveryPort = 9011;
-        [Tooltip("Project to watch. Empty: the DataManager's default (the one most recently written).")]
-        public string Project = "";
+        [Tooltip("DataManager state to show. Empty: the DataManager's current state.")]
+        public string State = "";
         [Tooltip("Ask for compressed data. Worth it on Wi-Fi or cellular; not for a DataManager on this machine.")]
         public bool Compress = true;
-        [Tooltip("Play a store on this device instead of connecting (in-process DataManager).")]
+        [Tooltip("Serve a store on this device instead of connecting (in-process DataManager).")]
         public string LocalStorePath = "";
-        [Tooltip("Start playing when connected (otherwise it shows the latest time, or follows a live source).")]
+        [Tooltip("Sweep through the data's timesteps, looping, once connected (otherwise it shows the state's current time).")]
         public bool PlayOnStart = false;
-        [Tooltip("Playback rate in timesteps per second for PlayOnStart; 0 = as fast as clients acknowledge.")]
+        [Tooltip("Timesteps per second for Play; 0 = as fast as every client of the state can go.")]
         public float PlaybackRate = 5f;
+        [Tooltip("Move to the newest time whenever ParaView writes a newer one. Moves every client of the state.")]
+        public bool FollowLive = true;
 
         [Header("Coordinates")]
         [Tooltip("Fit the domain bounds into this SimContainer.")]
@@ -63,15 +66,33 @@ namespace ParaViewLink
 
         public bool IsConnected => _client != null && _client.IsConnected;
         public bool IsConnecting => _client != null && !_client.IsConnected || _discovering;
-        public DMPlaybackState State => _client != null ? _client.State : default;
+        /// <summary>The state's clock: its time, and whether a sweep is running.</summary>
+        public DMTimeState Time => _client != null ? _client.Time : new DMTimeState { Time = double.NaN };
+        /// <summary>The state shown: its name, JSON and data list.</summary>
+        public DMState CurrentState => _client?.State;
+        /// <summary>Every timestep of the data shown, sorted (empty until known).</summary>
+        public double[] Timesteps { get; private set; } = new double[0];
         public double CurrentTime { get; private set; }
         public DMClient Client => _client;
 
-        public void Play() => _client?.Play();
+        /// <summary>Moves every client of the state to time t.</summary>
+        public void MoveTo(double t) => _client?.MoveTo(t);
+        public void Seek(double t) => MoveTo(t);
+        /// <summary>Sweeps through every timestep, looping, at PlaybackRate.</summary>
+        public void Play()
+        {
+            if (_client == null || Timesteps.Length < 2) return;
+            _client.Sweep(Timesteps[0], Timesteps[Timesteps.Length - 1], Timesteps.Length - 1, PlaybackRate, DMSweepMode.Loop);
+        }
         public void Pause() => _client?.Pause();
-        public void Seek(double t) => _client?.Seek(t);
-        public void Step(int delta) => _client?.Step(delta);
-        public void SetRate(double r) => _client?.SetRate(r);
+        /// <summary>Moves by `delta` timesteps from the current time.</summary>
+        public void Step(int delta)
+        {
+            if (_client == null || Timesteps.Length == 0) return;
+            int i = Array.BinarySearch(Timesteps, CurrentTime);
+            if (i < 0) i = Math.Max(0, ~i - (delta > 0 ? 1 : 0));
+            _client.MoveTo(Timesteps[Mathf.Clamp(i + delta, 0, Timesteps.Length - 1)]);
+        }
 
         // ───────────────────────────────────────── Scene state ──────────
 
@@ -99,6 +120,9 @@ namespace ParaViewLink
         private DMClient _client;
         private bool _discovering;
         private bool _startedPlaying;
+        private ulong _rangeRequest;
+        private string[] _items = new string[0];
+        private readonly Dictionary<string, Bounds> _domains = new Dictionary<string, Bounds>();   // per project, Unity frame
         private readonly Dictionary<string, MeshPair> _pairs = new Dictionary<string, MeshPair>();
         private readonly Dictionary<string, DMColormap> _colormaps = new Dictionary<string, DMColormap>();
         private readonly Dictionary<string, Texture2D> _textures = new Dictionary<string, Texture2D>();
@@ -131,7 +155,7 @@ namespace ParaViewLink
         private void OnEnable()
         {
             if (!string.IsNullOrEmpty(LocalStorePath))
-                Attach(DMClient.OpenStore(LocalStorePath, Project, PlaybackRate));
+                Attach(DMClient.OpenStore(LocalStorePath, State));
             else if (!string.IsNullOrEmpty(DataManagerHost))
                 ConnectToDataManager(DataManagerHost, DataManagerPort);
             else
@@ -184,27 +208,71 @@ namespace ParaViewLink
             DataManagerHost = host;
             DataManagerPort = port;
             _client?.Dispose();
-            Attach(DMClient.Connect(host, port, Project, SystemInfo.deviceName, compress: Compress));
+            Attach(DMClient.Connect(host, port, State, SystemInfo.deviceName, compress: Compress));
         }
 
         private void Attach(DMClient c)
         {
             _client = c;
             _startedPlaying = false;
-            c.Connected += p => Debug.Log($"[ParaViewLink] connected to DataManager, project '{p}'");
+            c.Connected += st => Debug.Log($"[ParaViewLink] connected to DataManager, state '{st}'");
             c.Disconnected += r => Debug.Log($"[ParaViewLink] DataManager connection lost ({r}); reconnecting");
             c.Rejected += (code, m) => Debug.LogWarning($"[ParaViewLink] DataManager refused the connection: {m}");
             c.Error += (code, m) => Debug.LogWarning($"[ParaViewLink] DataManager: {m}");
-            c.PlaybackStateChanged += s =>
+            c.StateChanged += st =>
             {
-                if (PlayOnStart && !_startedPlaying)
+                if (!st.Exists) Debug.Log($"[ParaViewLink] DataManager state '{st.Name}' doesn't exist yet");
+                // A state's data list: full addresses or Org/Project/* (SPEC.md 14.3).
+                if (!SameItems(st.Data, _items))
                 {
-                    _startedPlaying = true;
-                    c.SetRate(PlaybackRate);
-                    c.Play();
+                    _items = st.Data;
+                    c.SetItems(_items);
+                    RequestRange();
                 }
             };
+            c.TimeRangeReceived += r =>
+            {
+                if (r.RequestId != _rangeRequest) return;
+                Timesteps = r.Times;
+                if (PlayOnStart && !_startedPlaying && Timesteps.Length > 1)
+                {
+                    _startedPlaying = true;
+                    Play();
+                }
+            };
+            c.DataNotice += t =>
+            {
+                RequestRange();
+                if (FollowLive) c.MoveTo(t);
+            };
             c.BatchReady += OnBatch;
+        }
+
+        private void RequestRange() => _rangeRequest = _client.GetTimeRange(_items);
+
+        private static bool SameItems(string[] a, string[] b)
+        {
+            if (a.Length != b.Length) return false;
+            for (int i = 0; i < a.Length; i++) if (a[i] != b[i]) return false;
+            return true;
+        }
+
+        // A Visibility item names the KeyData of the same name in its project.
+        private static string KeyDataFor(DMItem visibility) =>
+            visibility.Project + "/KeyData/" + visibility.Name;
+
+        // Colormaps are per variable, within a project.
+        private static string ColormapKey(string project, string variable) => project + "/" + variable;
+
+        private static Bounds? Union(Dictionary<string, Bounds> domains)
+        {
+            Bounds? all = null;
+            foreach (var d in domains.Values)
+            {
+                if (all == null) all = d;
+                else { var u = all.Value; u.Encapsulate(d); all = u; }
+            }
+            return all;
         }
 
         private void Update()
@@ -225,27 +293,39 @@ namespace ParaViewLink
             // Colormaps in effect after this batch, for normalising colour values.
             var colormaps = new Dictionary<string, DMColormap>(_colormaps);
             foreach (var it in b.Items.Values)
-                if (it.Colormap != null) colormaps[it.Name] = it.Colormap;
+                if (it.Colormap != null) colormaps[ColormapKey(it.Project, it.Name)] = it.Colormap;
 
-            Bounds domain = _pvBounds;
-            bool haveDomain = _haveBounds;
+            var domains = new Dictionary<string, Bounds>(_domains);
             foreach (var it in b.Items.Values)
-                if (it.Bounds.HasValue) { domain = DMConvert.Bounds(it.Bounds.Value); haveDomain = true; }
+                if (it.Bounds.HasValue) domains[it.Project] = DMConvert.Bounds(it.Bounds.Value);
+            foreach (var key in b.Removed)
+                if (key.EndsWith("/Bounds/domain")) domains.Remove(DMAddress.ProjectOf(key));
+            Bounds? union = Union(domains);
+            Bounds domain = union ?? _pvBounds;
+            bool haveDomain = union.HasValue;
 
             // What to (re)build: new or changed KeyData, plus shown items whose
-            // colormap range changed in this batch.
+            // colormap range changed in this batch. Colormap keys are project/variable.
             var work = new List<KeyValuePair<string, DMKeyData>>();
+            var workColorBy = new Dictionary<string, string>();
             foreach (var it in b.Items.Values)
-                if (it.KeyData != null) work.Add(new KeyValuePair<string, DMKeyData>(it.Name, it.KeyData));
+                if (it.KeyData != null)
+                {
+                    work.Add(new KeyValuePair<string, DMKeyData>(it.Key, it.KeyData));
+                    if (it.KeyData.ColorBy != null) workColorBy[it.Key] = ColormapKey(it.Project, it.KeyData.ColorBy);
+                }
                 else if (it.Type == "KeyData" && it.DecodeError != null)
                     Debug.LogWarning($"[ParaViewLink] {it.Key}: {it.DecodeError}");
             foreach (var kv in _pairs)
             {
                 var shown = kv.Value.Shown;
-                if (shown?.ColorBy == null || b.Items.ContainsKey("KeyData/" + kv.Key)) continue;
+                if (shown?.ColorBy == null || b.Items.ContainsKey(kv.Key)) continue;
                 if (colormaps.TryGetValue(shown.ColorBy, out var cm) && _colormaps.TryGetValue(shown.ColorBy, out var old)
                     && (cm.Min != old.Min || cm.Max != old.Max))
+                {
                     work.Add(new KeyValuePair<string, DMKeyData>(kv.Key, shown.Source));
+                    workColorBy[kv.Key] = shown.ColorBy;
+                }
             }
 
             if (!haveDomain && work.Count > 0)
@@ -264,11 +344,16 @@ namespace ParaViewLink
                 {
                     var kd = w.Value;
                     Vector2? range = null;
-                    if (kd.ColorBy != null && colormaps.TryGetValue(kd.ColorBy, out var cm))
+                    workColorBy.TryGetValue(w.Key, out string cmKey);
+                    if (cmKey != null && colormaps.TryGetValue(cmKey, out var cm))
                         range = new Vector2(cm.Min, cm.Max);
                     float r = kd.Topology == DMTopology.Points ? pointR : lineR;
                     var m = KeyDataGeometry.Build(w.Key, kd, r, range);
-                    if (m != null) built.Add(m);
+                    if (m != null)
+                    {
+                        m.ColorBy = cmKey;   // the project's colormap for this variable
+                        built.Add(m);
+                    }
                 }
                 return built;
             });
@@ -290,28 +375,35 @@ namespace ParaViewLink
             // 1. Removals.
             foreach (var key in b.Removed)
             {
-                int slash = key.IndexOf('/');
-                string type = key.Substring(0, slash), name = key.Substring(slash + 1);
-                if (type == "KeyData" && _pairs.TryGetValue(name, out var pair))
+                DMAddress.Split(key, out string project, out string type, out string name);
+                if (type == "KeyData" && _pairs.TryGetValue(key, out var pair))
                 {
                     SafeDestroy(pair.Parent);
-                    _pairs.Remove(name);
+                    _pairs.Remove(key);
                 }
-                else if (type == "Visibility") _visible.Remove(name);
-                else if (type == "Colormap") _colormaps.Remove(name);
+                else if (type == "Visibility") _visible.Remove(project + "/KeyData/" + name);
+                else if (type == "Colormap") _colormaps.Remove(ColormapKey(project, name));
+                else if (type == "Bounds") _domains.Remove(project);
             }
 
-            // 2. Domain, colormaps, visibility.
+            // 2. Domain (the union of the projects'), colormaps, visibility.
+            bool domainChanged = false;
             foreach (var it in b.Items.Values)
             {
                 if (it.Bounds.HasValue)
                 {
-                    _pvBounds = DMConvert.Bounds(it.Bounds.Value);
-                    _haveBounds = true;
-                    ComputeCoordTransform();
+                    _domains[it.Project] = DMConvert.Bounds(it.Bounds.Value);
+                    domainChanged = true;
                 }
-                else if (it.Colormap != null) ApplyColormap(it.Name, it.Colormap);
-                else if (it.Visible.HasValue) _visible[it.Name] = it.Visible.Value;
+                else if (it.Colormap != null) ApplyColormap(ColormapKey(it.Project, it.Name), it.Colormap);
+                else if (it.Visible.HasValue) _visible[KeyDataFor(it)] = it.Visible.Value;
+            }
+            var union = Union(_domains);
+            if (union.HasValue && (domainChanged || !_haveBounds || union.Value != _pvBounds))
+            {
+                _pvBounds = union.Value;
+                _haveBounds = true;
+                ComputeCoordTransform();
             }
 
             // 3. Meshes into back buffers, then reveal everything together.
@@ -340,7 +432,7 @@ namespace ParaViewLink
                     catch (Exception e)
                     {
                         Debug.LogError($"[ParaViewLink] {m.Name}: {e.Message}");
-                        dropped.Add("KeyData/" + m.Name);
+                        dropped.Add(m.Name);
                     }
                 }
             }
@@ -384,9 +476,10 @@ namespace ParaViewLink
 
         private MeshPair CreatePair(string name)
         {
-            var parent = new GameObject(name + "_Pair");
+            string label = name.Replace('/', '_');
+            var parent = new GameObject(label + "_Pair");
             parent.transform.SetParent(transform, false);
-            var pair = new MeshPair { Parent = parent, Front = MakeInstance(name + "_A", parent), Back = MakeInstance(name + "_B", parent) };
+            var pair = new MeshPair { Parent = parent, Front = MakeInstance(label + "_A", parent), Back = MakeInstance(label + "_B", parent) };
             return pair;
         }
 
@@ -408,7 +501,7 @@ namespace ParaViewLink
             if (_textures.TryGetValue(variable, out var old) && old != null) SafeDestroy(old);
             var tex = new Texture2D(cm.Samples.Length, 1, TextureFormat.RGBA32, false)
             {
-                name = "PVColormap_" + variable, wrapMode = TextureWrapMode.Clamp, filterMode = FilterMode.Bilinear,
+                name = "PVColormap_" + variable.Replace('/', '_'), wrapMode = TextureWrapMode.Clamp, filterMode = FilterMode.Bilinear,
             };
             tex.SetPixels(cm.Samples);
             tex.Apply();
@@ -419,7 +512,7 @@ namespace ParaViewLink
         private Material VarMaterial(string variable)
         {
             if (_materials.TryGetValue(variable, out var m) && m != null) return m;
-            m = NewMaterial("M_" + variable);
+            m = NewMaterial("M_" + variable.Replace('/', '_'));
             if (m == null) return null;
             if (_textures.TryGetValue(variable, out var tex) && tex != null) m.SetTexture("_Colormap", tex);
             _materials[variable] = m;

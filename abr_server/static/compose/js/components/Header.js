@@ -21,6 +21,7 @@
 
 import { globals } from "../../../common/globals.js";
 import { download } from "../../../common/helpers.js";
+import { dmStatus, refreshDMStatus, dmSaveAsDialog, dmStatesDialog } from "./DMStates.js";
 
 const STORAGE_STATE_PREFIX = '_state_';
 const STORAGE_THUMB_PREFIX = '_thumb_';
@@ -42,6 +43,12 @@ export function Header() {
         .append($('<span>', { class: 'material-icons', text: 'save'}))
         .append($('<span>', { text: 'Save State As...' }))
         .on('click', (_evt) => {
+            // With a DataManager, states are saved there (DMStates.js).
+            if (dmStatus.enabled) {
+                $('#abr-menu').css('visibility', 'hidden');
+                dmSaveAsDialog();
+                return;
+            }
             let $saveAsDialog = $('<div>', {
                 title: 'Save state as',
                 id: 'save-as-dialog',
@@ -187,6 +194,10 @@ export function Header() {
         title: 'Load state...',
         id: 'load-state',
     }).on('click', (_evt) => {
+        if (dmStatus.enabled) {
+            dmStatesDialog();
+            return;
+        }
         let $loadDialog = $('<div>', {
             title: 'Load state',
             id: 'load-state-dialog',
@@ -283,6 +294,17 @@ export function Header() {
     }).on('click', (evt) => {
         let stateName = globals.stateManager.state.name;
 
+        // With a DataManager, edits to a named state are already saved there.
+        if (dmStatus.enabled) {
+            if (!dmStatus.current) {
+                dmSaveAsDialog();
+            } else {
+                $('.save-animation').addClass('animating');
+                setTimeout(() => $('.save-animation').removeClass('animating'), 2000);
+            }
+            return;
+        }
+
         // If the state name is still the default, ask the user to input a new one
         if (!stateName || stateName == defaultStateName) {
             $saveStateAsButton.trigger('click');
@@ -303,7 +325,8 @@ export function Header() {
         title: 'Undo', 
     }).on('click', (_evt) => {
         globals.stateManager.undo();
-        $('#state-name').text(globals.stateManager.state.name ? globals.stateManager.state.name : defaultStateName);
+        if (!dmStatus.enabled)
+            $('#state-name').text(globals.stateManager.state.name ? globals.stateManager.state.name : defaultStateName);
     }));
     $fileHeader.append($('<button>', {
         class: 'material-icons rounded',
@@ -311,7 +334,8 @@ export function Header() {
         title: 'Redo', 
     }).on('click', (_evt) => {
         globals.stateManager.redo();
-        $('#state-name').text(globals.stateManager.state.name ? globals.stateManager.state.name : defaultStateName);
+        if (!dmStatus.enabled)
+            $('#state-name').text(globals.stateManager.state.name ? globals.stateManager.state.name : defaultStateName);
     }));
 
     // More settings
@@ -372,6 +396,11 @@ export function Header() {
     $header.append($fileHeader);
     $header.append($stateHeader);
     $header.append($screenshotHeader);
+
+    // DataManager states: the current one's name, kept up to date.
+    refreshDMStatus().then((st) => {
+        if (st.enabled) setInterval(refreshDMStatus, 5000);
+    });
 
     return $header;
 }

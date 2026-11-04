@@ -1,7 +1,7 @@
 // dm: the DataManager executable.
 //
 //   dm [options]              serve the store (sources write, clients watch)
-//   dm ls [options] [project] list projects, or one project's items and times
+//   dm ls [options] [project] list projects and states, or one project's items and times
 //
 // Options:
 //   --store DIR            store root (default ./store)
@@ -10,7 +10,6 @@
 //   --discovery-port N     UDP announce port (default 9011)
 //   --no-discovery         do not announce
 //   --name NAME            name to announce (default host name)
-//   --rate R               default playback rate, timesteps/s (default 5; 0 = ack-paced)
 //   --compress-threshold N minimum item size to compress, bytes (default 65536)
 //   -v, --verbose          log every batch
 
@@ -29,13 +28,22 @@ static std::atomic<bool> g_stop{false};
 
 static void usage() {
     std::cerr << "usage: dm [ls] [--store DIR] [--host ADDR] [--port N] [--discovery-port N]\n"
-                 "          [--no-discovery] [--name NAME] [--rate R] [--compress-threshold N] [-v]\n"
+                 "          [--no-discovery] [--name NAME] [--compress-threshold N] [-v]\n"
                  "          [project]   (ls only)\n";
 }
 
 static int list(const fs::path& root, const std::string& project) {
     if (project.empty()) {
         for (auto& p : list_projects(root)) std::cout << p << "\n";
+        HubOptions o;
+        o.store_root = root;
+        Hub hub(o);
+        auto states = hub.states();
+        if (!states.empty()) {
+            std::string cur = hub.current_state();
+            std::cout << "states:\n";
+            for (auto& s : states) std::cout << (s == cur ? "* " : "  ") << s << "\n";
+        }
         return 0;
     }
     auto ps = ProjectStore::open(root, project, false);
@@ -78,7 +86,6 @@ int main(int argc, char** argv) {
         else if (a == "--discovery-port") srv_opts.discovery_port = uint16_t(std::stoi(next()));
         else if (a == "--no-discovery") srv_opts.discovery = false;
         else if (a == "--name") srv_opts.name = next();
-        else if (a == "--rate") hub_opts.default_rate = std::stod(next());
         else if (a == "--compress-threshold") hub_opts.compress_threshold = std::stoul(next());
         else if (a == "-v" || a == "--verbose") hub_opts.verbose = true;
         else if (a == "-h" || a == "--help") { usage(); return 0; }

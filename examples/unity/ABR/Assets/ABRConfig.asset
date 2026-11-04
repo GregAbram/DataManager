@@ -26,12 +26,12 @@ MonoBehaviour:
   dataManager:
     host: 
     port: 9010
-    project: 
+    state: 
     store: 
     compress: 0
     discovery: 1
     discoveryPort: 9011
-    rate: 5
+    followLive: 1
     fitToBounds: 1
   scale: 1
   center: {x: 0, y: 0, z: 0}

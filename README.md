@@ -138,19 +138,21 @@ cmake -S . -B build -DDM_CODESIGN_IDENTITY="Apple Development: you@example.com (
 
 ```bash
 ./build/dm --store ~/dm-store            # port 9010, announces on UDP 9011
-./build/dm ls --store ~/dm-store         # list projects
+./build/dm ls --store ~/dm-store         # list projects and states
 ./build/dm ls --store ~/dm-store Org/P   # timesteps and items of one project
 ```
 
 An existing ABR media directory works as a store as-is: point `--store` at
 its `datasets` directory.
 
-Stream an ABR project in as a live source, and watch with the probe:
+Apps follow a state, a named list of data plus its ABR styling, and move
+through time with the other apps on it (SPEC.md 14). Stream an ABR project in
+as a live source, which makes state `GDA-live`, and watch with the probe:
 
 ```bash
 python3 paraview/DMLink.py --institution GDA --project live --from-abr path/to/datasets/GDA/series
-./build/dm_probe --project GDA/live --play --rate 10
-./build/dm_probe --local ~/dm-store --project GDA/live --play   # in-process, no network
+./build/dm_probe --state GDA-live --sweep 0,1,10,10,1   # times 0 to 1 in 10 steps, 10 per second, looping
+./build/dm_probe --local ~/dm-store --state GDA-live    # in-process, no network
 ```
 
 ## ParaView plugin
@@ -165,7 +167,9 @@ Reader → DMLink Domain → … → Contour → DMLink Sender
 
 - **DMLink Domain**: DataManager host, TCPPort (9010), and the required
   Institution and Project, stored as `Institution/Project`; sends the
-  domain bounds. One project per ParaView session.
+  domain bounds. One project per ParaView session. The optional State
+  names the DataManager state that shows the project (default
+  `Institution-Project`), which is created if needed.
 - **DMLink Sender**: sends its input as one KeyData item, named after
   ItemName or after its input (e.g. `Contour1`). Points, lines and surfaces;
   cell data becomes point data; normals computed for surfaces; Arrays
@@ -184,6 +188,7 @@ is back. Deleting a sender removes its item from that time on.
 ./build/dm_tests                                   # core tests
 DM_ABR_SAMPLE=path/to/datasets/GDA/series ./build/dm_tests   # plus ABR import
 pvpython --force-offscreen-rendering tests/test_dmlink.py     # ParaView plugin, end to end
+python3 tests/test_abr_states.py                              # abr_server's state link, end to end
 ```
 
 ## Status

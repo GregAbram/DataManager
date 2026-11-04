@@ -55,10 +55,11 @@ public class ABRDMTests
         yield return null;
         Assert.AreEqual(0, Linked("contour"), "before data: contour impression not linked");
 
-        // 2. Data source starts (in-process store); the state is re-applied as data arrives.
+        // 2. Data source starts (in-process store with no DataManager state): it
+        // asks for what the loaded state uses, and re-applies it as data arrives.
         ABREngine.Instance.SetDataSource(new ABRConfig.DataManagerOptions
         {
-            store = Path.Combine(root, "media/datasets"), project = "GDA/series", rate = 20,
+            store = Path.Combine(root, "media/datasets"),
         });
         var src = ABREngine.Instance.DataSource;
         yield return WaitFor(() => src.Client.IsConnected && RawPoints("contour") > 0, 20, "first batch");
@@ -66,11 +67,13 @@ public class ABRDMTests
         Assert.Greater(Linked("contour"), 0, "after data: contour impression linked");
         Assert.Greater(Linked("lines"), 0, "after data: lines impression linked");
 
-        // 3. Latest time first (t=1).
+        // 3. Newest time of the data first (t=1).
         Assert.AreEqual(1.0, src.CurrentTime, 1e-9);
         Assert.AreEqual(FileNumPoints("contour-1.000"), RawPoints("contour"), "contour at t=1");
-        foreach (var n in new[] { "lines", "points", "slice" })
+        foreach (var n in new[] { "lines", "points" })
             Assert.Greater(RawPoints(n), 0, n + " present");
+        // Only what the state uses is asked for (SPEC.md 14.4).
+        Assert.AreEqual(-1, RawPoints("slice"), "slice: in the project, not used by the state, not sent");
 
         // 4. Same frame ABR always had: the files are z-negated, the DataManager
         // converts them to ParaView's frame, ABR negates back.
@@ -102,7 +105,7 @@ public class ABRDMTests
         Func<string, int> qpoints = n => ABREngine.Instance.Data.TryGetRawDataset(Q + n, out var r) ? r.vertexArray.Length : -1;
         ABREngine.Instance.SetDataSource(new ABRConfig.DataManagerOptions
         {
-            store = Path.Combine(root, "pvstore"), project = "Test/pv", rate = 20,
+            store = Path.Combine(root, "pvstore"),
         });
         src = ABREngine.Instance.DataSource;
         ABREngine.Instance.LoadState<PathStateFileLoader>(Path.Combine(root, "pvstate.json"));
@@ -121,31 +124,42 @@ public class ABRDMTests
         Assert.Greater(qpoints("Contour1"), 0, "Contour1 back at t=0.25");
         Assert.Greater(qpoints("isolines"), 0, "isolines back at t=0.25");
 
-        // 8. State and VisAssets through the DataManager (SPEC.md 5.8): no state
+        // 8. State and VisAssets through the DataManager (SPEC.md 14.3): no state
         // loaded locally and the state's colormap VisAsset removed from the media
-        // folder; both are written as untimed items and arrive with the data.
+        // folder. The VisAsset is written for every state, the ABR state is saved
+        // as a DataManager state, and both arrive with the data.
         const string Uuid = "48b0572c-034d-11eb-b837-005056bae6d8";
         string vaDir = Path.Combine(root, "media/visassets", Uuid);
         ABREngine.Instance.ClearState();
         if (Directory.Exists(vaDir)) Directory.Delete(vaDir, true);
+        string statestore = Path.Combine(root, "statestore");
+        if (Directory.Exists(Path.Combine(statestore, ".states"))) Directory.Delete(Path.Combine(statestore, ".states"), true);
+        if (Directory.Exists(Path.Combine(statestore, ".visassets"))) Directory.Delete(Path.Combine(statestore, ".visassets"), true);
         ABREngine.Instance.SetDataSource(new ABRConfig.DataManagerOptions
         {
-            store = Path.Combine(root, "statestore"), project = "GDA/series", rate = 20,
+            store = statestore,
         });
         src = ABREngine.Instance.DataSource;
-        yield return WaitFor(() => src.Client.IsConnected && RawPoints("contour") > 0, 20, "statestore data");
+        yield return WaitFor(() => src.Client.IsConnected, 20, "statestore connected");
         Assert.AreEqual(0, Linked("contour"), "no state yet");
         int stored = 0;
         src.Client.PutStored += (id, ok, why) => { Assert.IsTrue(ok, why); stored++; };
         src.Client.Put("VisAsset/" + Uuid, "{\"uuid\":\"" + Uuid + "\"}",
                        DataManager.DMBundle.PackDirectory(Path.Combine(root, "visasset-src", Uuid)));
-        src.Client.Put("State/abr", "{}", File.ReadAllBytes(Path.Combine(root, "state.json")));
-        yield return WaitFor(() => stored == 2 && Linked("contour") > 0, 20, "state and VisAsset applied");
+        var doc = new JObject
+        {
+            ["data"] = new JArray("GDA/series/*"),
+            ["abr"] = JObject.Parse(File.ReadAllText(Path.Combine(root, "state.json"))),
+        };
+        src.Client.SaveState("series", doc.ToString());
+        yield return WaitFor(() => stored == 2 && Linked("contour") > 0 && RawPoints("contour") > 0, 20,
+                             "state and VisAsset applied");
+        Assert.AreEqual("series", src.State.Name, "following the saved state");
         Assert.IsTrue(File.Exists(Path.Combine(vaDir, "artifact.json")), "VisAsset unpacked into the media folder");
         Assert.IsTrue(ABREngine.Instance.VisAssets.TryGetVisAsset(new Guid(Uuid), out IVisAsset _), "VisAsset loaded");
         Assert.Greater(Linked("lines"), 0, "state from the DataManager linked to its data");
 
-        // Seeking does not re-apply the state: it is untimed and unchanged.
+        // Moving in time does not re-apply the state: it is unchanged.
         var stateBefore = ABREngine.Instance.State;
         ABREngine.Instance.SetCurrentTime(0.5f);
         yield return WaitFor(() => Math.Abs(src.CurrentTime - 0.5) < 1e-9, 20, "seek with state");

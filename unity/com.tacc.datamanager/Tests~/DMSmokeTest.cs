@@ -16,10 +16,10 @@ public static class DMSmokeTest
     {
         Debug.Log("[DMTEST] native " + DMClient.NativeVersion);
         string store = Environment.GetEnvironmentVariable("DM_TEST_STORE");
-        string project = Environment.GetEnvironmentVariable("DM_TEST_PROJECT");
-        RunOne(DMClient.OpenStore(store, project, 50), "in-process");
+        string state = Environment.GetEnvironmentVariable("DM_TEST_STATE") ?? "";   // "": the store's current state
+        RunOne(DMClient.OpenStore(store, state), "in-process");
         int port = int.Parse(Environment.GetEnvironmentVariable("DM_TEST_PORT") ?? "0");
-        if (port > 0) RunOne(DMClient.Connect("127.0.0.1", port, project, "unity-smoke", compress: true), "network");
+        if (port > 0) RunOne(DMClient.Connect("127.0.0.1", port, state, "unity-smoke", compress: true), "network");
         Debug.Log("[DMTEST] failures " + failures);
         EditorApplication.Exit(failures == 0 ? 0 : 1);
     }
@@ -29,14 +29,21 @@ public static class DMSmokeTest
         int batches = 0, items = 0, meshes = 0, removed = 0; long points = 0; bool started = false;
         var held = new Dictionary<string, Hash128>();
         var times = new HashSet<double>();
-        c.Connected += p => Debug.Log($"[DMTEST] {label}: connected, project {p}");
+        c.Connected += s => Debug.Log($"[DMTEST] {label}: connected, state {s}");
         c.Rejected += (code, m) => Fail($"{label}: rejected {code} {m}");
-        c.PlaybackStateChanged += s =>
+        c.StateChanged += st =>
+        {
+            Debug.Log($"[DMTEST] {label}: state {st.Name}, data [{string.Join(", ", st.Data)}]");
+            if (st.Data.Length == 0) Fail($"{label}: state {st.Name} names no data");
+            c.SetItems(st.Data);
+            c.GetTimeRange(st.Data);
+        };
+        c.TimeRangeReceived += r =>
         {
             if (started) return;
             started = true;
-            Debug.Log($"[DMTEST] {label}: state project={s.Project} range=[{s.MinTime},{s.MaxTime}]");
-            c.SetRate(50); c.Seek(s.MinTime); c.Play();
+            Debug.Log($"[DMTEST] {label}: range=[{r.Min},{r.Max}], {r.Times.Length} timesteps");
+            c.Sweep(r.Min, r.Max, Math.Max(1, r.Times.Length - 1), 50, DMSweepMode.Loop);
         };
         c.BatchReady += b =>
         {

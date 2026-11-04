@@ -32,60 +32,64 @@ extern "C" {
 
 typedef struct dm_client dm_client;
 
+/* Protocol 2.0 (SPEC.md 14): a connection follows a state, chooses the items
+ * it wants, and moves through time with the other clients of that state. */
 enum dm_event_type {
     DM_EV_NONE           = 0,
-    DM_EV_CONNECTED      = 1,   /* message: project attached to ("" if none yet) */
+    DM_EV_CONNECTED      = 1,   /* message: state followed ("" if the DM has none yet) */
     DM_EV_DISCONNECTED   = 2,   /* message: reason; the client reconnects by itself */
     DM_EV_REJECTED       = 3,   /* code, message (REJECT codes, SPEC.md 5.1) */
     DM_EV_ERROR          = 4,   /* code, message */
-    DM_EV_PLAYBACK_STATE = 5,   /* state */
+    DM_EV_TIME_STATE     = 5,   /* time (NaN until the state has one), code: 1 while sweeping */
     DM_EV_BATCH_BEGIN    = 6,   /* batch_id, time */
-    DM_EV_MANIFEST       = 7,   /* count, keys, hashes: the complete snapshot */
+    DM_EV_MANIFEST       = 7,   /* count, keys, hashes: the complete snapshot. Keys are full
+                                   addresses: "Org/Project/KeyData/Name", "VisAsset/<uuid>" */
     DM_EV_ITEM           = 8,   /* key, hash, meta, data */
     DM_EV_BATCH_END      = 9,   /* batch_id: apply the batch, then dm_ack */
     DM_EV_PROJECT_LIST   = 10,  /* count, keys: project names */
-    DM_EV_PUT_STORED     = 11   /* batch_id: the request id from dm_put / dm_remove_untimed;
-                                   code: 0 stored (or unchanged), 1 refused; message: reason */
+    DM_EV_PUT_STORED     = 11,  /* batch_id: the request id from dm_put, dm_remove_untimed,
+                                   dm_save_state, dm_set_current_state or dm_delete_state;
+                                   code: 0 done, 1 refused; message: reason */
+    DM_EV_STATE          = 12,  /* key: state name ("" if none); meta: its JSON ("" if it
+                                   doesn't exist). Sent on connecting and on any change */
+    DM_EV_STATE_LIST     = 13,  /* message: current state; count, keys: state names */
+    DM_EV_TIME_RANGE     = 14,  /* batch_id: request id; time, time_max: overall range;
+                                   count, times: every entry time, sorted */
+    DM_EV_DATA_NOTICE    = 15   /* time: newest time written to a project this client wants */
 };
 
-typedef struct dm_playback_state {
-    const char* project;
-    int32_t playing;
-    int32_t loop;
-    int32_t follow_live;
-    int32_t source_connected;
-    double time;
-    double rate;        /* timesteps per second; 0 = paced by the slowest client */
-    double min_time;
-    double max_time;
-} dm_playback_state;
+/* Sweep modes for dm_sweep. */
+#define DM_SWEEP_STOP   0   /* stop on the last interval */
+#define DM_SWEEP_LOOP   1   /* back to t0 */
+#define DM_SWEEP_BOUNCE 2   /* back and forth */
 
 typedef struct dm_event {
     int32_t type;            /* enum dm_event_type */
-    int32_t code;            /* REJECTED / ERROR */
-    uint64_t batch_id;       /* BATCH_BEGIN / BATCH_END */
-    double time;             /* BATCH_BEGIN */
+    int32_t code;            /* REJECTED / ERROR / PUT_STORED; TIME_STATE: sweeping */
+    uint64_t batch_id;       /* BATCH_BEGIN / BATCH_END; request id for PUT_STORED / TIME_RANGE */
+    double time;             /* BATCH_BEGIN, TIME_STATE, DATA_NOTICE; TIME_RANGE: minimum */
+    double time_max;         /* TIME_RANGE: maximum */
 
-    const char* key;         /* ITEM: "<Type>/<Name>" */
+    const char* key;         /* ITEM: full address; STATE: state name */
     uint8_t hash[16];        /* ITEM */
-    const char* meta;        /* ITEM: UTF-8 JSON, NUL-terminated */
+    const char* meta;        /* ITEM: UTF-8 JSON; STATE: the state's JSON. NUL-terminated */
     uint32_t meta_length;
     const uint8_t* data;     /* ITEM: binary payload */
     uint64_t data_length;
 
-    uint32_t count;              /* MANIFEST / PROJECT_LIST */
+    uint32_t count;              /* MANIFEST / PROJECT_LIST / STATE_LIST / TIME_RANGE */
     const char* const* keys;     /* count entries */
     const uint8_t* hashes;       /* MANIFEST: count * 16 bytes */
+    const double* times;         /* TIME_RANGE: count entries */
 
-    dm_playback_state state;     /* PLAYBACK_STATE */
-    const char* message;         /* CONNECTED / DISCONNECTED / REJECTED / ERROR */
+    const char* message;         /* CONNECTED / DISCONNECTED / REJECTED / ERROR / STATE_LIST */
 
     void* internal_;             /* owned by the library */
 } dm_event;
 
 /* Connection flags for dm_connect. */
 #define DM_WANT_COMPRESSION 1u   /* ask for compressed items (Wi-Fi, cellular) */
-#define DM_CONTROL_ONLY     2u   /* control role: playback state only, no batches */
+#define DM_CONTROL_ONLY     2u   /* control role: state and time messages only, no batches */
 
 DM_API const char* dm_version(void);
 
@@ -93,15 +97,14 @@ DM_API const char* dm_version(void);
 DM_API uint32_t dm_event_size(void);
 
 /* Connects to a DataManager; reconnects automatically after a disconnect.
- * project may be NULL or "" for the DataManager's default. Never returns NULL
- * for valid arguments: connection results arrive as events. */
-DM_API dm_client* dm_connect(const char* host, uint16_t port, const char* project,
+ * state may be NULL or "" to follow the DataManager's current state. Never
+ * returns NULL for valid arguments: connection results arrive as events. */
+DM_API dm_client* dm_connect(const char* host, uint16_t port, const char* state,
                              const char* peer_name, const char* token, uint32_t flags);
 
-/* Plays a project from a local store, in-process, with no network.
- * Returns NULL and fills err (if given) on failure. */
-DM_API dm_client* dm_open_store(const char* store_path, const char* project,
-                                double rate, char* err, size_t err_len);
+/* Serves a local store in-process, with no network (SPEC.md 14.7). state as
+ * for dm_connect. Returns NULL and fills err (if given) on failure. */
+DM_API dm_client* dm_open_store(const char* store_path, const char* state, char* err, size_t err_len);
 
 /* Returns 1 and fills *ev if an event was pending, 0 otherwise. */
 DM_API int dm_poll(dm_client* c, dm_event* ev);
@@ -111,20 +114,35 @@ DM_API void dm_release(dm_client* c, dm_event* ev);
  * that failed to decode or could not be kept; they are resent. */
 DM_API int dm_ack(dm_client* c, uint64_t batch_id, const char* const* dropped, uint32_t n_dropped);
 
-/* Playback control (SPEC.md 5.5). Return 0 on success, -1 if not connected. */
-DM_API int dm_play(dm_client* c);
-DM_API int dm_pause(dm_client* c);
-DM_API int dm_seek(dm_client* c, double time);
-DM_API int dm_step(dm_client* c, int32_t delta);
-DM_API int dm_set_rate(dm_client* c, double timesteps_per_second);
-DM_API int dm_set_loop(dm_client* c, int loop);
-DM_API int dm_follow_live(dm_client* c, int follow);
-DM_API int dm_select_project(dm_client* c, const char* project);
+/* The items this client wants (SPEC.md 14.4): full addresses such as
+ * "Org/Project/KeyData/Name" or "VisAsset/<uuid>". A name of "*" in place of
+ * the item path means all of them: every item of project Org/Project, or every
+ * VisAsset. Replaces the previous list. No batches arrive until this is called. */
+DM_API int dm_set_items(dm_client* c, const char* const* items, uint32_t n);
+
+/* Asks for the time range of items given as for dm_set_items. Returns a request
+ * id (> 0) matched by a later DM_EV_TIME_RANGE, or 0 if not connected. */
+DM_API uint64_t dm_get_time_range(dm_client* c, const char* const* items, uint32_t n);
+
+/* Time (SPEC.md 14.5), for every client of this connection's state. Return 0 on
+ * success, -1 if not connected. Pausing is a move to the current time. */
+DM_API int dm_move_to(dm_client* c, double time);
+DM_API int dm_sweep(dm_client* c, double t0, double t1, uint32_t intervals, double per_second, int mode);
+
+/* States (SPEC.md 14.3). dm_set_state switches this connection ("" or NULL:
+ * follow the current state). dm_save_state stores JSON under a name and makes
+ * it current; it, dm_set_current_state and dm_delete_state return a request id
+ * matched by DM_EV_PUT_STORED, or 0 if not connected. */
+DM_API int dm_set_state(dm_client* c, const char* state);
+DM_API uint64_t dm_save_state(dm_client* c, const char* state, const char* json);
+DM_API uint64_t dm_set_current_state(dm_client* c, const char* state);
+DM_API uint64_t dm_delete_state(dm_client* c, const char* state);
+DM_API int dm_list_states(dm_client* c);
 DM_API int dm_list_projects(dm_client* c);
 
-/* Untimed items (SPEC.md 5.8): writes the current version of `key` in the
- * attached project, e.g. "State/abr" or "VisAsset/<uuid>". Returns a request
- * id (> 0) matched by a later DM_EV_PUT_STORED event, or 0 if not connected. */
+/* Untimed items (SPEC.md 5.8). From a client, only "VisAsset/<uuid>", which is
+ * stored for every state. Returns a request id (> 0) matched by a later
+ * DM_EV_PUT_STORED event, or 0 if not connected. */
 DM_API uint64_t dm_put(dm_client* c, const char* key, const char* meta, uint32_t meta_length,
                        const uint8_t* data, uint64_t data_length);
 DM_API uint64_t dm_remove_untimed(dm_client* c, const char* key);

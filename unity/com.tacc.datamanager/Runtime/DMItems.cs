@@ -10,12 +10,43 @@ namespace DataManager
     /// <summary>ABR DataTopology values used by KeyData (SPEC.md 6.1).</summary>
     public enum DMTopology { Triangles = 0, Quads = 2, Lines = 3, LineStrip = 4, Points = 5, Voxels = 100 }
 
+    /// <summary>Full item addresses (SPEC.md 14.4): "Org/Project/Type/Name",
+    /// or "VisAsset/&lt;uuid&gt;" for VisAssets, which belong to no project.</summary>
+    public static class DMAddress
+    {
+        /// <summary>The item types of SPEC.md 6, which mark where a project's name ends.</summary>
+        public static readonly HashSet<string> Types = new HashSet<string>
+            { "KeyData", "Colormap", "Bounds", "Visibility", "VisAsset", "State" };
+
+        /// <summary>Splits an address at its first known type after the project.
+        /// Unknown: project "", type the first part.</summary>
+        public static void Split(string address, out string project, out string type, out string name)
+        {
+            var parts = (address ?? "").Split('/');
+            int at = -1;
+            for (int i = 0; i < parts.Length - 1; i++)
+                if (Types.Contains(parts[i])) { at = i; break; }
+            if (at < 0) at = 0;
+            project = string.Join("/", parts, 0, at);
+            type = parts[at];
+            name = at + 1 < parts.Length ? string.Join("/", parts, at + 1, parts.Length - at - 1) : "";
+        }
+
+        /// <summary>The project of an address, or "" for a VisAsset.</summary>
+        public static string ProjectOf(string address)
+        {
+            Split(address, out string project, out _, out _);
+            return project;
+        }
+    }
+
     /// <summary>One item of a batch: the raw meta/data plus a typed decoding
     /// for the item types this package knows.</summary>
     public class DMItem
     {
-        public string Key;              // "<Type>/<Name>"
-        public string Type;             // part before the first '/'
+        public string Key;              // full address: "Org/Project/KeyData/Name", "VisAsset/<uuid>"
+        public string Project;          // "Org/Project"; "" for a VisAsset
+        public string Type;             // "KeyData", "Colormap", ...
         public string Name;             // the rest
         public Hash128 Hash;
         public string Meta;             // UTF-8 JSON

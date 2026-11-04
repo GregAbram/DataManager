@@ -21,7 +21,10 @@ Pipeline use
 
 DMLink Domain holds the DataManager address, the institution and the project
 (both required), and sends the domain bounds. A ParaView session writes one project: with several
-DMLink Domain filters, use the same address, institution and project in each. Each DMLink Sender sends its input as one KeyData item
+DMLink Domain filters, use the same address, institution and project in each. Its optional State
+names the DataManager state that shows the project (SPEC.md 14.3); left empty, it is
+Institution-Project. DMLink creates that state if needed and adds the project to its data, so
+PVLink apps show it with no other step. Each DMLink Sender sends its input as one KeyData item
 (SPEC.md 6.1-6.2): all point arrays by default ("Arrays" chooses), cell data
 converted to point data, normals computed for surfaces, and the display's
 color-by array and colormap. Everything that changed during one render is
@@ -40,7 +43,7 @@ import struct
 import sys
 import time
 
-DMLINK_VERSION = "1.0"
+DMLINK_VERSION = "2.0"
 VERBOSE = os.environ.get('DMLINK_VERBOSE', '') not in ('', '0', 'false', 'False')
 
 
@@ -50,13 +53,19 @@ def _log(msg):
 
 
 # =====================================================================
-# Protocol (SPEC.md 5.0-5.2) -- standard library only
+# Protocol (SPEC.md 5 and 14) -- standard library only
 # =====================================================================
 
 MAGIC = 0x52474D44
+PROTOCOL_MAJOR, PROTOCOL_MINOR = 2, 0
 HELLO, WELCOME, REJECT, ERROR, PING, PONG = 1, 2, 3, 4, 5, 6
 SRC_BATCH_BEGIN, SRC_ITEM, SRC_REMOVE, SRC_BATCH_END, BATCH_STORED = 10, 11, 12, 13, 14
 PUT, REMOVE_UNTIMED, PUT_STORED = 15, 16, 17
+BATCH_BEGIN, MANIFEST, ITEM, BATCH_END, BATCH_ACK = 20, 21, 22, 23, 24
+SET_ITEMS, GET_TIME_RANGE, TIME_RANGE = 25, 26, 27
+MOVE_TO, LIST_PROJECTS, SWEEP, TIME_STATE, PROJECT_LIST = 32, 38, 39, 40, 41
+SAVE_STATE, SET_CURRENT_STATE, LIST_STATES, STATE_LIST = 42, 43, 44, 45
+STATE, DATA_NOTICE, SET_STATE, DELETE_STATE = 46, 47, 48, 49
 ROLE_SOURCE, ROLE_CLIENT, ROLE_CONTROL = 1, 2, 3
 DEFAULT_PORT = 9010
 
@@ -83,34 +92,51 @@ def project_name(institution, project):
     return '%s/%s' % (parts['Institution'], parts['Project'])
 
 
+def default_state_name(project):
+    """The state DMLink makes for a project when DMLink Domain names none:
+    'Institution-Project' (state names have no slash)."""
+    return project.replace('/', '-')
+
+
+def check_state_name(name):
+    """Raises ValueError unless `name` is a valid state name (SPEC.md 14.3)."""
+    if (not name or len(name) > 128 or name[0] in '. ' or name[-1] in '. '
+            or any(c in name for c in '/\\:*?"<>|') or any(ord(c) < 32 for c in name)):
+        raise ValueError('invalid state name: %r' % name)
+    return name
+
+
 class DMSource:
     """A connection to a DataManager that writes a project.
 
-        src = DMSource('127.0.0.1', 9010, 'Org/Project', peer_name='ParaView')
+        src = DMSource('127.0.0.1', 9010, 'Org/Project', peer_name='ParaView', state='Org-Project')
         src.begin(time)
         src.item('KeyData/contour', meta_dict, data_bytes)
         src.remove('KeyData/old')
         src.end()            # waits until the DataManager has stored the batch
         src.close()
 
-    Untimed items (SPEC.md 5.8: the ABR state, VisAssets) can be written by
-    any connection; a control connection does not take the project's writer
-    lock, so it can write them while ParaView streams data:
+    `state` names a DataManager state (SPEC.md 14.3) that the DataManager
+    creates if needed, with this project added to its data.
 
-        ctl = DMSource(host, port, 'Org/Project', role=ROLE_CONTROL)
-        ctl.put('State/abr', {}, state_json.encode())
+    A control connection (role=ROLE_CONTROL, project '') follows a state
+    instead ('' for the DataManager's current one) and can save states and
+    write VisAssets, which belong to every state:
+
+        ctl = DMSource(host, port, '', role=ROLE_CONTROL)
         ctl.put('VisAsset/' + uuid, {'uuid': uuid}, bundle_dir(path))
+        ctl.save_state('Demo', {'data': ['Org/Project/*'], 'abr': abr_state})
     """
 
     def __init__(self, host, port, project, peer_name='DMLink', token='', timeout=10.0,
-                 role=ROLE_SOURCE):
+                 role=ROLE_SOURCE, state=''):
         self.sock = socket.create_connection((host, port), timeout=timeout)
         self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         self.sock.settimeout(None)
         self.seq = 0
         self.request_id = 0
-        hello = (struct.pack('<HHBI', 1, 0, role, 0) + _str(peer_name) + _str(project)
-                 + _str(token))
+        hello = (struct.pack('<HHBI', PROTOCOL_MAJOR, PROTOCOL_MINOR, role, 0) + _str(peer_name)
+                 + _str(project) + _str(token) + _str(state))
         self._send(HELLO, hello)
         mtype, payload = self._recv()
         if mtype == REJECT:
@@ -177,7 +203,8 @@ class DMSource:
                       file=sys.stderr, flush=True)
 
     def put(self, key, meta, data):
-        """Writes the current version of an untimed item; waits until stored."""
+        """Writes the current version of an untimed item; waits until stored.
+        From a control connection, only 'VisAsset/<uuid>'."""
         if isinstance(meta, dict):
             meta = json.dumps(meta, separators=(',', ':'))
         mb = meta.encode('utf-8')
@@ -192,9 +219,17 @@ class DMSource:
         self._send(REMOVE_UNTIMED, struct.pack('<Q', self.request_id) + _str(key))
         self._wait_put(self.request_id)
 
+    def save_state(self, name, doc):
+        """Saves a state (a dict or JSON text) under `name` and makes it the
+        DataManager's current state; waits until stored."""
+        text = doc if isinstance(doc, str) else json.dumps(doc, separators=(',', ':'))
+        self.request_id += 1
+        self._send(SAVE_STATE, struct.pack('<Q', self.request_id) + _str(name) + _str(text))
+        self._wait_put(self.request_id)
+
     def _wait_put(self, rid):
         while True:
-            mtype, payload = self._recv()   # other messages (e.g. playback state) are skipped
+            mtype, payload = self._recv()   # other messages (e.g. state, time) are skipped
             if mtype == PUT_STORED:
                 got, status = struct.unpack_from('<QH', payload)
                 if got != rid:
@@ -433,7 +468,7 @@ class DMLinkManager:
     RETRY_SECONDS = 5.0
 
     def __init__(self):
-        self.host, self.port, self.project = '127.0.0.1', DEFAULT_PORT, ''
+        self.host, self.port, self.project, self.state = '127.0.0.1', DEFAULT_PORT, '', ''
         self._src = None
         self._staged = {}          # key -> (meta, data); None means REMOVE
         self._backlog = []         # [(time, batch)] not yet stored by the DataManager
@@ -448,15 +483,16 @@ class DMLinkManager:
         self._colormaps = {}       # var name -> (lut proxy, observer tag)
 
     # -- configuration --
-    def configure(self, host, port, project):
+    def configure(self, host, port, project, state=''):
         host, port, project = str(host), int(port), str(project)
-        if (host, port, project) == (self.host, self.port, self.project):
+        state = str(state or '').strip() or default_state_name(project)
+        if (host, port, project, state) == (self.host, self.port, self.project, self.state):
             return
         if self.project and project != self.project and self._last:
             print('DMLink: project changed from %s to %s; every DMLink Sender in this session '
                   'now writes to %s (one project per session)' % (self.project, project, project),
                   flush=True)
-        self.host, self.port, self.project = host, port, project
+        self.host, self.port, self.project, self.state = host, port, project, state
         self._disconnect()
         self._next_retry = 0.0
         self._resend_all = True
@@ -506,9 +542,9 @@ class DMLinkManager:
             return False
         try:
             self._src = DMSource(self.host, self.port, self.project, peer_name='ParaView DMLink',
-                                 timeout=1.0)
-            print('DMLink: connected to %s:%d, project %s' % (self.host, self.port, self.project),
-                  flush=True)
+                                 timeout=1.0, state=self.state)
+            print('DMLink: connected to %s:%d, project %s, state %s'
+                  % (self.host, self.port, self.project, self.state), flush=True)
             self._resend_all = True
             return True
         except (OSError, DMError) as exc:
@@ -757,16 +793,18 @@ if _HAVE_PARAVIEW:
         def __init__(self):
             super().__init__()
             self._host, self._port = '127.0.0.1', DEFAULT_PORT
-            self._institution, self._project = '', ''
+            self._institution, self._project, self._state = '', '', ''
             self._override = False
             self._range = [0.0, 1.0, 0.0, 1.0, 0.0, 1.0]
 
         def _configure(self):
             try:
                 name = project_name(self._institution, self._project)
+                if self._state:
+                    check_state_name(self._state)
             except ValueError:
                 return   # reported when the filter runs
-            get_manager().configure(self._host, self._port, name)
+            get_manager().configure(self._host, self._port, name, self._state)
 
         @smproperty.stringvector(name="Host", default_values="127.0.0.1")
         def SetHost(self, v):
@@ -794,6 +832,15 @@ if _HAVE_PARAVIEW:
                       'e.g. Run1. One writer per project.</Documentation>')
         def SetProject(self, v):
             self._project = v
+            self._configure()
+            self.Modified()
+
+        @smproperty.stringvector(name="State", default_values="")
+        @smdomain.xml('<Documentation>Optional. DataManager state that shows this project, '
+                      'e.g. Demo. Empty: Institution-Project. Created if it does not exist, '
+                      'with this project added to its data.</Documentation>')
+        def SetState(self, v):
+            self._state = str(v or '').strip()
             self._configure()
             self.Modified()
 
@@ -838,6 +885,8 @@ if _HAVE_PARAVIEW:
                 return 1
             try:
                 project_name(self._institution, self._project)
+                if self._state:
+                    check_state_name(self._state)
             except ValueError as exc:
                 print('DMLink Domain: %s' % exc, flush=True)
                 return 0
@@ -1053,16 +1102,18 @@ def main():
     ap.add_argument('--port', type=int, default=DEFAULT_PORT)
     ap.add_argument('--institution', required=True, help='institution that owns the project, e.g. GDA')
     ap.add_argument('--project', required=True, help='project to write, e.g. live')
+    ap.add_argument('--state', default='', help='DataManager state to show it in (default Institution-Project)')
     ap.add_argument('--from-abr', required=True, help='ABR project dir (contains KeyData/)')
     ap.add_argument('--delay', type=float, default=0.0, help='seconds between batches')
     args = ap.parse_args()
     try:
         project = project_name(args.institution, args.project)
+        state = check_state_name(args.state or default_state_name(project))
     except ValueError as exc:
         ap.error(str(exc))
 
     by_time = read_abr_project(args.from_abr)
-    src = DMSource(args.host, args.port, project, peer_name='DMLink.py')
+    src = DMSource(args.host, args.port, project, peer_name='DMLink.py', state=state)
     total, t0 = 0, time.time()
     for t in sorted(by_time):
         src.begin(t)

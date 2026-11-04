@@ -17,10 +17,11 @@ struct FDMBatch;
 class FDMPollRunnable;
 
 /**
- * Shows a DataManager project (see SPEC.md in the DataManager repository):
- * every KeyData item becomes an AStreamedMeshActor placed into the level's
- * SimContainer, coloured through M_ScalarField by its colour-by array and
- * ParaView colormap.
+ * Shows a DataManager state (see SPEC.md 14 in the DataManager repository):
+ * every KeyData item its `data` list names becomes an AStreamedMeshActor
+ * placed into the level's SimContainer, coloured through M_ScalarField by its
+ * colour-by array and ParaView colormap. The data can come from several
+ * projects; time is shared with every other client of the state.
  *
  * Data comes from a DataManager over the network (DataManagerHost, or
  * discovery when empty) or, with LocalStorePath set, from a store on this
@@ -33,11 +34,12 @@ class FDMPollRunnable;
  *   DataManagerHost=          ; empty: discovery
  *   DataManagerPort=9010
  *   DiscoveryPort=9011
- *   Project=                  ; empty: the DataManager's default
+ *   State=                    ; empty: the DataManager's current state
  *   bCompress=True
- *   LocalStorePath=           ; play a store in-process instead
- *   bPlayOnStart=False
- *   PlaybackRate=5
+ *   LocalStorePath=           ; serve a store in-process instead
+ *   bPlayOnStart=False        ; sweep through the timesteps, looping
+ *   PlaybackRate=5            ; timesteps per second; 0 = as fast as every client can go
+ *   bFollowLive=True          ; move to the newest time when ParaView writes one
  *   PointSize=0.004           ; fraction of the domain diagonal
  *   LineWidth=0.0015
  */
@@ -61,11 +63,12 @@ public:
     UPROPERTY(Config, EditAnywhere, Category = "DataManager") FString DataManagerHost;
     UPROPERTY(Config, EditAnywhere, Category = "DataManager") int32   DataManagerPort = 9010;
     UPROPERTY(Config, EditAnywhere, Category = "DataManager") int32   DiscoveryPort = 9011;
-    UPROPERTY(Config, EditAnywhere, Category = "DataManager") FString Project;
+    UPROPERTY(Config, EditAnywhere, Category = "DataManager") FString State;
     UPROPERTY(Config, EditAnywhere, Category = "DataManager") bool    bCompress = true;
     UPROPERTY(Config, EditAnywhere, Category = "DataManager") FString LocalStorePath;
     UPROPERTY(Config, EditAnywhere, Category = "DataManager") bool    bPlayOnStart = false;
     UPROPERTY(Config, EditAnywhere, Category = "DataManager") float   PlaybackRate = 5.f;
+    UPROPERTY(Config, EditAnywhere, Category = "DataManager") bool    bFollowLive = true;
     UPROPERTY(Config, EditAnywhere, Category = "Appearance")  float   PointSize = 0.004f;
     UPROPERTY(Config, EditAnywhere, Category = "Appearance")  float   LineWidth = 0.0015f;
     UPROPERTY(Config, EditAnywhere, Category = "Appearance")  FLinearColor SolidColor = FLinearColor(0.8f, 0.8f, 0.8f);
@@ -78,11 +81,13 @@ public:
     UPROPERTY(EditDefaultsOnly, Category = "ScalarField|Material")
     UMaterial* BaseScalarMaterial = nullptr;
 
-    // ---- connection and playback (SPEC.md 5.5) ----
+    // ---- connection and time (SPEC.md 14.5); every client of the state moves together ----
     /** Connects (or re-connects) to a specific DataManager. */
     UFUNCTION(BlueprintCallable, Category = "PVLink") void ConnectToDataManager(const FString& Host, int32 Port);
+    /** Sweeps through every timestep, looping, at PlaybackRate. */
     UFUNCTION(BlueprintCallable, Category = "PVLink") void Play();
     UFUNCTION(BlueprintCallable, Category = "PVLink") void Pause();
+    /** Moves to a time. */
     UFUNCTION(BlueprintCallable, Category = "PVLink") void Seek(float Time);
     UFUNCTION(BlueprintCallable, Category = "PVLink") void Step(int32 Delta);
     UFUNCTION(BlueprintCallable, Category = "PVLink") void SetRate(float TimestepsPerSecond);

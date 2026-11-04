@@ -2,6 +2,7 @@
 #include "dm/dm.h"
 
 #include <cstring>
+#include <functional>
 
 #include "client.hpp"
 
@@ -27,21 +28,38 @@ void copy_err(char* err, size_t len, const char* msg) {
         err[len - 1] = 0;
     }
 }
+
+Writer string_list(const char* const* items, uint32_t n) {
+    Writer w;
+    w.u32(items ? n : 0);
+    for (uint32_t i = 0; items && i < n; ++i) w.str(items[i] ? items[i] : "");
+    return w;
+}
+
+uint64_t send_request(dm_client* c, uint16_t type, const std::function<void(Writer&)>& body) {
+    if (!c || !c->core) return 0;
+    uint64_t id = c->core->next_request_id();
+    Writer w;
+    w.u64(id);
+    body(w);
+    return c->core->send(type, w.buf) ? id : 0;
+}
+
 }  // namespace
 
 extern "C" {
 
-DM_API const char* dm_version(void) { return "0.1.0 (protocol 1.0)"; }
+DM_API const char* dm_version(void) { return "0.2.0 (protocol 2.0)"; }
 
 DM_API uint32_t dm_event_size(void) { return uint32_t(sizeof(dm_event)); }
 
-DM_API dm_client* dm_connect(const char* host, uint16_t port, const char* project,
+DM_API dm_client* dm_connect(const char* host, uint16_t port, const char* state,
                              const char* peer_name, const char* token, uint32_t flags) {
     if (!host) return nullptr;
     Hello h;
     h.role = (flags & DM_CONTROL_ONLY) ? kRoleControl : kRoleClient;
     h.capabilities = kCapZstd | ((flags & DM_WANT_COMPRESSION) ? kCapWantsCompress : 0);
-    h.project = project ? project : "";
+    h.state = state ? state : "";
     h.peer_name = peer_name ? peer_name : "";
     h.token = token ? token : "";
     auto* c = new dm_client;
@@ -49,12 +67,10 @@ DM_API dm_client* dm_connect(const char* host, uint16_t port, const char* projec
     return c;
 }
 
-DM_API dm_client* dm_open_store(const char* store_path, const char* project, double rate,
-                                char* err, size_t err_len) {
+DM_API dm_client* dm_open_store(const char* store_path, const char* state, char* err, size_t err_len) {
     try {
         auto* c = new dm_client;
-        c->core = std::make_unique<LocalClient>(store_path ? store_path : ".", project ? project : "",
-                                                rate);
+        c->core = std::make_unique<LocalClient>(store_path ? store_path : ".", state ? state : "");
         return c;
     } catch (const std::exception& e) {
         copy_err(err, err_len, e.what());
@@ -71,6 +87,7 @@ DM_API int dm_poll(dm_client* c, dm_event* ev) {
     ev->code = e->code;
     ev->batch_id = e->batch_id;
     ev->time = e->time;
+    ev->time_max = e->time_max;
     ev->key = e->key.c_str();
     std::memcpy(ev->hash, e->hash.b, 16);
     ev->meta = e->meta.c_str();
@@ -80,15 +97,8 @@ DM_API int dm_poll(dm_client* c, dm_event* ev) {
     ev->count = uint32_t(e->keys.size());
     ev->keys = e->key_ptrs.data();
     ev->hashes = e->hashes.data();
-    ev->state.project = e->state.project.c_str();
-    ev->state.playing = e->state.playing;
-    ev->state.loop = e->state.loop;
-    ev->state.follow_live = e->state.follow_live;
-    ev->state.source_connected = e->state.source_connected;
-    ev->state.time = e->state.time;
-    ev->state.rate = e->state.rate;
-    ev->state.min_time = e->state.min_time;
-    ev->state.max_time = e->state.max_time;
+    ev->times = e->times.data();
+    if (e->type == DM_EV_TIME_RANGE) ev->count = uint32_t(e->times.size());
     ev->message = e->message.c_str();
     ev->internal_ = new Holder{std::move(e)};
     return 1;
@@ -108,18 +118,49 @@ DM_API int dm_ack(dm_client* c, uint64_t batch_id, const char* const* dropped, u
     return send_simple(c, kBatchAck, w);
 }
 
-DM_API int dm_play(dm_client* c) { return send_simple(c, kPlay, Writer()); }
-DM_API int dm_pause(dm_client* c) { return send_simple(c, kPause, Writer()); }
-DM_API int dm_seek(dm_client* c, double t) { Writer w; w.f64(t); return send_simple(c, kSeek, w); }
-DM_API int dm_step(dm_client* c, int32_t d) { Writer w; w.i32(d); return send_simple(c, kStep, w); }
-DM_API int dm_set_rate(dm_client* c, double r) { Writer w; w.f64(r); return send_simple(c, kSetRate, w); }
-DM_API int dm_set_loop(dm_client* c, int l) { Writer w; w.u8(l ? 1 : 0); return send_simple(c, kSetLoop, w); }
-DM_API int dm_follow_live(dm_client* c, int f) { Writer w; w.u8(f ? 1 : 0); return send_simple(c, kFollowLive, w); }
-DM_API int dm_select_project(dm_client* c, const char* p) {
-    Writer w;
-    w.str(p ? p : "");
-    return send_simple(c, kSelectProject, w);
+DM_API int dm_set_items(dm_client* c, const char* const* items, uint32_t n) {
+    return send_simple(c, kSetItems, string_list(items, n));
 }
+
+DM_API uint64_t dm_get_time_range(dm_client* c, const char* const* items, uint32_t n) {
+    Writer list = string_list(items, n);
+    return send_request(c, kGetTimeRange, [&](Writer& w) { w.raw(list.buf.data(), list.buf.size()); });
+}
+
+DM_API int dm_move_to(dm_client* c, double t) { Writer w; w.f64(t); return send_simple(c, kMoveTo, w); }
+
+DM_API int dm_sweep(dm_client* c, double t0, double t1, uint32_t intervals, double per_second, int mode) {
+    Writer w;
+    w.f64(t0);
+    w.f64(t1);
+    w.u32(intervals);
+    w.f64(per_second);
+    w.u8(uint8_t(mode));
+    return send_simple(c, kSweep, w);
+}
+
+DM_API int dm_set_state(dm_client* c, const char* state) {
+    Writer w;
+    w.str(state ? state : "");
+    return send_simple(c, kSetState, w);
+}
+
+DM_API uint64_t dm_save_state(dm_client* c, const char* state, const char* json) {
+    if (!state || !json) return 0;
+    return send_request(c, kSaveState, [&](Writer& w) { w.str(state); w.str(json); });
+}
+
+DM_API uint64_t dm_set_current_state(dm_client* c, const char* state) {
+    if (!state) return 0;
+    return send_request(c, kSetCurrentState, [&](Writer& w) { w.str(state); });
+}
+
+DM_API uint64_t dm_delete_state(dm_client* c, const char* state) {
+    if (!state) return 0;
+    return send_request(c, kDeleteState, [&](Writer& w) { w.str(state); });
+}
+
+DM_API int dm_list_states(dm_client* c) { return send_simple(c, kListStates, Writer()); }
 DM_API int dm_list_projects(dm_client* c) { return send_simple(c, kListProjects, Writer()); }
 
 DM_API uint64_t dm_put(dm_client* c, const char* key, const char* meta, uint32_t meta_length,

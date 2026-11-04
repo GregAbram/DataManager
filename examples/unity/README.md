@@ -30,7 +30,7 @@ Start a DataManager with a project in its store, then:
   Xcode. Drag to turn the data; pinch to zoom. Enter the DataManager's address:
   iOS blocks LAN discovery unless an app has Apple's multicast entitlement.
 
-ABR needs a project with a state in the store; `abr_server` publishes one.
+ABR needs a state with ABR styling; `abr_server` adds it to the current state.
 
 ## Test
 

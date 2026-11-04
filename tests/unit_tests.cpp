@@ -1,4 +1,4 @@
-// Unit tests for the core: codec, naming, store, and playback pacing over real
+// Unit tests for the core: codec, naming, store, states, and time over real
 // sockets. No framework; exits non-zero on failure.
 #include <algorithm>
 #include <chrono>
@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <fstream>
 #include <iostream>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <random>
@@ -225,7 +226,7 @@ static void test_untimed() {
     fs::remove_all(root);
 }
 
-// ---------------------------------------------------------------- playback pacing
+// ---------------------------------------------------------------- states and time
 
 using test_clock = std::chrono::steady_clock;
 
@@ -249,31 +250,105 @@ static bool wait_until(double seconds, F pred) {
 }
 
 static const char* const kPacedProject = "Org/Paced";
+static const char* const kSecondProject = "Org/Second";
 
-// A DataManager on a free local port, with a project of a few timesteps and
-// playback at rate 0. A big item, at the first timestep, overfills socket buffers.
+// Hub-level states (SPEC.md 14.3): naming, the current state, DMLink's
+// project adding, deletion, and persistence.
+static void test_states() {
+    fs::path root = temp_dir("states");
+    {
+        HubOptions ho;
+        ho.store_root = root;
+        Hub hub(ho);
+        std::string err;
+        CHECK(hub.current_state().empty());
+        CHECK(!hub.save_state("a/b", "{}", err));
+        CHECK(!hub.save_state(".hidden", "{}", err));
+        CHECK(!hub.save_state("a", "[1]", err));          // not an object
+        CHECK(!hub.save_state("a", "{oops", err));
+        CHECK(hub.save_state("a", R"({"data":[],"abr":{}})", err));
+        CHECK(hub.current_state() == "a");
+        CHECK(hub.states() == std::vector<std::string>({"a"}));
+        CHECK(json::parse(hub.state_json("a"))["abr"].is_object());
+
+        hub.add_project_to_state("Org-P", "Org/P");
+        CHECK(hub.current_state() == "a");                  // there was one already
+        json b = json::parse(hub.state_json("Org-P"));
+        CHECK(b["data"] == json::array({"Org/P/*"}));
+        CHECK(!b.contains("abr"));
+        hub.add_project_to_state("Org-P", "Org/P");         // already there: unchanged
+        hub.add_project_to_state("Org-P", "Org/Q");
+        CHECK(json::parse(hub.state_json("Org-P"))["data"] == json::array({"Org/P/*", "Org/Q/*"}));
+
+        CHECK(!hub.delete_state("a", err));                 // current
+        CHECK(hub.set_current_state("Org-P", err));
+        CHECK(!hub.set_current_state("nope", err));
+        CHECK(hub.delete_state("a", err));
+        CHECK(hub.state_json("a").empty());
+        CHECK(hub.states() == std::vector<std::string>({"Org-P"}));
+
+        // Addresses split at the project, whatever the depth of the item name.
+        hub.store("Org/P", true);
+        std::string p, k;
+        CHECK(hub.split_address("Org/P/KeyData/x/y", p, k) && p == "Org/P" && k == "KeyData/x/y");
+        CHECK(!hub.split_address("Org/Nope/KeyData/x", p, k));
+    }
+    {
+        HubOptions ho;
+        ho.store_root = root;
+        Hub hub(ho);
+        CHECK(hub.current_state() == "Org-P");              // persisted
+        CHECK(list_projects(root) == std::vector<std::string>({"Org/P"}) || list_projects(root).empty());
+        // A store with no state: DMLink's first write makes its state current.
+        fs::path root2 = temp_dir("states2");
+        HubOptions h2;
+        h2.store_root = root2;
+        Hub fresh(h2);
+        fresh.add_project_to_state("Org-Q", "Org/Q");
+        CHECK(fresh.current_state() == "Org-Q");
+        fs::remove_all(root2);
+    }
+    fs::remove_all(root);
+}
+
+static void write_steps(const fs::path& root, const std::string& project, const std::string& key,
+                        const std::vector<double>& times, size_t big_item = 0) {
+    auto ps = ProjectStore::open(root, project, true);
+    CHECK(ps->try_lock_writer("test"));
+    for (double t : times) {
+        Bytes d = {uint8_t(t), 2, 3, 4};
+        ps->begin_batch(t);
+        ps->stage_item(key, meta_for("v", 0, t + 1), d.data(), d.size());
+        if (t == times.front() && big_item) {
+            Bytes big(big_item);
+            ps->stage_item("KeyData/big", meta_for("v", 0, 1), big.data(), big.size());
+        }
+        ps->commit_batch();
+    }
+    ps->unlock_writer();
+}
+
+static Hash128 step_hash(double t) {
+    Bytes d = {uint8_t(t), 2, 3, 4};
+    return item_hash(meta_for("v", 0, t + 1), d.data(), d.size());
+}
+
+// A DataManager on a free local port. Project Org/Paced has KeyData/a at times
+// 0..3 (and a big item at 0 that overfills socket buffers); Org/Second has
+// KeyData/b at 0.5 and 7. The current state "paced" shows Org/Paced.
 class TestServer {
 public:
-    explicit TestServer(const std::string& name, int send_timeout_seconds = 15, size_t big_item = 0)
+    explicit TestServer(const std::string& name, int send_timeout_seconds = 15, size_t big_item = 0,
+                        bool with_state = true)
         : root_(temp_dir(name)) {
-        auto ps = ProjectStore::open(root_, kPacedProject, true);
-        CHECK(ps->try_lock_writer("test"));
-        for (int t = 0; t < 4; ++t) {
-            Bytes d = {uint8_t(t), 2, 3, 4};
-            ps->begin_batch(t);
-            ps->stage_item("KeyData/a", meta_for("v", 0, t + 1), d.data(), d.size());
-            if (t == 0 && big_item) {
-                Bytes big(big_item);
-                ps->stage_item("KeyData/big", meta_for("v", 0, 1), big.data(), big.size());
-            }
-            ps->commit_batch();
-        }
-        ps->unlock_writer();
+        write_steps(root_, kPacedProject, "KeyData/a", {0, 1, 2, 3}, big_item);
+        write_steps(root_, kSecondProject, "KeyData/b", {0.5, 7});
 
         HubOptions ho;
         ho.store_root = root_;
-        ho.default_rate = 0;
         hub_ = std::make_unique<Hub>(ho);
+        std::string err;
+        if (with_state) CHECK(hub_->save_state("paced", R"({"data":["Org/Paced/*"]})", err));
         std::mt19937 rng{std::random_device{}()};
         for (int attempt = 0; !server_; ++attempt) {
             ServerOptions so;
@@ -299,6 +374,7 @@ public:
     }
     uint16_t port() const { return server_->port(); }
     int connections() const { return server_->connections(); }
+    Hub& hub() { return *hub_; }
 
 private:
     fs::path root_;
@@ -306,20 +382,33 @@ private:
     std::unique_ptr<Server> server_;
 };
 
-static Socket connect_with_hello(uint16_t port, uint8_t role) {
+static Bytes string_list(const std::vector<std::string>& v) {
+    Writer w;
+    w.u32(uint32_t(v.size()));
+    for (auto& s : v) w.str(s);
+    return w.buf;
+}
+
+static const std::vector<std::string> kPacedItems = {"Org/Paced/*"};
+
+static Socket connect_with_hello(uint16_t port, uint8_t role, const std::string& state = "",
+                                 const std::vector<std::string>& items = kPacedItems) {
     Socket s = Socket::connect_tcp("127.0.0.1", port, 2000);
     Hello h;
     h.role = role;
     h.peer_name = "unit_tests";
-    h.project = kPacedProject;
+    h.state = state;
     send_frame(s, kHello, encode_hello(h));
+    if (role == kRoleClient && !items.empty()) send_frame(s, kSetItems, string_list(items));
     return s;
 }
 
 // Reads everything and acks every batch, until told to hold its acks.
 class TestClient {
 public:
-    TestClient(uint16_t port, uint8_t role = kRoleClient) : sock_(connect_with_hello(port, role)) {
+    TestClient(uint16_t port, uint8_t role = kRoleClient, const std::string& state = "",
+               const std::vector<std::string>& items = kPacedItems)
+        : sock_(connect_with_hello(port, role, state, items)) {
         reader_ = std::thread([this] { read_loop(); });
     }
     ~TestClient() {
@@ -327,12 +416,49 @@ public:
         reader_.join();
     }
 
-    void play() { send(kPlay, {}); }
-    void pause() { send(kPause, {}); }
-    void set_rate(double r) {
+    void set_items(const std::vector<std::string>& v) { send(kSetItems, string_list(v)); }
+    void move_to(double t) {
         Writer w;
-        w.f64(r);
-        send(kSetRate, w.buf);
+        w.f64(t);
+        send(kMoveTo, w.buf);
+    }
+    void sweep(double t0, double t1, uint32_t k, double j, uint8_t mode) {
+        Writer w;
+        w.f64(t0);
+        w.f64(t1);
+        w.u32(k);
+        w.f64(j);
+        w.u8(mode);
+        send(kSweep, w.buf);
+    }
+    void set_state(const std::string& name) {
+        Writer w;
+        w.str(name);
+        send(kSetState, w.buf);
+    }
+    void save_state(const std::string& name, const std::string& text) {
+        Writer w;
+        w.u64(++request_);
+        w.str(name);
+        w.str(text);
+        send(kSaveState, w.buf);
+    }
+    void get_time_range(const std::vector<std::string>& v) {
+        Writer w;
+        w.u64(++request_);
+        Bytes l = string_list(v);
+        w.raw(l.data(), l.size());
+        send(kGetTimeRange, w.buf);
+    }
+    void put(const std::string& key, const Bytes& data) {
+        Writer w;
+        w.u64(++request_);
+        w.str(key);
+        w.u32(2);
+        w.raw("{}", 2);
+        w.u64(data.size());
+        w.raw(data.data(), data.size());
+        send(kPut, w.buf);
     }
 
     void hold_acks() {
@@ -362,13 +488,45 @@ public:
         std::lock_guard<std::mutex> lk(mu_);
         return batch_ends_;
     }
-    size_t state_count() {
+    std::vector<double> batch_times() {
         std::lock_guard<std::mutex> lk(mu_);
-        return state_count_;
+        return batch_times_;
     }
-    PlaybackState state() {
+    size_t time_state_count() {
         std::lock_guard<std::mutex> lk(mu_);
-        return state_;
+        return time_states_;
+    }
+    double time() {
+        std::lock_guard<std::mutex> lk(mu_);
+        return time_;
+    }
+    bool sweeping() {
+        std::lock_guard<std::mutex> lk(mu_);
+        return sweeping_;
+    }
+    std::string state_name() {
+        std::lock_guard<std::mutex> lk(mu_);
+        return state_name_;
+    }
+    std::map<std::string, Hash128> manifest() {   // of the last batch
+        std::lock_guard<std::mutex> lk(mu_);
+        return manifest_;
+    }
+    std::vector<std::pair<std::string, Hash128>> items_received() {
+        std::lock_guard<std::mutex> lk(mu_);
+        return items_;
+    }
+    std::vector<double> notices() {
+        std::lock_guard<std::mutex> lk(mu_);
+        return notices_;
+    }
+    std::vector<double> range() {
+        std::lock_guard<std::mutex> lk(mu_);
+        return range_;
+    }
+    std::vector<int> stored() {   // PUT_STORED statuses
+        std::lock_guard<std::mutex> lk(mu_);
+        return stored_;
     }
 
 private:
@@ -382,22 +540,66 @@ private:
     void read_loop() {
         try {
             Frame f;
+            std::map<std::string, Hash128> building;
+            double building_t = 0;
             while (recv_frame(sock_, f)) {
-                if (f.type == kPlaybackState) {
-                    PlaybackState s = decode_playback_state(f.payload);
-                    std::lock_guard<std::mutex> lk(mu_);
-                    state_ = s;
-                    ++state_count_;
-                } else if (f.type == kBatchEnd) {
-                    uint64_t id = Reader(f.payload).u64();
-                    bool hold;
-                    {
-                        std::lock_guard<std::mutex> lk(mu_);
-                        batch_ends_.push_back(test_clock::now());
-                        hold = holding_;
-                        if (hold) held_batch_ = id;
+                decode_payload(f);
+                Reader r(f.payload);
+                std::lock_guard<std::mutex> lk(mu_);
+                switch (f.type) {
+                case kTimeState:
+                    time_ = r.f64();
+                    sweeping_ = r.u8() != 0;
+                    ++time_states_;
+                    break;
+                case kState: state_name_ = r.str(); break;
+                case kDataNotice: notices_.push_back(r.f64()); break;
+                case kTimeRange: {
+                    r.u64();
+                    range_.clear();
+                    range_.push_back(r.f64());
+                    range_.push_back(r.f64());
+                    uint32_t n = r.u32();
+                    for (uint32_t i = 0; i < n; ++i) range_.push_back(r.f64());
+                    break;
+                }
+                case kPutStored:
+                    r.u64();
+                    stored_.push_back(r.u16());
+                    break;
+                case kBatchBegin:
+                    r.u64();
+                    building_t = r.f64();
+                    building.clear();
+                    break;
+                case kManifest: {
+                    uint32_t n = r.u32();
+                    for (uint32_t i = 0; i < n; ++i) {
+                        std::string k = r.str();
+                        building[k] = r.hash();
                     }
-                    if (!hold) ack(id);
+                    break;
+                }
+                case kItem: {
+                    ItemBody b = decode_client_item(f.payload);
+                    items_.push_back({b.key, b.hash});
+                    break;
+                }
+                case kBatchEnd: {
+                    uint64_t id = r.u64();
+                    manifest_ = building;
+                    batch_times_.push_back(building_t);
+                    batch_ends_.push_back(test_clock::now());
+                    if (holding_) held_batch_ = id;
+                    else {
+                        Writer w;
+                        w.u64(id);
+                        w.u32(0);
+                        send_frame(sock_, kBatchAck, w.buf, &send_mu_);
+                    }
+                    break;
+                }
+                default: break;
                 }
             }
         } catch (const std::exception&) {
@@ -408,12 +610,56 @@ private:
     Socket sock_;
     std::mutex send_mu_;
     std::mutex mu_;
+    uint64_t request_ = 0;
     bool holding_ = false;
     uint64_t held_batch_ = 0;
     std::vector<test_clock::time_point> batch_ends_;
-    size_t state_count_ = 0;
-    PlaybackState state_;
+    std::vector<double> batch_times_;
+    std::map<std::string, Hash128> manifest_;
+    std::vector<std::pair<std::string, Hash128>> items_;
+    std::vector<double> notices_, range_;
+    std::vector<int> stored_;
+    size_t time_states_ = 0;
+    double time_ = kNoTime;
+    bool sweeping_ = false;
+    std::string state_name_;
     std::thread reader_;
+};
+
+// A source writing one project, for live-data tests.
+class TestSource {
+public:
+    TestSource(uint16_t port, const std::string& project, const std::string& state)
+        : sock_(Socket::connect_tcp("127.0.0.1", port, 2000)) {
+        Hello h;
+        h.role = kRoleSource;
+        h.peer_name = "unit_tests";
+        h.project = project;
+        h.state = state;
+        send_frame(sock_, kHello, encode_hello(h));
+        Frame f;
+        CHECK(recv_frame(sock_, f) && f.type == kWelcome);
+    }
+    bool write(double t, const std::string& key, uint8_t v) {
+        Writer b;
+        b.u64(++seq_);
+        b.f64(t);
+        send_frame(sock_, kSrcBatchBegin, b.buf);
+        Bytes d = {v, 2, 3, 4};
+        send_frame(sock_, kSrcItem, encode_src_item(key, meta_for("v", 0, 1), d.data(), d.size()));
+        Writer e;
+        e.u64(seq_);
+        send_frame(sock_, kSrcBatchEnd, e.buf);
+        Frame f;
+        if (!recv_frame(sock_, f) || f.type != kBatchStored) return false;
+        Reader r(f.payload);
+        r.u64();
+        return r.u16() == 0;
+    }
+
+private:
+    Socket sock_;
+    uint64_t seq_ = 0;
 };
 
 // The longest time without a batch, from batch `from` on.
@@ -424,18 +670,86 @@ static double longest_gap(const std::vector<test_clock::time_point>& ends, size_
     return gap;
 }
 
-// A client that stops acking pauses the others for about 2 s, and gets what it
-// missed when it acks.
+// A state starts at the newest time of its data; moves show sample-and-hold
+// versions, and nothing before an item's first timestep.
+static void test_move_to() {
+    TestServer srv("move");
+    TestClient a(srv.port());
+    CHECK(wait_until(2, [&] { return a.batches() >= 1; }));
+    CHECK(a.batch_times().front() == 3);
+    CHECK(a.state_name() == "paced");
+    CHECK(a.manifest().count("Org/Paced/KeyData/a") == 1);
+    CHECK(a.manifest().count("Org/Paced/KeyData/big") == 0);   // no big item in this server
+
+    a.move_to(1.5);
+    CHECK(wait_until(1, [&] { return a.batches() >= 2; }));
+    CHECK(a.batch_times().back() == 1.5);
+    CHECK(a.manifest()["Org/Paced/KeyData/a"] == step_hash(1));
+    CHECK(wait_until(1, [&] { return a.time() == 1.5 && !a.sweeping(); }));
+
+    a.move_to(-1);
+    CHECK(wait_until(1, [&] { return a.batches() >= 3; }));
+    CHECK(a.manifest().empty());
+
+    // Moving to the same time again changes nothing and sends nothing.
+    size_t n = a.batches();
+    a.move_to(-1);
+    sleep_s(0.2);
+    CHECK(a.batches() == n);
+}
+
+// Sweeps visit every interval, in each mode, at the requested rate.
+static void test_sweeps() {
+    TestServer srv("sweeps");
+    TestClient a(srv.port());
+    CHECK(wait_until(2, [&] { return a.batches() >= 1; }));
+
+    size_t from = a.batches();
+    auto start = test_clock::now();
+    a.sweep(0, 3, 6, 10, kSweepStop);
+    CHECK(wait_until(3, [&] { return a.batches() >= from + 7 && !a.sweeping(); }));
+    double took = since(start);
+    auto times = a.batch_times();
+    std::vector<double> got(times.begin() + long(from), times.end());
+    CHECK(got == std::vector<double>({0, 0.5, 1, 1.5, 2, 2.5, 3}));
+    CHECK(took > 0.55);                // 6 intervals at 10 per second
+    CHECK(a.time() == 3);
+    sleep_s(0.3);
+    CHECK(a.batches() == from + 7);    // stopped
+
+    from = a.batches();
+    a.sweep(0, 1, 2, 0, kSweepBounce);
+    CHECK(wait_until(2, [&] { return a.batches() >= from + 7; }));
+    a.move_to(0);                      // ends the sweep
+    times = a.batch_times();
+    got.assign(times.begin() + long(from), times.begin() + long(from) + 7);
+    CHECK(got == std::vector<double>({0, 0.5, 1, 0.5, 0, 0.5, 1}));
+    CHECK(wait_until(1, [&] { return !a.sweeping(); }));
+    a.move_to(2);   // so the loop's first position is a change
+    CHECK(wait_until(1, [&] { return a.batch_times().back() == 2; }));
+
+    from = a.batches();
+    a.sweep(0, 1, 2, 0, kSweepLoop);
+    CHECK(wait_until(2, [&] { return a.batches() >= from + 5; }));
+    a.move_to(0);
+    times = a.batch_times();
+    got.assign(times.begin() + long(from), times.begin() + long(from) + 5);
+    CHECK(got == std::vector<double>({0, 0.5, 1, 0, 0.5}));
+}
+
+// Every client ready: a client that stops acking holds the others for about 2 s,
+// until it counts as stalled; it gets the current time when it acks.
 static void test_stalled_client() {
     TestServer srv("stalled");
     TestClient a(srv.port()), b(srv.port());
-    a.play();
+    CHECK(wait_until(2, [&] { return a.batches() >= 1 && b.batches() >= 1; }));
+    a.sweep(0, 3, 3000, 0, kSweepLoop);
     CHECK(wait_until(2, [&] { return a.batches() >= 5 && b.batches() >= 5; }));
 
     b.hold_acks();
     CHECK(wait_until(2, [&] { return b.has_held_batch(); }));
     sleep_s(1);   // well inside the pause; anything already sent has arrived
-    size_t a_before = a.batches(), b_batches = b.batches(), b_states = b.state_count();
+    size_t a_before = a.batches(), b_batches = b.batches(), b_times = b.time_state_count();
 
     CHECK(wait_until(3, [&] { return a.batches() > a_before; }));
     auto ends = a.batch_ends();
@@ -451,82 +765,164 @@ static void test_stalled_client() {
     CHECK(a.batches() > resumed_at + 5);
     CHECK(longest_gap(a.batch_ends(), resumed_at) < 1);
     CHECK(b.batches() == b_batches);
-    CHECK(b.state_count() == b_states);   // not sent playback state while stalled
+    CHECK(b.time_state_count() == b_times);   // not sent TIME_STATE while stalled
 
-    // A pause it did not hear about reaches it as soon as it acks.
-    CHECK(b.state().playing);
-    a.pause();
-    CHECK(wait_until(1, [&] { return !a.state().playing; }));
+    // A stop it did not hear about reaches it as soon as it acks.
+    CHECK(b.sweeping());
+    a.move_to(1);
+    CHECK(wait_until(1, [&] { return !a.sweeping(); }));
     sleep_s(0.1);
-    CHECK(b.state().playing);
+    CHECK(b.sweeping());
     b.release_acks();
-    CHECK(wait_until(1, [&] { return !b.state().playing; }));
+    CHECK(wait_until(1, [&] { return !b.sweeping() && b.time() == 1; }));
 
-    // Both are paced together again.
+    // Both are paced together again, and see every interval.
     size_t a_again = a.batches(), b_again = b.batches();
-    a.play();
-    CHECK(wait_until(1, [&] { return a.batches() > a_again + 5 && b.batches() > b_again + 5; }));
-    CHECK(b.state().playing);
+    a.sweep(0, 3, 30, 0, kSweepStop);
+    CHECK(wait_until(3, [&] { return a.batches() >= a_again + 31 && b.batches() >= b_again + 31; }));
+    auto at = a.batch_times(), bt = b.batch_times();
+    CHECK(std::vector<double>(at.end() - 31, at.end()) == std::vector<double>(bt.end() - 31, bt.end()));
 }
 
-// A rate change is noticed during a wait at rate 0, not after it.
-static void test_rate_change_during_wait() {
-    TestServer srv("rate");
-    TestClient control(srv.port(), kRoleControl), held(srv.port());
-    held.hold_acks();   // the ticker waits on this client's ack
-    control.play();
-    CHECK(wait_until(2, [&] { return held.has_held_batch() && control.state().playing; }));
-
-    std::vector<double> latencies;
-    for (int round = 0; round < 5; ++round) {
-        control.set_rate(0);
-        CHECK(wait_until(1, [&] { return control.state().rate == 0; }));
-        sleep_s(0.04);   // the ticker is in its wait
-        double t = control.state().time;
-        auto start = test_clock::now();
-        control.set_rate(1000);
-        CHECK(wait_until(1, [&] { return control.state().time != t; }));
-        latencies.push_back(since(start));
-    }
-    std::sort(latencies.begin(), latencies.end());
-    std::cout << "  rate change took effect in " << latencies[latencies.size() / 2] << " s\n";
-    CHECK(latencies[latencies.size() / 2] < 0.1);   // the ticker's wait times out at 0.25 s
-}
-
-// Rate 0 needs a client to pace by; control connections are not.
-static void test_control_only_does_not_advance() {
-    TestServer srv("control");
-    TestClient control(srv.port(), kRoleControl);
-    control.play();
-    CHECK(wait_until(1, [&] { return control.state().playing; }));
-    double t = control.state().time;
-    size_t states = control.state_count();
-    sleep_s(0.75);
-    CHECK(control.state().time == t);
-    CHECK(control.state_count() == states);
-
-    // A client joining starts it; the last one leaving stops it.
+// A new connection doesn't hold anyone up until it has acknowledged its first
+// batch.
+static void test_joining_and_leaving() {
+    TestServer srv("joining");
+    TestClient a(srv.port());
+    CHECK(wait_until(2, [&] { return a.batches() >= 1; }));
     {
-        TestClient client(srv.port());
-        CHECK(wait_until(1, [&] { return control.state().time != t; }));
+        TestClient b(srv.port());
+        b.hold_acks();   // never acks its first batch
+        CHECK(wait_until(2, [&] { return b.has_held_batch(); }));
+        size_t from = a.batches();
+        a.sweep(0, 3, 3000, 0, kSweepLoop);
+        CHECK(wait_until(0.5, [&] { return a.batches() > from + 20; }));
+        a.move_to(0);
     }
-    CHECK(wait_until(1, [&] { return srv.connections() == 1; }));
-    sleep_s(0.1);
-    t = control.state().time;
-    states = control.state_count();
-    sleep_s(0.5);
-    CHECK(control.state().time == t);
-    CHECK(control.state_count() == states);
 }
 
-// A client that says HELLO and never reads fills its socket. The others carry on
-// once it is stalled, and it is disconnected when the send times out.
+// A sweep continues when the client that started it leaves, and stops when
+// the state's last client does.
+static void test_sweep_stops_with_last_client() {
+    TestServer srv("last_client");
+    {
+        TestClient a(srv.port());
+        CHECK(wait_until(2, [&] { return a.batches() >= 1; }));
+        a.sweep(0, 3, 3000, 0, kSweepLoop);
+        CHECK(wait_until(1, [&] { return a.sweeping(); }));
+    }
+    CHECK(wait_until(1, [&] { return srv.connections() == 0; }));
+    CHECK(wait_until(1, [&] { return !srv.hub().clock("paced")->sweeping(); }));
+}
+
+// Items from several projects, Save As moving clients on the current state,
+// each state with its own clock, and switching keeping what the client holds.
+static void test_projects_and_states() {
+    TestServer srv("projects");
+    TestClient a(srv.port(), kRoleClient, "", {"Org/Paced/KeyData/a", "Org/Second/*"});
+    CHECK(wait_until(2, [&] { return a.batches() >= 1; }));
+    CHECK(a.batch_times().front() == 7);   // the newest of either project
+    auto m = a.manifest();
+    CHECK(m.size() == 2 && m.count("Org/Paced/KeyData/a") && m.count("Org/Second/KeyData/b"));
+
+    TestClient pinned(srv.port(), kRoleClient, "paced");   // names its state
+    CHECK(wait_until(2, [&] { return pinned.batches() >= 1; }));
+
+    a.move_to(3);
+    CHECK(wait_until(1, [&] { return a.batch_times().back() == 3; }));
+    size_t items_before = a.items_received().size(), batches_before = a.batches();
+    a.save_state("copy", R"({"data":["Org/Paced/*"]})");
+    CHECK(wait_until(1, [&] { return a.state_name() == "copy" && a.stored() == std::vector<int>({0}); }));
+    CHECK(srv.hub().current_state() == "copy");
+    CHECK(srv.hub().clock("copy")->time() == 3);   // the time it was saved from
+    sleep_s(0.2);
+    CHECK(a.items_received().size() == items_before);   // already holds everything at 3
+    CHECK(a.batches() == batches_before);
+    CHECK(pinned.state_name() == "paced");              // named its state: stays
+
+    a.move_to(0);
+    CHECK(wait_until(1, [&] { return a.batch_times().back() == 0; }));
+    CHECK(srv.hub().clock("paced")->time() == 3);       // its own clock
+    CHECK(pinned.batch_times().back() == 3);
+    CHECK(a.items_received().back().second == step_hash(0));
+
+    // Switching back: the paced clock's time, and what it lacks there (it holds
+    // a at 0, and b doesn't exist before 0.5).
+    size_t got = a.items_received().size();
+    a.set_state("paced");
+    CHECK(wait_until(1, [&] { return a.state_name() == "paced" && a.batch_times().back() == 3; }));
+    auto recv = a.items_received();
+    CHECK(recv.size() == got + 2);
+}
+
+// Time ranges, data notices, live writes at the current time, and DMLink's
+// source state.
+static void test_ranges_and_live_data() {
+    TestServer srv("live");
+    TestClient a(srv.port());
+    CHECK(wait_until(2, [&] { return a.batches() >= 1; }));
+    a.get_time_range({"Org/Paced/*", "Org/Second/KeyData/b"});
+    CHECK(wait_until(1, [&] { return !a.range().empty(); }));
+    CHECK(a.range() == std::vector<double>({0, 7, 0, 0.5, 1, 2, 3, 7}));
+
+    TestSource src(srv.port(), kPacedProject, "live");
+    CHECK(json::parse(srv.hub().state_json("live"))["data"] == json::array({"Org/Paced/*"}));
+    CHECK(srv.hub().current_state() == "paced");   // there was one already
+
+    CHECK(src.write(10, "KeyData/a", 10));
+    CHECK(wait_until(1, [&] { return a.notices() == std::vector<double>({10}); }));
+    sleep_s(0.1);
+    CHECK(a.batch_times().back() == 3);            // the client decides whether to follow
+
+    a.move_to(10);
+    CHECK(wait_until(1, [&] { return a.batch_times().back() == 10; }));
+    size_t n = a.batches();
+    CHECK(src.write(10, "KeyData/a", 11));          // a new version at the current time
+    CHECK(wait_until(1, [&] { return a.batches() > n; }));
+    Bytes d = {11, 2, 3, 4};
+    CHECK(a.manifest()["Org/Paced/KeyData/a"] == item_hash(meta_for("v", 0, 1), d.data(), d.size()));
+    CHECK(a.notices().size() == 1);                 // nothing newer than 10
+}
+
+// Before any state exists, clients still choose items and move through time,
+// together, on an unnamed clock; the first state saved takes them along.
+static void test_no_state_yet() {
+    TestServer srv("no_state", 15, 0, false);
+    TestClient a(srv.port()), b(srv.port());
+    CHECK(wait_until(2, [&] { return a.batches() >= 1 && b.batches() >= 1; }));
+    CHECK(a.state_name().empty() && a.batch_times().back() == 3);
+    a.move_to(1);
+    CHECK(wait_until(1, [&] { return b.batch_times().back() == 1; }));
+    std::string err;
+    CHECK(srv.hub().save_state("first", R"({"data":["Org/Paced/*"]})", err));
+    CHECK(wait_until(1, [&] { return a.state_name() == "first" && b.state_name() == "first"; }));
+    CHECK(srv.hub().clock("first")->time() == 1);   // from the unnamed clock
+}
+
+// VisAssets are stored once for every state; clients write nothing else.
+static void test_visassets() {
+    TestServer srv("visassets");
+    TestClient writer(srv.port(), kRoleControl);
+    TestClient reader(srv.port(), kRoleClient, "", {"Org/Paced/*", "VisAsset/*"});
+    CHECK(wait_until(2, [&] { return reader.batches() >= 1; }));
+    writer.put("VisAsset/0a1b", {1, 2, 3});
+    writer.put("KeyData/x", {1});
+    CHECK(wait_until(1, [&] { return writer.stored().size() == 2; }));
+    CHECK(writer.stored() == std::vector<int>({0, 1}));
+    CHECK(wait_until(1, [&] { return reader.manifest().count("VisAsset/0a1b") == 1; }));
+    TestClient other(srv.port(), kRoleClient, "", {"VisAsset/0a1b"});
+    CHECK(wait_until(1, [&] { return other.manifest().count("VisAsset/0a1b") == 1; }));
+}
+
+// A client that says HELLO and never reads fills its socket. It never acked a
+// batch, so it holds nobody up, and it is disconnected when the send times out.
 static void test_client_that_never_reads() {
     CHECK(ServerOptions{}.send_timeout_seconds == 15);
-    const int timeout = 4;   // longer than the 2 s it takes to count as stalled
+    const int timeout = 4;
     TestServer srv("never_reads", timeout, size_t(32) << 20);
     TestClient a(srv.port());
-    a.play();
+    CHECK(wait_until(5, [&] { return a.batches() >= 1; }));
+    a.sweep(0, 3, 3000, 0, kSweepLoop);
     CHECK(wait_until(5, [&] { return a.batches() >= 5; }));
     CHECK(srv.connections() == 1);
 
@@ -535,49 +931,18 @@ static void test_client_that_never_reads() {
     CHECK(wait_until(1, [&] { return srv.connections() == 2; }));
     size_t a_at_connect = a.batches();
 
-    CHECK(wait_until(timeout + 11, [&] { return srv.connections() == 1; }));
-    double disconnected = since(start);
-    std::cout << "  silent client disconnected after " << disconnected << " s\n";
-    CHECK(disconnected > timeout - 0.5 && disconnected < timeout + 1);
-
-    size_t a_gone = a.batches();
-    CHECK(wait_until(1, [&] { return a.batches() > a_gone + 5; }));
-    double gap = longest_gap(a.batch_ends(), a_at_connect - 1);
-    std::cout << "  other client's longest wait " << gap << " s\n";
-    CHECK(gap > 1.7 && gap < 3);   // stalled after 2 s, disconnected after 4 s
-}
-
-// With a timed rate nobody waits for a client's ack, so a client that never reads
-// must not delay anyone at all, even in the 2 s before it counts as stalled: not
-// the ticker, and not another client's control message.
-static void test_client_that_never_reads_at_timed_rate() {
-    const int timeout = 2;
-    TestServer srv("never_reads_timed", timeout, size_t(32) << 20);
-    TestClient a(srv.port());
-    a.set_rate(10);
-    a.play();
-    CHECK(wait_until(5, [&] { return a.batches() >= 3; }));
-
-    auto start = test_clock::now();
-    Socket silent = connect_with_hello(srv.port(), kRoleClient);
-    CHECK(wait_until(1, [&] { return srv.connections() == 2; }));
-    size_t a_at_connect = a.batches();
-
-    sleep_s(0.5);   // the silent client's socket is full by now, and it is not yet stalled
-    a.set_rate(20);
-    CHECK(wait_until(0.5, [&] { return a.state().rate == 20; }));
+    sleep_s(0.5);   // the silent client's socket is full by now
+    a.sweep(0, 3, 3000, 0, kSweepBounce);   // a command is not held up by it
+    CHECK(wait_until(0.5, [&] { return a.time_state_count() > 0 && a.sweeping(); }));
 
     CHECK(wait_until(timeout + 11, [&] { return srv.connections() == 1; }));
     double disconnected = since(start);
     std::cout << "  silent client disconnected after " << disconnected << " s\n";
     CHECK(disconnected > timeout - 0.5 && disconnected < timeout + 1);
 
-    size_t a_gone = a.batches();
-    CHECK(wait_until(1, [&] { return a.batches() > a_gone; }));
     double gap = longest_gap(a.batch_ends(), a_at_connect - 1);
     std::cout << "  other client's longest wait " << gap << " s\n";
     CHECK(gap < 0.75);
-    CHECK(a.batches() > a_at_connect + 2 * size_t(timeout));
 }
 
 // A send fails on time when the peer is not reading, and a slow peer that is
@@ -696,11 +1061,17 @@ int main(int argc, char** argv) {
     test_names();
     test_store();
     test_untimed();
+    test_states();
+    test_move_to();
+    test_sweeps();
     test_stalled_client();
-    test_rate_change_during_wait();
-    test_control_only_does_not_advance();
+    test_joining_and_leaving();
+    test_sweep_stops_with_last_client();
+    test_projects_and_states();
+    test_ranges_and_live_data();
+    test_no_state_yet();
+    test_visassets();
     test_client_that_never_reads();
-    test_client_that_never_reads_at_timed_rate();
     test_send_timeout();
     // Optional: an ABR media project to import, e.g. .../datasets/GDA/series
     test_abr_import(argc > 1 ? argv[1] : std::getenv("DM_ABR_SAMPLE"));

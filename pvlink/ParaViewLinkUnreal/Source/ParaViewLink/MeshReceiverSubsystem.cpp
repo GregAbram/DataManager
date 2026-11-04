@@ -5,6 +5,9 @@
 #include "HAL/RunnableThread.h"
 #include "HAL/ThreadSafeBool.h"
 #include "Misc/Paths.h"
+#include "Dom/JsonObject.h"
+#include "Serialization/JsonReader.h"
+#include "Serialization/JsonSerializer.h"
 #include "dm/dm.h"
 
 #include <atomic>
@@ -130,6 +133,57 @@ static UMaterial* CreateScalarFieldMaterial()
 namespace
 {
     FString Utf8(const char* S) { return S ? FString(UTF8_TO_TCHAR(S)) : FString(); }
+
+    /** Splits a full address, "Org/Project/Type/Name", at its first item type (SPEC.md 14.4). */
+    void SplitAddress(const FString& Address, FString& Project, FString& Type, FString& Name)
+    {
+        static const TSet<FString> Types = { TEXT("KeyData"), TEXT("Colormap"), TEXT("Bounds"),
+                                             TEXT("Visibility"), TEXT("VisAsset"), TEXT("State") };
+        TArray<FString> Parts;
+        Address.ParseIntoArray(Parts, TEXT("/"), false);
+        int32 At = 0;
+        for (int32 i = 0; i + 1 < Parts.Num(); ++i)
+            if (Types.Contains(Parts[i])) { At = i; break; }
+        Project = FString::Join(TArrayView<const FString>(Parts.GetData(), At), TEXT("/"));
+        Type = Parts.IsValidIndex(At) ? Parts[At] : FString();
+        Name = At + 1 < Parts.Num()
+            ? FString::Join(TArrayView<const FString>(Parts.GetData() + At + 1, Parts.Num() - At - 1), TEXT("/"))
+            : FString();
+    }
+
+    /** The `data` list of a state's JSON (SPEC.md 14.3). */
+    TArray<FString> StateData(const FString& Json)
+    {
+        TArray<FString> Out;
+        TSharedPtr<FJsonObject> Obj;
+        if (Json.IsEmpty() || !FJsonSerializer::Deserialize(TJsonReaderFactory<>::Create(Json), Obj) || !Obj.IsValid())
+            return Out;
+        const TArray<TSharedPtr<FJsonValue>>* Arr = nullptr;
+        if (Obj->TryGetArrayField(TEXT("data"), Arr))
+            for (const TSharedPtr<FJsonValue>& V : *Arr)
+            {
+                FString S;
+                if (V.IsValid() && V->TryGetString(S)) Out.Add(S);
+            }
+        return Out;
+    }
+
+    /** Calls F with the strings as a C array of UTF-8 pointers. */
+    template <class Fn> auto WithUtf8(const TArray<FString>& Strings, Fn F)
+    {
+        TArray<TArray<ANSICHAR>> Bufs;
+        Bufs.Reserve(Strings.Num());
+        for (const FString& S : Strings)
+        {
+            FTCHARToUTF8 C(*S);
+            TArray<ANSICHAR>& B = Bufs.AddDefaulted_GetRef();
+            B.Append(C.Get(), C.Length());
+            B.Add('\0');
+        }
+        TArray<const char*> Ptrs;
+        for (const TArray<ANSICHAR>& B : Bufs) Ptrs.Add(B.GetData());
+        return F(Ptrs.GetData(), uint32(Ptrs.Num()));
+    }
 }
 
 class FDMPollRunnable : public FRunnable
@@ -142,10 +196,18 @@ public:
     TQueue<FString, EQueueMode::Spsc> Messages;     // log lines for the game thread
     FThreadSafeBool bConnected = false;
     FThreadSafeBool bStop = false;
-    FString Project;                                 // written before bConnected is set
-    std::atomic<bool> bHaveState { false };
-    FCriticalSection StateLock;
-    dm_playback_state State {};
+    std::atomic<bool> bFollowLive { true };
+    std::atomic<bool> bHaveRange { false };
+    std::atomic<bool> bSweeping { false };
+    std::atomic<double> StateTime { 0.0 };
+    FCriticalSection TimesLock;
+    TArray<double> Times;                            // every timestep of the data shown, sorted
+
+    TArray<double> GetTimes()
+    {
+        FScopeLock L(&TimesLock);
+        return Times;
+    }
 
     virtual uint32 Run() override
     {
@@ -168,6 +230,7 @@ private:
     struct FRawItem
     {
         FString Key;
+        FString Project;
         TArray<char> Meta;
         TArray<uint8> Data;
     };
@@ -177,16 +240,30 @@ private:
     TUniquePtr<FDMBatch> Building;
     TArray<FRawItem> RawKeyData;
     TSet<FString> LastManifest, Manifest;
-    FBox DomainPV = FBox(ForceInit);
+    TMap<FString, FBox> DomainsPV;                   // per project, ParaView frame
+    FBox DomainPV = FBox(ForceInit);                 // their union
+    TArray<FString> Items;                           // asked for with dm_set_items
+    uint64 RangeRequest = 0;
+
+    void RequestRange()
+    {
+        RangeRequest = WithUtf8(Items, [this](const char* const* P, uint32 N) { return dm_get_time_range(Client, P, N); });
+    }
+
+    void UpdateDomain()
+    {
+        DomainPV = FBox(ForceInit);
+        for (const auto& [Project, B] : DomainsPV) DomainPV += B;
+    }
 
     void Handle(const dm_event& Ev)
     {
         switch (Ev.type)
         {
         case DM_EV_CONNECTED:
-            Project = Utf8(Ev.message);
             bConnected = true;
-            Messages.Enqueue(FString::Printf(TEXT("connected to DataManager, project '%s'"), *Project));
+            Items.Reset();   // set again from the state, which follows
+            Messages.Enqueue(FString::Printf(TEXT("connected to DataManager, state '%s'"), *Utf8(Ev.message)));
             break;
         case DM_EV_DISCONNECTED:
             bConnected = false;
@@ -198,14 +275,37 @@ private:
         case DM_EV_ERROR:
             Messages.Enqueue(FString::Printf(TEXT("DataManager: %s"), *Utf8(Ev.message)));
             break;
-        case DM_EV_PLAYBACK_STATE:
+        case DM_EV_STATE:
         {
-            FScopeLock L(&StateLock);
-            State = Ev.state;
-            State.project = nullptr;   // not valid after release
-            bHaveState = true;
+            const FString Name = Utf8(Ev.key);
+            TArray<FString> Data = StateData(Ev.meta_length ? Utf8(Ev.meta) : FString());
+            if (Ev.meta_length == 0)
+                Messages.Enqueue(FString::Printf(TEXT("DataManager state '%s' doesn't exist yet"), *Name));
+            if (Data != Items)
+            {
+                Items = MoveTemp(Data);
+                WithUtf8(Items, [this](const char* const* P, uint32 N) { return dm_set_items(Client, P, N); });
+                RequestRange();
+            }
             break;
         }
+        case DM_EV_TIME_STATE:
+            StateTime = Ev.time;
+            bSweeping = Ev.code != 0;
+            break;
+        case DM_EV_TIME_RANGE:
+            if (Ev.batch_id == RangeRequest)
+            {
+                FScopeLock L(&TimesLock);
+                Times.Reset();
+                Times.Append(Ev.times, int32(Ev.count));
+                bHaveRange = true;
+            }
+            break;
+        case DM_EV_DATA_NOTICE:
+            RequestRange();
+            if (bFollowLive) dm_move_to(Client, Ev.time);
+            break;
         case DM_EV_BATCH_BEGIN:
             Building = MakeUnique<FDMBatch>();
             Building->Id = Ev.batch_id;
@@ -227,58 +327,81 @@ private:
         }
     }
 
+    // Keys are full addresses, "Org/Project/Type/Name". Meshes and visibility
+    // are keyed by the KeyData address, colormaps by "Org/Project/variable".
     void HandleItem(const dm_event& Ev)
     {
         const FString Key = Utf8(Ev.key);
-        int32 Slash;
-        if (!Key.FindChar(TEXT('/'), Slash)) return;
-        const FString Type = Key.Left(Slash), Name = Key.Mid(Slash + 1);
+        FString Project, Type, Name;
+        SplitAddress(Key, Project, Type, Name);
         if (Type == TEXT("KeyData"))
         {
             // Built at the end of the batch, once the domain size is known.
             FRawItem& R = RawKeyData.AddDefaulted_GetRef();
             R.Key = Key;
+            R.Project = Project;
             R.Meta.Append(Ev.meta, Ev.meta_length);
             R.Data.Append(Ev.data, int64(Ev.data_length));
         }
         else if (Type == TEXT("Colormap"))
         {
             FDMColormap C;
-            if (PVLinkKeyData::ParseColormap(Ev.data, Ev.data_length, C)) Building->Colormaps.Add(MoveTemp(C));
+            if (PVLinkKeyData::ParseColormap(Ev.data, Ev.data_length, C))
+            {
+                C.Variable = Project + TEXT("/") + C.Variable;
+                Building->Colormaps.Add(MoveTemp(C));
+            }
         }
         else if (Type == TEXT("Bounds"))
         {
             FBox B;
             if (PVLinkKeyData::ParseBounds(Ev.data, Ev.data_length, B))
             {
-                DomainPV = B;
-                Building->Bounds = FBox(PVLinkKeyData::ToUnreal(B.Min.X, B.Max.Y, B.Min.Z),
-                                        PVLinkKeyData::ToUnreal(B.Max.X, B.Min.Y, B.Max.Z));
+                DomainsPV.Add(Project, B);
+                UpdateDomain();
+                Building->bDomainChanged = true;
             }
         }
         else if (Type == TEXT("Visibility"))
         {
-            Building->Visibility.Add(Name, Ev.data_length > 0 && Ev.data[0] != 0);
+            Building->Visibility.Add(Project + TEXT("/KeyData/") + Name, Ev.data_length > 0 && Ev.data[0] != 0);
         }
     }
 
     void FinishBatch()
     {
-        if (!DomainPV.IsValid)
+        for (const FString& K : LastManifest)
+            if (!Manifest.Contains(K))
+            {
+                FString Project, Type, Name;
+                SplitAddress(K, Project, Type, Name);
+                if (Type == TEXT("Bounds") && DomainsPV.Remove(Project))
+                {
+                    UpdateDomain();
+                    Building->bDomainChanged = true;
+                }
+            }
+        if (Building->bDomainChanged && DomainPV.IsValid)
+            Building->Bounds = FBox(PVLinkKeyData::ToUnreal(DomainPV.Min.X, DomainPV.Max.Y, DomainPV.Min.Z),
+                                    PVLinkKeyData::ToUnreal(DomainPV.Max.X, DomainPV.Min.Y, DomainPV.Max.Z));
+        FBox Fit = DomainPV;
+        if (!Fit.IsValid)
             for (const FRawItem& R : RawKeyData)
             {
                 FBox B;
-                if (PVLinkKeyData::HeaderBounds(R.Meta.GetData(), R.Meta.Num(), B)) DomainPV += B;
+                if (PVLinkKeyData::HeaderBounds(R.Meta.GetData(), R.Meta.Num(), B)) Fit += B;
             }
-        const float Diag = DomainPV.IsValid ? float(DomainPV.GetSize().Size()) : 1.f;
+        const float Diag = Fit.IsValid ? float(Fit.GetSize().Size()) : 1.f;
         for (const FRawItem& R : RawKeyData)
         {
             FDMMesh M;
             FString Err;
-            const FString Name = R.Key.Mid(8);   // after "KeyData/"
-            if (PVLinkKeyData::Build(Name, R.Meta.GetData(), R.Meta.Num(), R.Data.GetData(), R.Data.Num(),
+            if (PVLinkKeyData::Build(R.Key, R.Meta.GetData(), R.Meta.Num(), R.Data.GetData(), R.Data.Num(),
                                      PointSize * Diag, LineWidth * Diag, M, Err))
+            {
+                if (!M.ColorBy.IsEmpty()) M.ColorBy = R.Project + TEXT("/") + M.ColorBy;   // the project's colormap
                 Building->Meshes.Add(MoveTemp(M));
+            }
             else if (!Err.IsEmpty())
                 // Not reported as dropped: a malformed item would only be resent.
                 Messages.Enqueue(FString::Printf(TEXT("%s: %s"), *R.Key, *Err));
@@ -316,10 +439,10 @@ void UMeshReceiverSubsystem::Initialize(FSubsystemCollectionBase& Collection)
         FString Store = FPaths::IsRelative(LocalStorePath)
             ? FPaths::ConvertRelativePathToFull(FPaths::ProjectDir() / LocalStorePath) : LocalStorePath;
         char Err[512] = {};
-        dm_client* C = dm_open_store(TCHAR_TO_UTF8(*Store), TCHAR_TO_UTF8(*Project), PlaybackRate, Err, sizeof Err);
+        dm_client* C = dm_open_store(TCHAR_TO_UTF8(*Store), TCHAR_TO_UTF8(*State), Err, sizeof Err);
         if (C)
         {
-            UE_LOG(LogTemp, Log, TEXT("MeshReceiver: playing store %s"), *Store);
+            UE_LOG(LogTemp, Log, TEXT("MeshReceiver: serving store %s"), *Store);
             StartClient(C);
         }
         else
@@ -350,6 +473,7 @@ void UMeshReceiverSubsystem::StartClient(dm_client* NewClient)
     StopClient();
     Client = NewClient;
     Poller = new FDMPollRunnable(Client, PointSize, LineWidth);
+    Poller->bFollowLive = bFollowLive;
     PollerThread = FRunnableThread::Create(Poller, TEXT("PVLink DataManager poll"));
 }
 
@@ -372,9 +496,9 @@ void UMeshReceiverSubsystem::StopClient()
 
 void UMeshReceiverSubsystem::ConnectToDataManager(const FString& Host, int32 Port)
 {
-    UE_LOG(LogTemp, Log, TEXT("MeshReceiver: connecting to DataManager %s:%d, project '%s'"), *Host, Port, *Project);
+    UE_LOG(LogTemp, Log, TEXT("MeshReceiver: connecting to DataManager %s:%d, state '%s'"), *Host, Port, *State);
     const FString Peer = FString::Printf(TEXT("Unreal %s"), FPlatformProcess::ComputerName());
-    StartClient(dm_connect(TCHAR_TO_UTF8(*Host), uint16(Port), TCHAR_TO_UTF8(*Project),
+    StartClient(dm_connect(TCHAR_TO_UTF8(*Host), uint16(Port), TCHAR_TO_UTF8(*State),
                            TCHAR_TO_UTF8(*Peer), "", bCompress ? DM_WANT_COMPRESSION : 0));
 }
 
@@ -416,11 +540,35 @@ void UMeshReceiverSubsystem::StartDiscovery()
 }
 
 bool UMeshReceiverSubsystem::IsConnected() const { return Poller && Poller->bConnected; }
-void UMeshReceiverSubsystem::Play()  { if (Client) dm_play(Client); }
-void UMeshReceiverSubsystem::Pause() { if (Client) dm_pause(Client); }
-void UMeshReceiverSubsystem::Seek(float Time) { if (Client) dm_seek(Client, Time); }
-void UMeshReceiverSubsystem::Step(int32 Delta) { if (Client) dm_step(Client, Delta); }
-void UMeshReceiverSubsystem::SetRate(float R) { if (Client) dm_set_rate(Client, R); }
+void UMeshReceiverSubsystem::Play()
+{
+    if (!Client || !Poller) return;
+    const TArray<double> T = Poller->GetTimes();
+    if (T.Num() >= 2) dm_sweep(Client, T[0], T.Last(), uint32(T.Num() - 1), PlaybackRate, DM_SWEEP_LOOP);
+}
+
+void UMeshReceiverSubsystem::Pause()
+{
+    if (Client && Poller) dm_move_to(Client, Poller->StateTime);   // a move to the current time
+}
+
+void UMeshReceiverSubsystem::Seek(float Time) { if (Client) dm_move_to(Client, Time); }
+
+void UMeshReceiverSubsystem::Step(int32 Delta)
+{
+    if (!Client || !Poller) return;
+    const TArray<double> T = Poller->GetTimes();
+    if (T.Num() == 0) return;
+    int32 I = 0;
+    while (I + 1 < T.Num() && T[I + 1] <= CurrentTime) ++I;   // greatest time <= the current one
+    dm_move_to(Client, T[FMath::Clamp(I + Delta, 0, T.Num() - 1)]);
+}
+
+void UMeshReceiverSubsystem::SetRate(float R)
+{
+    PlaybackRate = R;
+    if (Poller && Poller->bSweeping) Play();
+}
 
 TStatId UMeshReceiverSubsystem::GetStatId() const
 {
@@ -438,10 +586,9 @@ void UMeshReceiverSubsystem::Tick(float DeltaTime)
     while (Poller->Messages.Dequeue(Msg))
         UE_LOG(LogTemp, Log, TEXT("MeshReceiver: %s"), *Msg);
 
-    if (bPlayOnStart && !bStartedPlaying && Poller->bHaveState)
+    if (bPlayOnStart && !bStartedPlaying && Poller->bHaveRange)
     {
         bStartedPlaying = true;
-        SetRate(PlaybackRate);
         Play();
     }
 
@@ -461,15 +608,14 @@ void UMeshReceiverSubsystem::ApplyBatch(FDMBatch& B)
     // Removals.
     for (const FString& Key : B.Removed)
     {
-        int32 Slash;
-        if (!Key.FindChar(TEXT('/'), Slash)) continue;
-        const FString Type = Key.Left(Slash), Name = Key.Mid(Slash + 1);
+        FString Project, Type, Name;
+        SplitAddress(Key, Project, Type, Name);
         if (Type == TEXT("KeyData"))
         {
-            if (AStreamedMeshActor* A = LiveActors.FindRef(Name)) if (IsValid(A)) A->Destroy();
-            LiveActors.Remove(Name);
+            if (AStreamedMeshActor* A = LiveActors.FindRef(Key)) if (IsValid(A)) A->Destroy();
+            LiveActors.Remove(Key);
         }
-        else if (Type == TEXT("Visibility")) Visible.Remove(Name);
+        else if (Type == TEXT("Visibility")) Visible.Remove(Project + TEXT("/KeyData/") + Name);
     }
 
     // Domain, colormaps, visibility.

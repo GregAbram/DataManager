@@ -185,12 +185,11 @@ if not THUMBNAILS_PATH.exists():
 VISASSET_JSON = 'artifact.json'
 VISASSET_LIBRARY = config['VisAssets']['download_missing_from']
 
-# DataManager to publish the state (and its VisAssets) to; see dm_publisher.py
+# DataManager whose current state this server edits; see dm_publisher.py
 DATAMANAGER = {
     'enabled': config.getboolean('DataManager', 'enabled', fallback=False),
     'host': config.get('DataManager', 'host', fallback='127.0.0.1'),
     'port': config.getint('DataManager', 'port', fallback=9010),
-    'project': config.get('DataManager', 'project', fallback='default'),
 }
 
 WS_SEND_SCHEMA = config['Schemas']['notifier_send']
