@@ -1,7 +1,8 @@
 // ParaViewLink — ScalarFieldLit URP shader
 // Like ScalarField but uses URP's Lighting.hlsl for diffuse + specular.
 // Colormap drives albedo; normals affect shading normally.
-// Cull Off renders both front and back faces.
+// Cull Off renders both front and back faces; back faces are lit with the
+// normal flipped.
 
 Shader "ParaViewLink/ScalarFieldLit"
 {
@@ -81,16 +82,14 @@ Shader "ParaViewLink/ScalarFieldLit"
                 return OUT;
             }
 
-            half4 frag(Varyings IN) : SV_Target
+            half4 frag(Varyings IN, FRONT_FACE_TYPE facing : FRONT_FACE_SEMANTIC) : SV_Target
             {
                 half3 albedo = SAMPLE_TEXTURE2D(_Colormap, sampler_Colormap,
                                                 float2(IN.scalar, 0.5)).rgb;
 
-                // Two-sided: flip normal for back faces so lighting is correct.
-                float3 normalWS = normalize(IN.normalWS);
-                #if defined(VFACE)
-                normalWS *= IN.facing > 0 ? 1.0 : -1.0;
-                #endif
+                // Two-sided: a back face is lit with its normal flipped, so the
+                // inside of a surface shades like the outside.
+                float3 normalWS = normalize(IN.normalWS) * IS_FRONT_VFACE(facing, 1.0, -1.0);
 
                 InputData id = (InputData)0;
                 id.positionWS       = IN.positionWS;
@@ -128,11 +127,18 @@ Shader "ParaViewLink/ScalarFieldLit"
             #pragma fragment ShadowFrag
             #pragma multi_compile_instancing
 
+            #pragma multi_compile_vertex _ _CASTING_PUNCTUAL_LIGHT_SHADOW
+
             #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Core.hlsl"
+            #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Shadows.hlsl"
+
+            float3 _LightDirection;
+            float3 _LightPosition;
 
             struct Attributes
             {
                 float4 positionOS : POSITION;
+                float3 normalOS   : NORMAL;
                 UNITY_VERTEX_INPUT_INSTANCE_ID
             };
 
@@ -142,12 +148,22 @@ Shader "ParaViewLink/ScalarFieldLit"
                 UNITY_VERTEX_OUTPUT_STEREO
             };
 
+            // URP's shadow bias (depth and normal), so a surface doesn't shadow
+            // itself in streaks.
             Varyings ShadowVert(Attributes IN)
             {
                 Varyings OUT;
                 UNITY_SETUP_INSTANCE_ID(IN);
                 UNITY_INITIALIZE_VERTEX_OUTPUT_STEREO(OUT);
-                OUT.positionCS = TransformObjectToHClip(IN.positionOS.xyz);
+                float3 positionWS = TransformObjectToWorld(IN.positionOS.xyz);
+                float3 normalWS   = TransformObjectToWorldNormal(IN.normalOS);
+            #if _CASTING_PUNCTUAL_LIGHT_SHADOW
+                float3 lightDirectionWS = normalize(_LightPosition - positionWS);
+            #else
+                float3 lightDirectionWS = _LightDirection;
+            #endif
+                OUT.positionCS = ApplyShadowClamping(
+                    TransformWorldToHClip(ApplyShadowBias(positionWS, normalWS, lightDirectionWS)));
                 return OUT;
             }
 
