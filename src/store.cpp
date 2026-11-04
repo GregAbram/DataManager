@@ -223,9 +223,11 @@ void ProjectStore::load_index() {
                 u.data_rel = file + ".bin";
                 std::error_code ec;
                 u.data_size = fs::file_size(dir_ / u.data_rel, ec);
+                tl.erase(key);   // a key switched to untimed loses its timeline (5.8)
                 untimed[key] = u;
                 continue;
             }
+            untimed.erase(key);   // and one switched to timed, its untimed version
             e.t = j.value("t", 0.0);
             e.absent = j.value("absent", false);
             e.meta_rel = file + ".tstep";
@@ -564,10 +566,6 @@ bool ProjectStore::stage_item(const std::string& key, const std::string& meta, c
                               size_t n) {
     if (!in_batch_) throw StoreError("item outside a batch");
     if (!valid_key(key)) throw StoreError("invalid key: " + key);
-    {
-        std::shared_lock<std::shared_mutex> lk(mu_);
-        if (untimed_.count(key)) throw StoreError("key is untimed (use PUT): " + key);
-    }
     Hash128 h = item_hash(meta, data, n);
     // Later items for the same key in one batch replace earlier ones.
     for (auto it = staged_.begin(); it != staged_.end(); ++it)
@@ -654,6 +652,15 @@ size_t ProjectStore::commit_batch() {
     {
         std::unique_lock<std::shared_mutex> lk(mu_);
         for (auto& s : staged_) {
+            // An untimed key written in a batch becomes timed: its untimed
+            // version is dropped (5.8).
+            auto u = untimed_.find(s.key);
+            if (u != untimed_.end()) {
+                std::error_code ec;
+                fs::remove(dir_ / u->second.meta_rel, ec);
+                fs::remove(dir_ / u->second.data_rel, ec);
+                untimed_.erase(u);
+            }
             fs::path meta = dir_ / s.entry.meta_rel;
             fs::rename(s.meta_tmp, meta);
             fs::path bin = meta;
@@ -751,7 +758,6 @@ bool ProjectStore::put_untimed(const std::string& key, const std::string& meta, 
     Hash128 h = item_hash(meta, data, n);
     {
         std::shared_lock<std::shared_mutex> lk(mu_);
-        if (timelines_.count(key)) { *err = "key has timed entries: " + key; return false; }
         auto it = untimed_.find(key);
         if (it != untimed_.end() && it->second.hash == h) return true;   // unchanged
     }
@@ -767,6 +773,18 @@ bool ProjectStore::put_untimed(const std::string& key, const std::string& meta, 
     e.data_rel = key + ".u.bin";
     e.data_size = n;
     std::unique_lock<std::shared_mutex> lk(mu_);
+    // A key with timed entries becomes untimed: its timeline is dropped (5.8).
+    auto tl = timelines_.find(key);
+    if (tl != timelines_.end()) {
+        std::error_code ec;
+        for (auto& old : tl->second) {
+            fs::remove(dir_ / old.meta_rel, ec);
+            if (!old.data_rel.empty()) fs::remove(dir_ / old.data_rel, ec);
+        }
+        fs::remove(dir_ / fs::path(key + ".json"), ec);   // its overall header (7.4)
+        timelines_.erase(tl);
+        rebuild_times();
+    }
     fs::rename(meta_tmp, dir_ / e.meta_rel);
     fs::rename(data_tmp, dir_ / e.data_rel);
     untimed_[key] = e;

@@ -184,12 +184,6 @@ static void test_untimed() {
     CHECK(changed);
     CHECK(ps->put_untimed("State/abr", "{}", reinterpret_cast<const uint8_t*>(state.data()), state.size(), &changed, &err));
     CHECK(!changed);                                            // identical: no-op
-    CHECK(!ps->put_untimed("KeyData/a", "{}", d.data(), d.size(), &changed, &err));   // timed key
-    ps->begin_batch(6.0);
-    bool threw = false;
-    try { ps->stage_item("State/abr", "{}", d.data(), d.size()); } catch (const StoreError&) { threw = true; }
-    CHECK(threw);                                               // untimed key in a batch
-    ps->abort_batch();
 
     for (double t : {-1.0, 0.0, 5.0}) {                        // in every snapshot
         auto snap = ps->snapshot(t);
@@ -254,6 +248,52 @@ static const char* const kSecondProject = "Org/Second";
 
 // Hub-level states (SPEC.md 14.3): naming, the current state, DMLink's
 // project adding, deletion, and persistence.
+// A source switches a key between timed and untimed (SPEC.md 5.8): an untimed
+// write drops its timeline, a timed write drops its untimed version, the
+// latest kind wins after a reopen.
+static void test_switching() {
+    fs::path root = temp_dir("switching");
+    auto ps = ProjectStore::open(root, "Org/S", true);
+    CHECK(ps->try_lock_writer("test"));
+    Bytes d = {1, 2, 3}, e = {4, 5, 6, 7};
+    auto has = [](const std::vector<SnapshotItem>& snap, const char* key, Hash128* h = nullptr) {
+        auto it = std::find_if(snap.begin(), snap.end(), [&](const SnapshotItem& i) { return i.key == key; });
+        if (it != snap.end() && h) *h = it->entry.hash;
+        return it != snap.end();
+    };
+    for (double t : {2.0, 4.0}) {
+        ps->begin_batch(t);
+        ps->stage_item("KeyData/s", meta_for("v", 0, t), d.data(), d.size());
+        ps->stage_item("KeyData/other", meta_for("v", 0, t), d.data(), d.size());
+        ps->commit_batch();
+    }
+    CHECK(!has(ps->snapshot(1.0), "KeyData/s"));                // timed: not before its first entry
+
+    bool changed = false;
+    std::string err;
+    CHECK(ps->put_untimed("KeyData/s", "{}", e.data(), e.size(), &changed, &err) && changed);
+    Hash128 h, hu = item_hash("{}", e.data(), e.size());
+    for (double t : {1.0, 2.0, 9.0})                            // now at every time
+        CHECK(has(ps->snapshot(t), "KeyData/s", &h) && h == hu);
+    CHECK(ps->item_times("KeyData/s").empty());
+    CHECK(!fs::exists(root / "Org/S/KeyData/s-2.tstep") && !fs::exists(root / "Org/S/KeyData/s.json"));
+    CHECK(ps->times() == std::vector<double>({2.0, 4.0}));     // KeyData/other keeps them
+    {
+        auto re = ProjectStore::open(root, "Org/S", false);
+        CHECK(re->item_times("KeyData/s").empty() && has(re->snapshot(1.0), "KeyData/s"));
+    }
+
+    ps->begin_batch(3.0);                                       // back to timed
+    ps->stage_item("KeyData/s", meta_for("v", 0, 3), d.data(), d.size());
+    ps->commit_batch();
+    CHECK(!has(ps->snapshot(1.0), "KeyData/s") && has(ps->snapshot(3.0), "KeyData/s"));
+    CHECK(ps->item_times("KeyData/s") == std::vector<double>({3.0}));
+    CHECK(!fs::exists(root / "Org/S/KeyData/s.u.bin"));
+    ps->unlock_writer();
+    auto re = ProjectStore::open(root, "Org/S", false);
+    CHECK(!has(re->snapshot(1.0), "KeyData/s") && re->item_times("KeyData/s") == std::vector<double>({3.0}));
+}
+
 static void test_states() {
     fs::path root = temp_dir("states");
     {
@@ -1061,6 +1101,7 @@ int main(int argc, char** argv) {
     test_names();
     test_store();
     test_untimed();
+    test_switching();
     test_states();
     test_move_to();
     test_sweeps();

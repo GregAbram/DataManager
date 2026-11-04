@@ -474,6 +474,9 @@ class DMLinkManager:
         self._backlog = []         # [(time, batch)] not yet stored by the DataManager
         self._last = {}            # key -> (meta, data) last staged, for resend after reconnect
         self._sent = set()         # keys the DataManager currently holds from us
+        self._untimed = {}         # key -> (meta, data) to PUT; None means REMOVE_UNTIMED
+        self._last_untimed = {}    # key -> (meta, data) last PUT, for resend after reconnect
+        self._sent_untimed = set() # untimed keys the DataManager holds from us
         self._resend_all = False
         self._time = 0.0
         self._next_retry = 0.0
@@ -497,24 +500,45 @@ class DMLinkManager:
         self._next_retry = 0.0
         self._resend_all = True
         self._sent = set()
+        self._sent_untimed = set()
 
     def register_sender(self, sender):
         self._senders = [w for w in self._senders if w() is not None]
         self._senders.append(weakref.ref(sender))
 
     # -- staging --
-    def stage(self, key, meta, data, t=None):
-        self._staged[key] = (meta, data)
-        self._last[key] = (meta, data)
-        if t is not None:
-            self._time = float(t)
+    # A timed item is written at the time ParaView shows (in a batch). An
+    # untimed one has a single current version shown at every time (SPEC.md
+    # 5.8): it is written once, and again only when it changes. A key can
+    # switch between the two; the DataManager drops the other kind.
+    def stage(self, key, meta, data, t=None, untimed=False):
+        if untimed:
+            self._staged.pop(key, None)
+            self._last.pop(key, None)
+            self._untimed[key] = (meta, data)
+            self._last_untimed[key] = (meta, data)
+        else:
+            self._untimed.pop(key, None)
+            self._last_untimed.pop(key, None)
+            self._staged[key] = (meta, data)
+            self._last[key] = (meta, data)
+            if t is not None:
+                self._time = float(t)
         self.request_flush()
 
-    def stage_remove(self, key, t=None):
-        self._staged[key] = None
-        self._last.pop(key, None)
-        if t is not None:
-            self._time = float(t)
+    def stage_remove(self, key, t=None, untimed=False):
+        if untimed:
+            self._staged.pop(key, None)
+            self._last.pop(key, None)
+            self._untimed[key] = None
+            self._last_untimed.pop(key, None)
+        else:
+            self._untimed.pop(key, None)
+            self._last_untimed.pop(key, None)
+            self._staged[key] = None
+            self._last.pop(key, None)
+            if t is not None:
+                self._time = float(t)
         self.request_flush()
 
     def request_flush(self):
@@ -582,7 +606,7 @@ class DMLinkManager:
 
     def _removed_senders(self):
         live = self._live_keys()
-        return any(k.startswith('KeyData/') and k not in live for k in self._sent)
+        return any(k.startswith('KeyData/') and k not in live for k in self._sent | self._sent_untimed)
 
     def flush(self):
         """Closes the current batch and sends it, together with any batches
@@ -597,11 +621,17 @@ class DMLinkManager:
                 vis = 'Visibility/' + key[len('KeyData/'):]
                 self._staged[vis] = None
                 self._last.pop(vis, None)
+        for key in list(self._sent_untimed | set(self._last_untimed)):
+            if key.startswith('KeyData/') and key not in live:
+                vis = 'Visibility/' + key[len('KeyData/'):]
+                for k in (key, vis):
+                    self._untimed[k] = None
+                    self._last_untimed.pop(k, None)
         if self._staged:
             self._backlog.append((self._time, dict(self._staged)))
             self._staged.clear()
             self._trim_backlog()
-        if not self._backlog and not self._resend_all:
+        if not self._backlog and not self._resend_all and not self._untimed:
             return
         if not self._connect():
             return
@@ -613,8 +643,12 @@ class DMLinkManager:
             if self._resend_all:
                 # After a (re)connect: everything current, in case the
                 # DataManager lost it. Unchanged items are dropped there.
-                self._send_batch(self._time, dict(self._last))
+                if self._last:
+                    self._send_batch(self._time, dict(self._last))
+                for key, v in self._last_untimed.items():
+                    self._untimed.setdefault(key, v)
                 self._resend_all = False
+            self._send_untimed()
         except (OSError, DMError) as exc:
             print('DMLink: send failed (%s); will resend after reconnecting' % exc, flush=True)
             self._disconnect()
@@ -634,11 +668,34 @@ class DMLinkManager:
                 self._src.item(key, v[0], v[1])
         self._src.end()
         for k, v in batch.items():
+            self._sent_untimed.discard(k)
             if v is None:
                 self._sent.discard(k)
             else:
                 self._sent.add(k)
         _log('batch t=%g: %d item(s)' % (t, len(batch)))
+
+    def _send_untimed(self):
+        # After the batches: a key that became untimed loses its timeline.
+        def order(kv):
+            k, v = kv
+            return (0 if k.split('/', 1)[0] in ('Colormap', 'Visibility') else 1, len(v[1]) if v else 0)
+        items = sorted(self._untimed.items(), key=order)
+        for key, v in items:   # an OSError leaves the rest staged, for after reconnecting
+            try:
+                if v is None:
+                    self._src.remove_untimed(key)
+                    self._sent_untimed.discard(key)
+                else:
+                    self._src.put(key, v[0], v[1])
+                    self._sent_untimed.add(key)
+                    self._sent.discard(key)
+            except DMError as exc:   # refused: report, don't retry
+                print('DMLink: %s not stored: %s' % (key, exc), flush=True)
+            if self._untimed.get(key, 0) is v:
+                del self._untimed[key]
+        if items:
+            _log('untimed: %d item(s)' % len(items))
 
     def _trim_backlog(self):
         limit = float(os.environ.get('DMLINK_BACKLOG_MB', '1024')) * 1e6
@@ -682,11 +739,12 @@ class DMLinkManager:
 
     # -- colormaps --
     def watch_colormap(self, var_name, lut):
-        """Stages the colormap for var_name now and whenever the LUT changes."""
+        """Stages the colormap for var_name now and whenever the LUT changes.
+        Untimed: a ParaView color map applies at every time."""
         if not var_name or lut is None:
             return
         try:
-            self.stage('Colormap/' + var_name, {}, build_colormap(var_name, lut))
+            self.stage('Colormap/' + var_name, {}, build_colormap(var_name, lut), untimed=True)
         except Exception as exc:
             print('DMLink: colormap for %s: %s' % (var_name, exc), flush=True)
             return
@@ -701,7 +759,7 @@ class DMLinkManager:
 
         def on_lut_modified(obj, event, vn=var_name, l=lut):
             try:
-                self.stage('Colormap/' + vn, {}, build_colormap(vn, l))
+                self.stage('Colormap/' + vn, {}, build_colormap(vn, l), untimed=True)
             except Exception as exc:
                 print('DMLink: colormap for %s: %s' % (vn, exc), flush=True)
 
@@ -734,6 +792,49 @@ def flush():
 def _update_time(out_info):
     from vtkmodules.vtkCommonExecutionModel import vtkStreamingDemandDrivenPipeline as SDDP
     return out_info.Get(SDDP.UPDATE_TIME_STEP()) if out_info.Has(SDDP.UPDATE_TIME_STEP()) else 0.0
+
+
+def _upstream_ids(proxy):
+    """Global IDs of a proxy and every proxy feeding it (its inputs, theirs, ...)."""
+    ids, stack = set(), [proxy.SMProxy]
+    while stack:
+        p = stack.pop()
+        gid = p.GetGlobalIDAsString()
+        if gid in ids:
+            continue
+        ids.add(gid)
+        it = p.NewPropertyIterator()
+        it.Begin()
+        while not it.IsAtEnd():
+            prop = it.GetProperty()
+            if prop is not None and prop.IsA('vtkSMInputProperty'):
+                for i in range(prop.GetNumberOfProxies()):
+                    q = prop.GetProxy(i)
+                    if q is not None:
+                        stack.append(q)
+            it.Next()
+    return ids
+
+
+def _animated_upstream(algo):
+    """True if a track in ParaView's Animation View animates this filter or
+    anything feeding it, or a Python cue (which may change anything) exists.
+    None if that can't be told (no proxy for the filter)."""
+    import paraview.simple as pvs
+    _, proxy = _own_proxy(algo)
+    if proxy is None:
+        return None
+    ids = _upstream_ids(proxy)
+    for cue in pvs.GetAnimationScene().Cues:
+        if cue.SMProxy.GetXMLName() == 'PythonAnimationCue':
+            return True
+        try:
+            animated = cue.AnimatedProxy
+        except AttributeError:
+            continue
+        if animated is not None and animated.SMProxy.GetGlobalIDAsString() in ids:
+            return True
+    return False
 
 
 def _own_proxy(algo):
@@ -915,6 +1016,10 @@ if _HAVE_PARAVIEW:
             self._last_input = None
             self._display = None
             self._observer_done = False
+            self._time_mode = 0       # 0 Auto, 1 Timed, 2 Static
+            self._untimed = False     # how the item is being sent
+            self._visible = True
+            self._checking = False
             get_manager().register_sender(self)
 
         @smproperty.stringvector(name="ItemName", default_values="")
@@ -933,6 +1038,46 @@ if _HAVE_PARAVIEW:
         def SetComputeNormals(self, v):
             self._normals = bool(v)
             self.Modified()
+
+        @smproperty.intvector(name="TimeMode", label="Time", default_values=0)
+        @smdomain.xml('<EnumerationDomain name="enum">'
+                      '<Entry value="0" text="Auto"/><Entry value="1" text="Timed"/>'
+                      '<Entry value="2" text="Static"/></EnumerationDomain>'
+                      '<Documentation>Timed: the item is written at the time ParaView shows, '
+                      'and Unity shows it from that time until the next version. Static: '
+                      'the item has no time; it is sent once, again only when it changes, '
+                      'and is shown at every time. Auto: timed if the input has timesteps or '
+                      'is animated in the Animation View, otherwise static. A script that '
+                      'changes properties over time itself: choose Timed.</Documentation>')
+        def SetTimeMode(self, v):
+            self._time_mode = int(v)
+            self.Modified()
+
+        def _is_untimed(self, in_info):
+            """Whether the item goes untimed (SPEC.md 5.8), per TimeMode."""
+            if self._time_mode == 1:
+                return False
+            if self._time_mode == 2:
+                return True
+            from vtkmodules.vtkCommonExecutionModel import vtkStreamingDemandDrivenPipeline as SDDP
+            if in_info is not None and (in_info.Has(SDDP.TIME_STEPS()) or in_info.Has(SDDP.TIME_RANGE())):
+                return False
+            if self._checking:
+                return self._untimed
+            self._checking = True   # paraview.simple calls can re-enter RequestData
+            try:
+                animated = _animated_upstream(self)
+            except Exception as exc:
+                print('DMLink: cannot tell whether %s is animated (%s); sending it timed'
+                      % (self.item_name(), exc), flush=True)
+                animated = None
+            finally:
+                self._checking = False
+            return animated is False
+
+        def _stage_visibility(self):
+            get_manager().stage('Visibility/' + self.item_name(), {},
+                                struct.pack('<B', self._visible), untimed=self._untimed)
 
         def item_name(self):
             return self._name or self._auto_name or 'Item'
@@ -976,8 +1121,12 @@ if _HAVE_PARAVIEW:
             except Exception:
                 return '', None
 
-        def _send(self, data, t=None):
+        def _send(self, data, t=None, untimed=None):
             mgr = get_manager()
+            if untimed is not None and untimed != self._untimed:
+                self._untimed = untimed
+                if self._observer_done:
+                    self._stage_visibility()   # its Visibility goes the same way
             color, lut = self._color_by()
             try:
                 # Arrays not in the list (e.g. created during conversion) are sent.
@@ -988,11 +1137,12 @@ if _HAVE_PARAVIEW:
                 print('DMLink: cannot convert %s: %s' % (self.item_name(), exc), flush=True)
                 return
             if item is None:
-                mgr.stage_remove(self.item_key(), t)   # empty output: absent at this time
+                # Empty output: absent at this time (timed) or removed (untimed).
+                mgr.stage_remove(self.item_key(), t, untimed=self._untimed)
                 return
             if color:
                 mgr.watch_colormap(color, lut)
-            mgr.stage(self.item_key(), item[0], item[1], t)
+            mgr.stage(self.item_key(), item[0], item[1], t, untimed=self._untimed)
 
         def _ensure_display_observer(self):
             """Finds this filter's proxy and display once, to name the item
@@ -1018,17 +1168,16 @@ if _HAVE_PARAVIEW:
                 if display is None:
                     return
                 self._display = display
-                state = {'visible': bool(display.Visibility), 'color': self._color_by()[0]}
-                get_manager().stage('Visibility/' + self.item_name(), {},
-                                    struct.pack('<B', state['visible']))
+                state = {'color': self._color_by()[0]}
+                self._visible = bool(display.Visibility)
+                self._stage_visibility()
 
                 def on_display_modified(obj, event):
                     try:
-                        mgr = get_manager()
                         visible = bool(display.Visibility)
-                        if visible != state['visible']:
-                            state['visible'] = visible
-                            mgr.stage('Visibility/' + self.item_name(), {}, struct.pack('<B', visible))
+                        if visible != self._visible:
+                            self._visible = visible
+                            self._stage_visibility()
                         color = self._color_by()[0]
                         if color != state['color'] and self._last_input is not None:
                             # The pipeline cannot be re-run inside an observer; resend from cache.
@@ -1048,8 +1197,11 @@ if _HAVE_PARAVIEW:
             self._last_input = inp.NewInstance()
             self._last_input.ShallowCopy(inp)
             self._update_array_list(inp)
+            untimed = self._is_untimed(inInfo[0].GetInformationObject(0))
+            if not self._observer_done:
+                self._untimed = untimed   # so the first Visibility goes the same way
             self._ensure_display_observer()
-            self._send(inp, _update_time(outInfo.GetInformationObject(0)))
+            self._send(inp, _update_time(outInfo.GetInformationObject(0)), untimed)
             return 1
 
 

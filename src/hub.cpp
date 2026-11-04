@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <limits>
 #include <ctime>
 #include <fstream>
 #include <iostream>
@@ -262,15 +263,16 @@ void ClientSession::send_batch() {
     if (!c) return;
     uint64_t gen = c->generation();
     double t = c->time();
-    if (std::isnan(t)) {
-        // The state has no time yet: nothing to show until it does.
+    // A state with no time yet shows its untimed items alone (SPEC.md 5.8):
+    // the snapshot before every time. The batch's time is NaN.
+    auto snap = hub_.snapshot(items, std::isnan(t) ? -std::numeric_limits<double>::infinity() : t);
+    if (std::isnan(t) && snap.empty()) {
         std::lock_guard<std::mutex> lk(mu_);
         sent_clock_ = c.get();
         sent_generation_ = gen;
         sent_items_gen_ = items_gen;
         return;
     }
-    auto snap = hub_.snapshot(items, t);
 
     std::map<std::string, Hash128> manifest;
     for (auto& s : snap) manifest[s.addr] = s.entry.hash;
@@ -278,7 +280,8 @@ void ClientSession::send_batch() {
     std::vector<const ServeItem*> to_send;
     {
         std::lock_guard<std::mutex> lk(mu_);
-        if (manifest == held_ && t == last_time_) {
+        bool same_time = t == last_time_ || (std::isnan(t) && std::isnan(last_time_));
+        if (manifest == held_ && same_time) {
             // Nothing to show: count as delivered.
             sent_clock_ = c.get();
             sent_generation_ = acked_generation_ = gen;

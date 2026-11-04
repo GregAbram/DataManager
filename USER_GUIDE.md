@@ -191,6 +191,13 @@ build-win\dm.exe --store media\datasets
       drop-down in the toolbar or Properties panel. Its colors are sent with the data.
 3. To see it change over time, step through the animation. Each timestep is stored.
 
+   A DMLink Sender's **Time** setting says how its item goes over time. **Auto**
+   (the default) sends it timed if its input has timesteps or is animated in the
+   Animation View: each version is stored at the time ParaView shows. Otherwise it
+   sends it **Static**: once, again only when it changes, and shown at every time,
+   as for streamlines of a field that doesn't change. Choose **Timed** for a Python
+   script that changes properties itself as it steps the time.
+
 To check that it arrived:
 
 ```powershell

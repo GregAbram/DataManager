@@ -40,10 +40,15 @@ def start_dm():
 
 
 def read_item(project, name, t):
-    """(meta, points, cells, scalars{}, vectors{}) of KeyData/<name> at time t, or 'absent'."""
+    """(meta, points, cells, scalars{}, vectors{}) of KeyData/<name> at time t
+    (None: the untimed item), or 'absent'."""
     from DMLink import DMSource  # noqa: F401  (plugin module is importable after LoadPlugin)
-    base = os.path.join(STORE, project, 'KeyData', '%s-%s' % (name, ('%g' % t)))
-    meta = json.load(open(base + '.tstep'))
+    if t is None:
+        base = os.path.join(STORE, project, 'KeyData', name + '.u')
+        meta = json.load(open(base + '.json'))
+    else:
+        base = os.path.join(STORE, project, 'KeyData', '%s-%s' % (name, ('%g' % t)))
+        meta = json.load(open(base + '.tstep'))
     if meta.get('dm_absent'):
         return 'absent'
     raw = np.fromfile(base + '.bin', dtype='<f4')
@@ -77,6 +82,11 @@ def read_state(name):
     return json.load(open(path)) if os.path.exists(path) else None
 
 
+def untimed_writes(project, key):
+    log = os.path.join(STORE, project, '.dm', 'timeline.log')
+    return [j for j in (json.loads(l) for l in open(log)) if j.get('untimed') and j['key'] == key]
+
+
 def times(project):
     out = subprocess.run([DM, 'ls', '--store', STORE, project], capture_output=True, text=True).stdout
     return out
@@ -105,6 +115,8 @@ try:
     s_lin = DMLinkSender(Input=slc); s_lin.ItemName = 'isolines'
     mp = MaskPoints(Input=dom); mp.OnRatio = 50; mp.GenerateVertices = 1
     s_pts = DMLinkSender(Input=mp)
+    for snd in (s_con, s_lin, s_pts):
+        snd.Time = 'Timed'   # this script changes properties itself: Auto can't tell
     ColorBy(Show(s_con, view), ('POINTS', 'RTData'))
     Show(s_lin, view); Show(s_pts, view)
     for i in range(5):
@@ -133,8 +145,10 @@ try:
     check(m['meshTopology'] == 5 and cells_ok(m, cells), 'masked points stored as points')
     vis = glob.glob(os.path.join(STORE, 'T/main/Visibility/MaskPoints1-1.bin'))
     check(vis and open(vis[0], 'rb').read() == b'\x00', 'hiding recorded as Visibility 0')
-    check(len(glob.glob(os.path.join(STORE, 'T/main/Colormap/RTData-*.bin'))) == 2,
-          'colormap change recorded')
+    check(not glob.glob(os.path.join(STORE, 'T/main/Colormap/RTData-*.bin'))
+          and os.path.exists(os.path.join(STORE, 'T/main/Colormap/RTData.u.bin')),
+          'colormap stored untimed (a color map applies at every time)')
+    check(len(untimed_writes('T/main', 'Colormap/RTData')) == 2, 'colormap change recorded')
 
     # States (SPEC.md 14.3): DMLink made Institution-Project, current as the first.
     st = read_state('T-main')
@@ -162,19 +176,61 @@ try:
     for s in (s1, s2, s3):
         Show(s, view)
     Render(view)
-    t2 = scene.AnimationTime
-    m, _, _, sc, vec = read_item('T/main', 'selected', t2)
+    # Nothing here changes with time: Auto sends these untimed.
+    m, _, _, sc, vec = read_item('T/main', 'selected', None)
     check(list(sc) == ['Twice'] and 'Normals' in vec, 'array selection honoured')
-    m, _, _, sc, vec = read_item('T/main', 'celldata', t2)
+    m, _, _, sc, vec = read_item('T/main', 'celldata', None)
     check('RTData' in sc and 'Normals' in vec, 'cell data converted to point data, normals computed')
-    m, _, _, _, vec = read_item('T/main', 'multiblock', t2)
+    m, _, _, _, vec = read_item('T/main', 'multiblock', None)
     check(m['num_points'] == 3084 and 'Normals' in vec, 'multiblock merged (all blocks)')
+
+    # ---- 2b. Time: Auto, Static and Timed (SPEC.md 5.8)
+    def files(name, kind='KeyData'):
+        d = os.path.join(STORE, 'T/main', kind)
+        return (sorted(os.path.basename(f) for f in glob.glob(os.path.join(d, name + '-*.tstep'))),
+                os.path.exists(os.path.join(d, name + '.u.bin')))
+    sph = Sphere()
+    s5 = DMLinkSender(Input=sph); s5.ItemName = 'ball'
+    Show(s5, view); Render(view)
+    timed, untimed = files('ball')
+    check(untimed and not timed, 'Auto: an input that does not change with time goes untimed')
+    check(files('ball', 'Visibility') == ([], True), 'and so does its Visibility')
+    n = len(untimed_writes('T/main', 'KeyData/ball'))
+    scene.AnimationTime = 0.25; Render(view)
+    scene.AnimationTime = 0.75; Render(view)
+    check(len(untimed_writes('T/main', 'KeyData/ball')) == n, 'not sent again when only the time changes')
+    sph.Radius = 0.7; Render(view)
+    check(len(untimed_writes('T/main', 'KeyData/ball')) == n + 1, 'sent again when it changes')
+
+    track = GetAnimationTrack('Radius', proxy=sph)
+    k0, k1 = CompositeKeyFrame(), CompositeKeyFrame()
+    k0.KeyTime, k0.KeyValues, k1.KeyTime, k1.KeyValues = 0, [0.3], 1, [0.9]
+    track.KeyFrames = [k0, k1]
+    scene.AnimationTime = 0.5; Render(view)
+    timed, untimed = files('ball')
+    check(timed == ['ball-0.5.tstep'] and not untimed,
+          'Auto: animated in the Animation View, it goes timed and its untimed version is dropped')
+    check(files('ball', 'Visibility')[0] == ['ball-0.5.tstep'], 'and its Visibility too')
+    s5.Time = 'Static'; Render(view)
+    timed, untimed = files('ball')
+    check(untimed and not timed, 'Static overrides Auto, and drops its timeline')
+    Delete(track); del track
+    Delete(s5); del s5; Render(view)
+    check(files('ball') == ([], False) and files('ball', 'Visibility') == ([], False),
+          'deleting a static sender removes its item and Visibility')
+
+    tsrc = TimeSource()   # reports timesteps, as a time-varying reader does
+    s6 = DMLinkSender(Input=tsrc); s6.ItemName = 'stepped'
+    Show(s6, view); scene.AnimationTime = 0.5; Render(view)
+    timed, untimed = files('stepped')
+    check(timed and not untimed, 'Auto: an input with timesteps goes timed %s' % timed)
+    Delete(s6); del s6; Render(view)
 
     # ---- 3. DataManager down: nothing lost, ParaView does not hang
     dm.terminate(); dm.wait()
     c3 = Contour(Input=dom); c3.ContourBy = ['POINTS', 'RTData']; c3.Isosurfaces = [150]
     scene.AnimationTime = 0   # before Show: Show executes the pipeline at the current time
-    s4 = DMLinkSender(Input=c3); s4.ItemName = 'down'; Show(s4, view)
+    s4 = DMLinkSender(Input=c3); s4.ItemName = 'down'; s4.Time = 'Timed'; Show(s4, view)
     t0 = time.time(); Render(view); dt = time.time() - t0
     check(dt < 3, 'render with DataManager down returns quickly (%.2fs)' % dt)
     dm = start_dm()

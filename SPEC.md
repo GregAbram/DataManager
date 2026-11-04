@@ -77,9 +77,10 @@ times a, c, e while B has entries at b, d.
 **Untimed item.** An item with no timeline: it has one current version (the
 latest written wins, no history) and is part of every snapshot, whatever the
 time. Used for things that describe the whole project rather than a moment in
-it: the ABR state and the VisAssets it uses (section 6). A key is either timed
-or untimed, never both. Untimed items are written with `PUT` (5.8), not in
-source batches.
+it, such as colormaps and VisAssets (section 6), and for data that doesn't
+change with time, such as DMLink's static items. A key is either timed or
+untimed at any moment; the project's source can switch it (5.8). Untimed items
+are written with `PUT` (5.8), not in source batches.
 
 **Snapshot.** The set of `(key, version)` in effect at time *t*, over all items
 of a project, timed items at *t* plus every untimed item. A snapshot is
@@ -391,10 +392,19 @@ PUT_STORED      (type 17)   u64 request_id, u16 status, string reason (if status
 ```
 
 `status` 0 means stored (or unchanged: an identical version is a no-op);
-1 means refused, for example a key that already has timed entries, an invalid
-key, or a connection with no project. Like any other change, a stored write
-makes the DM send each client of the project a new batch at the current time,
-with the changed item.
+1 means refused, for example an invalid key, or a connection with no project.
+Like any other change, a stored write makes the DM send each client of the
+project a new batch at the current time, with the changed item.
+
+**Switching a key.** A `PUT` to a key with timed entries makes it untimed: its
+timeline is dropped. A timed write (in a batch) to an untimed key makes it
+timed: its untimed version is dropped. The timeline log keeps both kinds of
+line, and on replay the latest kind wins. So a source can change its mind, for
+example when a ParaView pipeline gains or loses time.
+
+**No time yet.** While a state has no time (14.9), a client is sent its untimed
+items alone, in a batch whose time is NaN, so a project whose items are all
+untimed is shown.
 
 ### 5.9 Message type summary
 
@@ -508,7 +518,9 @@ i32       num_samples
 f32[num_samples × 3]   RGB per sample, 0..1
 ```
 
-The key is `Colormap/<variable name>`.
+The key is `Colormap/<variable name>`. DMLink writes colormaps untimed: a
+ParaView color map applies at every time, and an untimed item colored by it
+needs it at every time.
 
 ### 6.4 `VisAsset` data
 
@@ -816,7 +828,8 @@ Reviewed and accepted 2026-10-13.
     is added (5.7).
 14. **Untimed items for state and VisAssets** (3, 5.8, 6.4): latest version
     wins, no history; written by any connection with `PUT`, without the
-    writer lock; a key is timed or untimed, never both. ABR state and
+    writer lock; a key is timed or untimed at any moment, and the project's
+    source can switch it (5.8). ABR state and
     VisAssets travel with the project, so recordings play anywhere.
     Section 14 plans to replace this for states and VisAssets.
 
@@ -1005,6 +1018,15 @@ an export copies `.states` and `.visassets` along with the projects.
 3. **Deleting and renaming states.** `DELETE_STATE` (type 49) deletes a state;
    the current state can't be deleted. abr_server offers it. There is no
    rename: Save As under the new name, then delete the old one.
+4. **Static items from ParaView.** A DMLink Sender has a Time setting: Auto,
+   Timed or Static. Static items are written untimed (5.8): sent once, again
+   only when they change, and shown at every time. ParaView doesn't rerun a
+   filter whose input doesn't change when the time changes, so as a timed item
+   it would exist only from the time it was first written. Auto makes an item
+   timed if its input has timesteps or something upstream is animated in
+   ParaView's Animation View (or a Python animation cue exists), and static
+   otherwise. A script that changes properties itself as it steps the time
+   sets Time to Timed.
 
 ### 14.10 Implementation notes
 
