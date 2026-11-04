@@ -22,6 +22,14 @@ public class ExampleView : MonoBehaviour
     // The user entered an address, while running.
     public event Action<string, int> AddressEntered;
 
+    // A renderer with time sets these. The time bar (Play/Pause and a slider
+    // over the timesteps) shows once there are two or more timesteps.
+    public Func<double[]> Timesteps;     // sorted
+    public Func<double> CurrentTime;     // time shown, NaN if none
+    public Func<bool> Playing;
+    public Action<double> MoveTo;
+    public Action<bool> SetPlaying;
+
     private static bool IsQuest => Application.platform == RuntimePlatform.Android;
 
     private Camera view;
@@ -30,6 +38,8 @@ public class ExampleView : MonoBehaviour
     private Vector2 lastPointer;
     private float lastPinch;
     private string address;
+    private int sliderIndex;
+    private float heldUntil;   // the slider shows the user's choice until then
 
     // The saved address, "" for discovery. Read this before the renderer starts.
     public static string SavedHost => Split(PlayerPrefs.GetString(AddressKey, "")).host;
@@ -165,7 +175,7 @@ public class ExampleView : MonoBehaviour
         }
         var scale = Mathf.Max(1f, Screen.dpi / 160f);
         GUI.matrix = Matrix4x4.Scale(Vector3.one * scale);
-        GUILayout.BeginArea(new Rect(10, 40, Screen.width / scale - 20, 80));
+        GUILayout.BeginArea(new Rect(10, 40, Screen.width / scale - 20, 120));
         GUILayout.Label(Status?.Invoke() ?? "");
         GUILayout.BeginHorizontal();
         GUILayout.Label("DataManager", GUILayout.ExpandWidth(false));
@@ -178,6 +188,55 @@ public class ExampleView : MonoBehaviour
             AddressEntered?.Invoke(host, port);
         }
         GUILayout.EndHorizontal();
+        TimeBar();
         GUILayout.EndArea();
+    }
+
+    // Play/Pause, and a slider that moves every app following the state to a
+    // timestep. While the user drags, the slider shows their choice rather
+    // than the time shown, which catches up a moment later.
+    private void TimeBar()
+    {
+        var times = Timesteps?.Invoke();
+        if (times == null || times.Length < 2 || MoveTo == null)
+        {
+            return;
+        }
+        if (GUIUtility.hotControl != 0)
+        {
+            heldUntil = Time.unscaledTime + 0.5f;
+        }
+        if (Time.unscaledTime > heldUntil)
+        {
+            sliderIndex = IndexOf(times, CurrentTime?.Invoke() ?? double.NaN);
+        }
+        sliderIndex = Mathf.Clamp(sliderIndex, 0, times.Length - 1);
+
+        GUILayout.BeginHorizontal();
+        var playing = Playing?.Invoke() ?? false;
+        if (SetPlaying != null && GUILayout.Button(playing ? "Pause" : "Play", GUILayout.Width(60)))
+        {
+            SetPlaying(!playing);
+        }
+        var chosen = Mathf.RoundToInt(GUILayout.HorizontalSlider(sliderIndex, 0, times.Length - 1));
+        if (chosen != sliderIndex)
+        {
+            sliderIndex = chosen;
+            heldUntil = Time.unscaledTime + 0.5f;
+            MoveTo(times[chosen]);
+        }
+        GUILayout.Label($"t = {times[sliderIndex]:G4}", GUILayout.Width(100));
+        GUILayout.EndHorizontal();
+    }
+
+    // The last timestep at or before t (0 if none).
+    private static int IndexOf(double[] times, double t)
+    {
+        if (double.IsNaN(t))
+        {
+            return 0;
+        }
+        var i = Array.BinarySearch(times, t);
+        return i >= 0 ? i : Math.Max(0, ~i - 1);
     }
 }

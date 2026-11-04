@@ -16,5 +16,16 @@ public class PVLinkExample : MonoBehaviour
         var view = FindAnyObjectByType<ExampleView>();
         view.Status = () => receiver.IsConnected ? "Connected" : "Looking for a DataManager";
         view.AddressEntered += receiver.ConnectToDataManager;
+
+        // The time bar: Play sweeps every app following the state through its timesteps.
+        view.Timesteps = () => receiver.Timesteps;
+        view.CurrentTime = () => receiver.CurrentTime;
+        view.Playing = () => receiver.Time.Sweeping;
+        view.MoveTo = receiver.MoveTo;
+        view.SetPlaying = play =>
+        {
+            if (play) receiver.Play();
+            else receiver.Pause();
+        };
     }
 }

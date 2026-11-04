@@ -23,5 +23,17 @@ public class ABRExample : MonoBehaviour
             fitToBounds = true,
             followLive = true,
         });
+
+        // The time bar: Play sweeps every app following the state through its timesteps.
+        // The data source is read each time, since a new address replaces it.
+        view.Timesteps = () => engine.DataSource?.Timesteps;
+        view.CurrentTime = () => engine.DataSource?.CurrentTime ?? double.NaN;
+        view.Playing = () => engine.DataSource?.Client?.Time.Sweeping ?? false;
+        view.MoveTo = t => engine.DataSource?.Client?.MoveTo(t);
+        view.SetPlaying = play =>
+        {
+            if (play) engine.DataSource?.Play();
+            else engine.DataSource?.Pause();
+        };
     }
 }

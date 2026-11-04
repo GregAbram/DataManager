@@ -55,6 +55,9 @@ namespace IVLab.ABREngine
         public double MinTime { get; private set; } = double.NaN;
         public double MaxTime { get; private set; } = double.NaN;
 
+        /// <summary>Times of the data the state uses, sorted (empty until known).</summary>
+        public double[] Timesteps { get; private set; } = new double[0];
+
         /// <summary>The DataManager state followed, and its `data` list.</summary>
         public DMState State => Client?.State;
 
@@ -137,6 +140,7 @@ namespace IVLab.ABREngine
                 if (r.RequestId != _rangeRequest) return;
                 MinTime = r.Times.Length > 0 ? r.Min : double.NaN;
                 MaxTime = r.Times.Length > 0 ? r.Max : double.NaN;
+                Timesteps = r.Times;
             };
             c.DataNotice += t =>
             {
@@ -296,6 +300,19 @@ namespace IVLab.ABREngine
             _appliedState = s;
             ABREngine.Instance.LoadState<TextStateFileLoader>(s);
         }
+
+        /// <summary>
+        /// Sweeps every client of the state through its timesteps, looping,
+        /// at `perSecond` timesteps a second.
+        /// </summary>
+        public void Play(double perSecond = 5)
+        {
+            if (Client == null || Timesteps.Length < 2) return;
+            Client.Sweep(Timesteps[0], Timesteps[Timesteps.Length - 1], Timesteps.Length - 1, perSecond, DMSweepMode.Loop);
+        }
+
+        /// <summary>Stops a sweep where it is.</summary>
+        public void Pause() => Client?.Pause();
 
         private void RequestTimeRange() => _rangeRequest = Client.GetTimeRange(
             _items.Where(i => i.Contains("/KeyData/")));
