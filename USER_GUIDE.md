@@ -242,7 +242,8 @@ ABR shows nothing until its state has ABR styling. You add it in the browser wit
 
 ### Start `abr_server`
 
-1. Edit the `[DataManager]` section of `abr_server\abr_server.cfg`:
+1. `abr_server\abr_server.cfg` is already set to use the DataManager on this
+   computer from inside Docker:
 
    ```ini
    [DataManager]
@@ -250,6 +251,8 @@ ABR shows nothing until its state has ABR styling. You add it in the browser wit
    host = host.docker.internal
    port = 9010
    ```
+
+   Change `host` if the DataManager runs on another computer.
 
 2. Start Docker Desktop, then run:
 
