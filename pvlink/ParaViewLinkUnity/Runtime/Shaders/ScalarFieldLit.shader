@@ -1,5 +1,5 @@
 // ParaViewLink — ScalarFieldLit URP shader
-// Like ScalarField but uses URP's Lighting.hlsl for diffuse + specular.
+// Like ScalarField but lit (URP Blinn-Phong: diffuse, specular, ambient).
 // Colormap drives albedo; normals affect shading normally.
 // Cull Off renders both front and back faces; back faces are lit with the
 // normal flipped.
@@ -40,6 +40,11 @@ Shader "ParaViewLink/ScalarFieldLit"
             #pragma multi_compile _ _MAIN_LIGHT_SHADOWS _MAIN_LIGHT_SHADOWS_CASCADE
             #pragma multi_compile _ _ADDITIONAL_LIGHTS
             #pragma multi_compile _ _SHADOWS_SOFT
+
+            // Blinn-Phong (diffuse, a specular highlight, ambient), as ParaView
+            // lights surfaces. URP's PBR lighting adds a Fresnel reflection of
+            // the environment that washes silhouettes out to the sky's color.
+            #define _SPECULAR_COLOR
 
             #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Core.hlsl"
             #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Lighting.hlsl"
@@ -100,11 +105,12 @@ Shader "ParaViewLink/ScalarFieldLit"
 
                 SurfaceData sd = (SurfaceData)0;
                 sd.albedo      = albedo;
+                sd.specular    = half3(0.3, 0.3, 0.3);
                 sd.smoothness  = _Smoothness;
                 sd.occlusion   = 1.0;
                 sd.alpha       = 1.0;
 
-                return UniversalFragmentPBR(id, sd);
+                return UniversalFragmentBlinnPhong(id, sd);
             }
             ENDHLSL
         }
