@@ -10,6 +10,7 @@ Shader "ParaViewLink/ScalarFieldLit"
     {
         _Colormap  ("Colormap",  2D)    = "white" {}
         _Smoothness("Smoothness", Range(0,1)) = 0.3
+        _Specular  ("Specular",   Range(0,1)) = 0.12
     }
 
     SubShader
@@ -55,6 +56,7 @@ Shader "ParaViewLink/ScalarFieldLit"
             CBUFFER_START(UnityPerMaterial)
             float4 _Colormap_ST;
             float  _Smoothness;
+            float  _Specular;
             CBUFFER_END
 
             struct Attributes
@@ -105,7 +107,7 @@ Shader "ParaViewLink/ScalarFieldLit"
 
                 SurfaceData sd = (SurfaceData)0;
                 sd.albedo      = albedo;
-                sd.specular    = half3(0.3, 0.3, 0.3);
+                sd.specular    = _Specular.xxx;   // highlight strength; smoothness sets its size
                 sd.smoothness  = _Smoothness;
                 sd.occlusion   = 1.0;
                 sd.alpha       = 1.0;
