@@ -712,18 +712,22 @@ class DMLinkManager:
     def _ensure_render_observer(self):
         """Installs a view EndEvent observer that flushes once per render.
         Returns False when there is no view (pvbatch, scripts): then every
-        stage flushes immediately."""
-        if self._observer_view is not None:
-            return True
+        stage flushes immediately. The view can go away (closed, Edit > Reset
+        Session, a state file loaded) while this manager lives on: then the
+        observer goes on the current view."""
         try:
             import paraview.simple as pvs
+            views = pvs.GetViews()
+            if self._observer_view is not None:
+                if any(v.SMProxy is self._observer_view for v in views):
+                    return True
+                self._observer_view = None   # its view is gone: it will never render again
             view = pvs.GetActiveView()
             if view is None:
-                views = pvs.GetViews()
                 view = views[0] if views else None
             if view is None:
                 return False
-            self._observer_view = view
+            self._observer_view = view.SMProxy
 
             def on_render_end(caller, event):
                 # Also catches senders deleted or renamed since the last

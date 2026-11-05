@@ -239,6 +239,14 @@ try:
     stored = sorted(os.path.basename(f) for f in glob.glob(os.path.join(STORE, 'T/main/KeyData/down-*.tstep')))
     check(stored == ['down-0.5.tstep', 'down-0.tstep'],
           'batches queued while down are stored at their own times %s' % stored)
+
+    # ---- 4. The view DMLink flushes on goes away (closed, Reset Session, state loaded)
+    Delete(view); del view
+    view = CreateView('RenderView'); SetActiveView(view)
+    s7 = DMLinkSender(Input=Sphere()); s7.ItemName = 'newview'
+    Show(s7, view); Render(view)
+    check(os.path.exists(os.path.join(STORE, 'T/main/KeyData/newview.u.bin')),
+          'still sends after its view is replaced')
 finally:
     dm.terminate()
     shutil.rmtree(STORE, ignore_errors=True)
