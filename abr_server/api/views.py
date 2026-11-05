@@ -176,14 +176,20 @@ def list_datasets(request):
                 keydata_dict = {}
             for keydata_file in os.listdir(dataset_disk_path):
                 keydata_path = dataset_disk_path.joinpath(keydata_file)
-                keydata_name = keydata_path.stem
+                # The header of timed key data is <name>.json; of untimed
+                # key data (shown at every time), <name>.u.json.
+                if keydata_file.endswith('.u.json'):
+                    keydata_name = keydata_file[:-len('.u.json')]
+                elif fnmatch.fnmatch(keydata_file, '*.json'):
+                    keydata_name = keydata_path.stem
+                else:
+                    continue
                 # Only add keydata that aren't already there
                 if keydata_name in keydata_dict:
                     continue
                 # Retrieve the metadata and put it in the DATA_CACHE
-                if fnmatch.fnmatch(keydata_file, '*.json'):
-                    with open(keydata_path) as json_header:
-                        keydata_dict[keydata_name] = json.load(json_header)
+                with open(keydata_path) as json_header:
+                    keydata_dict[keydata_name] = json.load(json_header)
             org_data[dataset] = keydata_dict
         DATA_CACHE[org] = org_data
     return JsonResponse(DATA_CACHE)
@@ -279,6 +285,8 @@ def histogram_timesteps(keydata_path, variable_label, common_bins):
 
 def get_histogram(request, org_name, dataset_name, key_data_name, variable_label, bins=540):
     metadata_path = os.path.join(settings.MEDIA_ROOT, 'datasets', org_name, dataset_name, 'KeyData', key_data_name + '.json')
+    if not os.path.exists(metadata_path):
+        metadata_path = metadata_path[:-len('.json')] + '.u.json'   # untimed: <name>.u.json, .u.bin
 
 
     # Load in the key data
@@ -292,7 +300,7 @@ def get_histogram(request, org_name, dataset_name, key_data_name, variable_label
 
         common_bins = np.linspace(metadata['scalarMins'][variable_index], metadata['scalarMaxes'][variable_index], bins)
 
-        binfile_path = os.path.join(settings.MEDIA_ROOT, 'datasets', org_name, dataset_name, 'KeyData', key_data_name + '.bin')
+        binfile_path = metadata_path[:-len('.json')] + '.bin'
 
         if os.path.exists(binfile_path):
             logger.info("binfile_path " + binfile_path + " exists")
