@@ -21,7 +21,7 @@ Shader "ABR/InstancedGlyphs"
         Tags
         {
             "RenderType"     = "Opaque"
-            "RenderPipeline" = "UniversalRenderPipeline"
+            "RenderPipeline" = "UniversalPipeline"
             "Queue"          = "Geometry"
         }
         LOD 200

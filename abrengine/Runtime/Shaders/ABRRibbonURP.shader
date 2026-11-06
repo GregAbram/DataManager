@@ -27,7 +27,7 @@ Shader "ABR/Ribbon"
         Tags
         {
             "RenderType"     = "TransparentCutout"
-            "RenderPipeline" = "UniversalRenderPipeline"
+            "RenderPipeline" = "UniversalPipeline"
             "Queue"          = "AlphaTest"
         }
         LOD 200
