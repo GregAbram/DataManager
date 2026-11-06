@@ -9,6 +9,11 @@ option(DM_BUILD_SHARED "Build the core as a shared library (off for iOS)" ON)
 option(DM_BUILD_TOOLS  "Build the dm executable and test tools" ON)
 option(DM_BUILD_TESTS  "Build unit tests" ON)
 
+# Android 15+ devices may use 16 KB pages; NDKs before r28 link for 4 KB.
+if(ANDROID)
+  add_link_options(-Wl,-z,max-page-size=16384)
+endif()
+
 if(CMAKE_SYSTEM_NAME STREQUAL "iOS")
   set(DM_BUILD_SHARED OFF)
   set(DM_BUILD_TOOLS OFF)
