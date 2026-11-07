@@ -675,6 +675,12 @@ namespace IVLab.ABREngine
                     GameObject loadedObjGameObject = GameObject.Instantiate(prefab);
                     loadedObjGameObject.transform.SetParent(ABREngine.Instance.transform);
                     var loadedMesh = loadedObjGameObject.GetComponentInChildren<MeshFilter>().mesh;
+                    // The glyph shader lights with a normal map, which needs tangents; OBJ files
+                    // have none. Without them some GPUs (Quest) read zeros and shade in patches.
+                    if (loadedMesh.tangents.Length == 0)
+                    {
+                        loadedMesh.RecalculateTangents();
+                    }
                     GameObject.Destroy(loadedObjGameObject);
                     try
                     {

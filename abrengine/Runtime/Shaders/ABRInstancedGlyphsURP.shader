@@ -134,7 +134,7 @@ Shader "ABR/InstancedGlyphs"
                 // Use vertex normals (bypasses normal map TBN for robustness)
                 // Sample and unpack normal map, transform to world space via TBN
                 float4 normalSample = SAMPLE_TEXTURE2D(_Normal, sampler_Normal, IN.uv);
-                float3 normalTS     = UnpackNormal(normalSample);
+                float3 normalTS     = ABRUnpackNormal(normalSample);
                 float3x3 TBN = float3x3(
                     normalize(IN.tangentWS),
                     normalize(IN.bitangentWS),
@@ -160,16 +160,20 @@ Shader "ABR/InstancedGlyphs"
                     normalWS
                 );
 
-                // Manual Blinn-Phong lighting (avoids UniversalFragmentPBR issues in URP 17)
+                // Manual Blinn-Phong lighting (avoids UniversalFragmentPBR issues in URP 17).
+                // In float: mobile GPUs run half as 16 bits, and pow(NdotH, up to 2048) then
+                // turns the highlight into hard-edged bands.
                 half3 ambient = inputData.bakedGI;
 
                 Light mainLight = GetMainLight(inputData.shadowCoord);
-                half NdotL = saturate(dot(normalWS, mainLight.direction));
+                float NdotL = saturate(dot(normalWS, mainLight.direction));
                 half3 diffuse = mainLight.color * mainLight.shadowAttenuation * NdotL;
 
-                half3 halfDir = normalize(mainLight.direction + inputData.viewDirectionWS);
-                half NdotH    = saturate(dot(normalWS, halfDir));
-                half specPow  = exp2(_Glossiness * 10.0 + 1.0);
+                float3 lightDirWS = normalize(_MainLightPosition.xyz);   // Light.direction is half
+                float3 viewDirWS  = GetWorldSpaceNormalizeViewDir(IN.positionWS);
+                float3 halfDir = normalize(lightDirWS + viewDirWS);
+                float NdotH   = saturate(dot(normalWS, halfDir));
+                float specPow = exp2(_Glossiness * 10.0 + 1.0);
                 half3 specular = mainLight.color * mainLight.shadowAttenuation * pow(NdotH, specPow) * _Glossiness;
 
                 half3 additionalDiffuse = half3(0, 0, 0);
@@ -177,7 +181,7 @@ Shader "ABR/InstancedGlyphs"
                 for (uint i = 0u; i < pixelLightCount; i++)
                 {
                     Light light = GetAdditionalLight(i, inputData.positionWS);
-                    half NdotL_add = saturate(dot(normalWS, light.direction));
+                    float NdotL_add = saturate(dot(normalWS, light.direction));
                     additionalDiffuse += light.color * light.distanceAttenuation * light.shadowAttenuation * NdotL_add;
                 }
 

@@ -48,6 +48,17 @@ void setup()
 #endif
 }
 
+// Glyph normal maps are PNGs loaded at runtime, not imported as normal maps, so
+// decode them the same way everywhere: x and y from red and green, z rebuilt.
+// UnpackNormal does that on desktop but uses blue as z on mobile.
+float3 ABRUnpackNormal(float4 packed)
+{
+    float3 n;
+    n.xy = packed.rg * 2.0 - 1.0;
+    n.z  = sqrt(saturate(1.0 - dot(n.xy, n.xy)));
+    return n;
+}
+
 float IsNaN_float(float In)
 {
     return (In < 0.0 || In > 0.0 || In == 0.0) ? 0 : 1;
