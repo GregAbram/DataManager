@@ -36,7 +36,8 @@ In the Editor and on iOS, a time bar under the address box appears once the data
 has two or more timesteps. **Play** steps every app following the state through
 them, looping, and **Pause** stops where it is; the slider moves every app to a
 timestep. The time is the DataManager's, so a slider in one app moves the
-others too. Quest has no time bar yet.
+others too. On Quest, the right thumbstick steps through the timesteps: right
+for the next, left for the previous; holding it repeats.
 
 ## Test
 

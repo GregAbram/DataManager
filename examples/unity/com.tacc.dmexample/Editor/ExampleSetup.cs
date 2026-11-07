@@ -127,6 +127,12 @@ public static class ExampleSetup
             throw new Exception("OpenXR's Meta Quest feature was not found");
         }
         quest.enabled = true;
+        // The controllers: Quest 2 (Touch), Quest 3 (Touch Plus) and Touch Pro.
+        string[] controllers = { "OculusTouchControllerProfile", "MetaQuestTouchPlusControllerProfile", "MetaQuestTouchProControllerProfile" };
+        foreach (var feature in features.Where(f => controllers.Contains(f.GetType().Name)))
+        {
+            feature.enabled = true;
+        }
         EditorUtility.SetDirty(perTarget);
         AssetDatabase.SaveAssets();
     }

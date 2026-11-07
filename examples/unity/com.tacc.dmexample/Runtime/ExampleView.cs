@@ -7,7 +7,9 @@ using UnityEngine.InputSystem.XR;
 //   Editor and iOS: a plain camera. Drag turns the data; scroll or pinch zooms.
 //     An address box names the DataManager; left empty, it is found by discovery.
 //   Quest: the camera follows the headset, and the data is placed in front of
-//     you when the app starts. The DataManager is found by discovery.
+//     you when the app starts. The DataManager is found by discovery. The right
+//     thumbstick steps through time: right for the next timestep, left for the
+//     previous.
 public class ExampleView : MonoBehaviour
 {
     private const string AddressKey = "dm_address";
@@ -40,6 +42,9 @@ public class ExampleView : MonoBehaviour
     private string address;
     private int sliderIndex;
     private float heldUntil;   // the slider shows the user's choice until then
+    private InputAction stick;  // Quest: the right thumbstick steps through time
+    private int stickDirection;
+    private float stickRepeatAt;
 
     // The saved address, "" for discovery. Read this before the renderer starts.
     public static string SavedHost => Split(PlayerPrefs.GetString(AddressKey, "")).host;
@@ -68,7 +73,16 @@ public class ExampleView : MonoBehaviour
             pose.rotationInput = new InputActionProperty(new InputAction(
                 binding: "<XRHMD>/centerEyeRotation", expectedControlType: "Quaternion"));
             pose.ignoreTrackingState = true;
+
+            stick = new InputAction(binding: "<XRController>{RightHand}/{Primary2DAxis}",
+                expectedControlType: "Vector2");
+            stick.Enable();
         }
+    }
+
+    private void OnDestroy()
+    {
+        stick?.Dispose();
     }
 
     private void Update()
@@ -76,6 +90,7 @@ public class ExampleView : MonoBehaviour
         if (IsQuest)
         {
             PlaceInFrontOnce();
+            StepWithStick();
         }
         else
         {
@@ -95,6 +110,55 @@ public class ExampleView : MonoBehaviour
         var forward = Vector3.ProjectOnPlane(head.forward, Vector3.up).normalized;
         Content.position = head.position + forward * QuestDistance;
         placed = true;
+    }
+
+    // Right thumbstick: right steps to the next timestep, left to the previous.
+    // A flick moves one step; holding repeats. Stepping stops Play.
+    private void StepWithStick()
+    {
+        var x = stick?.ReadValue<Vector2>().x ?? 0f;
+        var direction = x > 0.6f ? 1 : x < -0.6f ? -1 : 0;
+        if (direction == 0)
+        {
+            if (Mathf.Abs(x) < 0.3f)
+            {
+                stickDirection = 0;
+            }
+            return;
+        }
+        var now = Time.unscaledTime;
+        if (direction == stickDirection && now < stickRepeatAt)
+        {
+            return;
+        }
+        stickRepeatAt = now + (direction == stickDirection ? 0.15f : 0.4f);
+        stickDirection = direction;
+        Step(direction);
+    }
+
+    // Moves every app following the state one timestep forward or back.
+    private void Step(int direction)
+    {
+        var times = Timesteps?.Invoke();
+        if (times == null || times.Length < 2 || MoveTo == null)
+        {
+            return;
+        }
+        if (Playing?.Invoke() ?? false)
+        {
+            SetPlaying?.Invoke(false);
+        }
+        if (Time.unscaledTime > heldUntil)
+        {
+            sliderIndex = IndexOf(times, CurrentTime?.Invoke() ?? double.NaN);
+        }
+        var next = Mathf.Clamp(sliderIndex + direction, 0, times.Length - 1);
+        if (next != sliderIndex)
+        {
+            sliderIndex = next;
+            heldUntil = Time.unscaledTime + 0.5f;
+            MoveTo(times[next]);
+        }
     }
 
     private void Turn()
