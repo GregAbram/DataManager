@@ -252,7 +252,6 @@ namespace IVLab.ABREngine
 
         public void Setup(string _abr_root = null)
         {
-            Debug.Log("XX App dataPath: " +  Application.dataPath);
 
             // Check for a backed up schema
             string backupSchemaDir = Path.Combine(Application.streamingAssetsPath, "schemas");
@@ -379,16 +378,12 @@ namespace IVLab.ABREngine
 
             if (string.IsNullOrEmpty(abr_root))
             {
-                Debug.Log("trying env var");
                 abr_root = Environment.GetEnvironmentVariable("ABR_ROOT");
             }
 
             if (string.IsNullOrEmpty(abr_root))
             {
-                Debug.Log("nope... " + Application.dataPath);
                 abr_root = Application.dataPath;
-                Debug.Log("platform: " + Application.platform);
-                Debug.Log("Grok " + RuntimePlatform.WindowsPlayer + " and " + RuntimePlatform.OSXPlayer) ;
                 if (Application.platform == RuntimePlatform.OSXPlayer) 
                 {
                     abr_root = abr_root + "/../../";
@@ -400,7 +395,6 @@ namespace IVLab.ABREngine
                 //abr_root = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
             }
 
-            Debug.Log("ABR_ROOT: " + abr_root);
 
             string cfgFile = Path.Combine(abr_root, "abr.json");
             
@@ -449,7 +443,6 @@ namespace IVLab.ABREngine
             catch (Exception e)
             {
                 _ = e;
-                Debug.Log("No external config file");
             }
 
         }

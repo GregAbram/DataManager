@@ -403,7 +403,6 @@ namespace IVLab.ABREngine
  
         public override void UpdateStyling(EncodedGameObject currentGameObject)
         {
-            Debug.Log($"UpdateStyling called frame {Time.frameCount}");
 
             // Default to using every transform in the data (re-populate and discard old transforms)
             var SSrenderData = RenderInfo as SimpleGlyphRenderInfo;
@@ -426,8 +425,6 @@ namespace IVLab.ABREngine
                 if (imr == null)
                     continue;                
                     
-                Debug.Log($"showOutline={showOutline?.Value} ImpressionMaterials.Length={ImpressionMaterials.Length}");
-                Debug.Log($"imr.instanceMaterial={imr.instanceMaterial?.name} imr.outlineMaterial={imr.outlineMaterial?.name}");
 
                 imr.instanceLocalTransforms = SSrenderData.transforms;
                 imr.renderInfo = SSrenderData.scalars;               
@@ -532,9 +529,6 @@ namespace IVLab.ABREngine
                     }
                 }
 
-Debug.Log($"renderInfo[0]: {glyphRenderInfo[0]}");
-Debug.Log($"colorVariableMin={colorVariableMin} colorVariableMax={colorVariableMax}");
-Debug.Log($"colormap null={colormap==null} gradient null={colormap?.GetColorGradient()==null}");
 
                 // Apply and pack scalar variables
                 // INDEX 0: Color

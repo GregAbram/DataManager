@@ -44,8 +44,6 @@ public class SurfaceDatasetAccessor : DatasetAccessor
     {
         SimpleSurfaceDataImpression surfaceImpression = impression as SimpleSurfaceDataImpression;
         SimpleSurfaceRenderInfo renderInfo = surfaceImpression.RenderInfo as SimpleSurfaceRenderInfo;
-        Debug.Log(renderInfo);
-        Debug.Log(impression);
 
         string colorArrayName = surfaceImpression.colorVariable.Path.Split('/').Last();
 
@@ -88,7 +86,6 @@ public class SurfaceDatasetAccessor : DatasetAccessor
         r = data.array[ir];
 
         value = barycentric_weights[0] * p + barycentric_weights[1] * q + barycentric_weights[2] * r;
-        Debug.Log(p + " " + q + " " + r + " = " + value);
 
         return true;
     }

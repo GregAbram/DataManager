@@ -82,6 +82,9 @@ public static class ExampleSetup
     private static void Build(BuildTarget target, string path)
     {
         Directory.CreateDirectory(Path.GetDirectoryName(path));
+        // A stack trace with every plain log message is slow on a device and
+        // buries the messages; warnings and errors keep theirs.
+        PlayerSettings.SetStackTraceLogType(LogType.Log, StackTraceLogType.None);
         var report = BuildPipeline.BuildPlayer(new BuildPlayerOptions
         {
             scenes = new[] { ScenePath },
