@@ -18,14 +18,24 @@
  */
 
 using System;
+using System.Collections.Generic;
 using System.Reflection;
+using System.Runtime.InteropServices;
+using Unity.Collections;
+using Unity.Collections.LowLevel.Unsafe;
+using Unity.Jobs;
 using UnityEngine;
+using UnityEngine.Rendering;
 
 namespace IVLab.ABREngine
 {
     public class SimpleSurfaceRenderInfo : IDataImpressionRenderInfo
     {        
         public string dataPath {get; set;}
+        // What the mesh is built from (SetupGameObject writes it straight from
+        // the dataset; the arrays below are no longer filled).
+        public RawDataset dataset;
+        public Matrix4x4 groupToData;
         public Vector3[] vertices;
         public int[] indices;
         public Vector3[] normals;
@@ -177,11 +187,6 @@ namespace IVLab.ABREngine
         protected override string LayerName { get; } = "ABR_Surface";
 
 
-        // Whether to add a reversed copy of the mesh to draw its back faces.
-        // Not needed: the ABR/SurfaceTexture shader draws both sides, lighting
-        // back faces with the normal flipped. The copy doubled the vertices,
-        // the work per update and the memory.
-        private bool backFace = false;
 
         // What the mesh's vertex colours were computed from (SetupGameObject),
         // so UpdateStyling right after it doesn't compute them again.
@@ -210,127 +215,43 @@ namespace IVLab.ABREngine
 
         public override void ComputeGeometry()
         {
-            SimpleSurfaceRenderInfo renderInfo = null;
-
-            if (keyData == null)
+            // The mesh is written in SetupGameObject, straight from the dataset by
+            // a parallel job (SurfaceMesh): RenderInfo records what to build it from.
+            var renderInfo = new SimpleSurfaceRenderInfo { topology = DataTopology.Points };
+            if (keyData != null)
             {
-                renderInfo = new SimpleSurfaceRenderInfo
-                {
-                    vertices = new Vector3[0],
-                    normals = null,
-                    indices = new int[0],
-                    scalars = new Color[0],
-                    topology = DataTopology.Points
-                };
-            }
-            else
-            {
-                RawDataset dataset;
-                if (!ABREngine.Instance.Data.TryGetRawDataset(keyData?.Path, out dataset))
+                if (!ABREngine.Instance.Data.TryGetRawDataset(keyData?.Path, out RawDataset dataset))
                 {
                     return;
                 }
-
-                DataImpressionGroup group = ABREngine.Instance.GetGroupFromImpression(this);
-
-                int sourceVertCount = dataset.vertexArray.Length;
-                int sourceIndexCount = dataset.indexArray.Length;
-
-                int numPoints = sourceVertCount;
-                int numIndices = sourceIndexCount;
-
-                if (backFace == true)
-                {
-                    numPoints *= 2;
-                    numIndices *= 2;
-                }
-
-                renderInfo = new SimpleSurfaceRenderInfo
-                {
-                    dataPath = keyData?.Path,
-                    vertices = new Vector3[numPoints],
-                    indices = new int[numIndices],
-                    scalars = new Color[numPoints],
-                    normals = null,
-                    topology = dataset.info.meshTopology
-                };
-
-                int numCells = dataset.cellIndexCounts.Length;
-                int cellSize = dataset.info.meshTopology == DataTopology.Quads ? 4 : 3;
-
-                for (int i = 0; i < sourceVertCount; i++)
-                {
-                    renderInfo.vertices[i] = group.GroupToDataMatrix * dataset.vertexArray[i].ToHomogeneous();
-                }
-
-                // Backfaces 
-                for (int i = sourceVertCount, j = 0; i < numPoints; i++, j++)
-                {
-                    renderInfo.vertices[i] = group.GroupToDataMatrix * dataset.vertexArray[j].ToHomogeneous();
-                }
-
-                Vector3[] dataNormals = dataset.GetVectorArray("Normals_");
-                if (dataNormals == null)
-                {   
-                    dataNormals = dataset.GetVectorArray("Normals");
-                }
-
-                if (dataNormals != null)
-                {
-                    renderInfo.normals = new Vector3[numPoints];
-
-                    for (int i = 0; i < sourceVertCount; i++)
-                        renderInfo.normals[i] = -dataNormals[i];
-
-                    // Backfaces 
-                    for (int i = sourceVertCount, j = 0; i < numPoints; i++, j++)
-                        renderInfo.normals[i] = dataNormals[j];
-
-                }
-
-                if (colorVariable != null && colorVariable.IsPartOf(keyData))
-                {
-                    var colorScalars = colorVariable.GetArray(keyData);
-                    for (int i = 0; i < sourceVertCount; i++)
-                        renderInfo.scalars[i][0] = colorScalars[i];
-
-                    // Back faces
-                    for (int i = sourceVertCount, j = 0; i < numPoints; i++, j++)
-                        renderInfo.scalars[i][0] = colorScalars[j];
-                }
-
-                if (patternVariable != null && patternVariable.IsPartOf(keyData))
-                {
-                    var scalars = patternVariable.GetArray(keyData);
-                    for (int i = 0; i < sourceVertCount; i++)
-                        renderInfo.scalars[i][1] = scalars[i];
-
-                    // Back faces
-                    for (int i = sourceVertCount, j = 0; i < numPoints; i++, j++)
-                        renderInfo.scalars[i][1] = scalars[j];
-                }
-
-                for (int c = 0, i = 0; c < numCells; c++)
-                {
-                    for (int p = 0; p < cellSize; p++, i++)
-                    {
-                        renderInfo.indices[i] = dataset.indexArray[i];
-                    }
-                }
-
-                if (backFace)
-                {
-                    for (int c = 0, i = sourceIndexCount; c < numCells; c++)
-                    {
-                        for (int p = 0, rev_p = cellSize - 1; p < cellSize; p++, rev_p--, i++)
-                        {
-                            renderInfo.indices[i] = dataset.indexArray[c * cellSize + rev_p] + sourceVertCount;
-                        }
-
-                    }
-                }
+                renderInfo.dataPath = keyData.Path;
+                renderInfo.topology = dataset.info.meshTopology;
+                renderInfo.dataset = dataset;
+                renderInfo.groupToData = ABREngine.Instance.GetGroupFromImpression(this).GroupToDataMatrix;
             }
             RenderInfo = renderInfo;
+        }
+
+        // Writes a new mesh for the surface (a mesh uploaded non-readable can't be
+        // rewritten) and destroys the old one. Kept readable only while picking.
+        private Mesh BuildMesh(SimpleSurfaceRenderInfo info, MeshFilter meshFilter)
+        {
+            var mesh = new Mesh { name = "ABR Surface", indexFormat = IndexFormat.UInt32 };
+            var ds = info.dataset;
+            if (ds?.vertexArray != null && ds.vertexArray.Length > 0)
+            {
+                Vector3[] normals = ds.GetVectorArray("Normals_") ?? ds.GetVectorArray("Normals");
+                float[] colors = colorVariable != null && colorVariable.IsPartOf(keyData) ? colorVariable.GetArray(keyData) : null;
+                float[] patterns = patternVariable != null && patternVariable.IsPartOf(keyData) ? patternVariable.GetArray(keyData) : null;
+                SurfaceMesh.Fill(mesh, ds, info.groupToData, normals, colors, patterns, ABREngine.Instance.Picking);
+            }
+            var old = meshFilter.sharedMesh;
+            meshFilter.sharedMesh = mesh;
+            if (old != null) UnityEngine.Object.Destroy(old);
+            colorsFor = info;
+            colorsColorVariable = colorVariable;
+            colorsPatternVariable = patternVariable;
+            return mesh;
         }
 
         public override void SetupGameObject(EncodedGameObject currentGameObject)
@@ -378,7 +299,6 @@ namespace IVLab.ABREngine
             else if (!currentGameObject.TryGetComponent<MeshCollider>(out collider))
             {
                 collider = currentGameObject.gameObject.AddComponent<MeshCollider>();
-                collider.sharedMesh = meshFilter.mesh;
                 collider.name = "ABR Surface";
                 if (!currentGameObject.TryGetComponent<InstanceId>(out InstanceId instanceId))
                     instanceId = currentGameObject.gameObject.AddComponent<InstanceId>();
@@ -402,38 +322,16 @@ namespace IVLab.ABREngine
             var SSrenderData = RenderInfo as SimpleSurfaceRenderInfo;
             if (SSrenderData != null)
             {
-                Mesh mesh = meshFilter.mesh;
-                if (mesh == null) mesh = new Mesh();
-                mesh.Clear();
-                mesh.name = "SS:289@" + System.DateTime.Now.ToString();
-
-                mesh.indexFormat = UnityEngine.Rendering.IndexFormat.UInt32;
-                mesh.vertices = SSrenderData.vertices;
-                mesh.colors = SSrenderData.scalars;
-                mesh.SetIndices(SSrenderData.indices, (MeshTopology)SSrenderData.topology, 0);
-                if (SSrenderData.normals != null)
-                {
-                    mesh.normals = SSrenderData.normals;
-                }
-                else
-                {
-                    mesh.RecalculateNormals();
-                }
-                // No tangents: the shader has no normal map.
-                mesh.UploadMeshData(false);
-
-                meshFilter.mesh = mesh;
-                colorsFor = SSrenderData;
-                colorsColorVariable = colorVariable;
-                colorsPatternVariable = patternVariable;
+                BuildMesh(SSrenderData, meshFilter);
             }
 
-            // Re-enabling makes the collider pick up the new mesh; an empty
-            // mesh (the data is absent at this time) gets no collider.
+            // The collider takes the new mesh; an empty mesh (the data is absent
+            // at this time) gets no collider.
             if (collider != null)
             {
-                collider.enabled = false;
-                collider.enabled = meshFilter.mesh != null && meshFilter.mesh.vertexCount > 0;
+                Mesh shown = meshFilter.sharedMesh;
+                collider.sharedMesh = shown != null && shown.vertexCount > 0 ? shown : null;
+                collider.enabled = collider.sharedMesh != null;
             }
             
             base.SetupGameObject(currentGameObject);
@@ -452,40 +350,28 @@ namespace IVLab.ABREngine
                 return;
             }
 
-            // The mesh we wish to update the styling of (which we expect to exist if we've made it this far)
-            Mesh mesh = meshFilter.mesh;    
-
-            // Following the same convention as ComputeRenderInfo() above, we determine the number of
-            // vertices in the mesh (taking into account whether back faces are enabled)
-            int numPoints = mesh.vertexCount;
-            int sourceVertCount = numPoints;
-            if (backFace == true)
-            {
-                sourceVertCount /= 2;
-            }
-
-            // Initialize variables to track scalar "styling" changes. Right after
-            // SetupGameObject the vertex colours are already current: skip them.
+            // Vertex colours carry the colour and pattern variables. Right after
+            // SetupGameObject they are current; otherwise (a variable changed)
+            // the mesh is rebuilt, by the same parallel job.
             bool colorsCurrent = colorsFor != null && colorsFor == RenderInfo
                 && colorsColorVariable == colorVariable && colorsPatternVariable == patternVariable;
-            Color[] scalars = colorsCurrent ? null : new Color[numPoints];
+            if (!colorsCurrent && RenderInfo is SimpleSurfaceRenderInfo info)
+            {
+                BuildMesh(info, meshFilter);
+                if (currentGameObject.TryGetComponent<MeshCollider>(out MeshCollider collider))
+                {
+                    Mesh shown = meshFilter.sharedMesh;
+                    collider.sharedMesh = shown != null && shown.vertexCount > 0 ? shown : null;
+                    collider.enabled = collider.sharedMesh != null;
+                }
+            }
+
             Vector4 scalarMin = Vector4.zero;
             Vector4 scalarMax = Vector4.zero;
 
-            // Record changes to color scalars if any occured
+            // Ranges of the colour and pattern variables
             if (colorVariable != null && colorVariable.IsPartOf(keyData))
             {
-                if (!colorsCurrent)
-                {
-                    var colorScalars = colorVariable.GetArray(keyData);
-                    for (int i = 0; i < sourceVertCount; i++)
-                        scalars[i][0] = colorScalars[i];
-
-                    // Back faces
-                    for (int i = sourceVertCount, j = 0; i < numPoints; i++, j++)
-                        scalars[i][0] = colorScalars[j];
-                }
-
                 // Get keydata-specific range, if there is one
                 if (colorVariable?.SpecificRanges.ContainsKey(keyData.Path) == true)
                 {
@@ -499,20 +385,8 @@ namespace IVLab.ABREngine
                 }
             }
 
-            // Record changes to pattern scalars if any occured
             if (patternVariable != null && patternVariable.IsPartOf(keyData))
             {
-                if (!colorsCurrent)
-                {
-                    var patternScalars = patternVariable.GetArray(keyData);
-                    for (int i = 0; i < sourceVertCount; i++)
-                        scalars[i][1] = patternScalars[i];
-
-                    // Back faces
-                    for (int i = sourceVertCount, j = 0; i < numPoints; i++, j++)
-                        scalars[i][1] = patternScalars[j];
-                }
-
                 // Get keydata-specific range, if there is one
                 if (patternVariable?.SpecificRanges.ContainsKey(keyData.Path) == true)
                 {
@@ -524,18 +398,6 @@ namespace IVLab.ABREngine
                     scalarMin[1] = patternVariable.Range.min;
                     scalarMax[1] = patternVariable.Range.max;
                 }
-            }
-
-            // Update the mesh to match recorded scalar changes
-            if (!colorsCurrent)
-            {
-                mesh.name = "SSS:278@" + System.DateTime.Now.ToString();
-                mesh.colors = scalars;
-                mesh.UploadMeshData(false);
-                meshFilter.mesh = mesh;
-                colorsFor = RenderInfo;
-                colorsColorVariable = colorVariable;
-                colorsPatternVariable = patternVariable;
             }
 
             // Opacity currently just uses the alpha channel of the shader's
@@ -691,6 +553,119 @@ namespace IVLab.ABREngine
         {
            hilite = false;
            RenderHints.StyleChanged = true;
+        }
+    }
+
+    /// <summary>
+    /// Writes a surface mesh straight from a RawDataset: vertices (position
+    /// through the group's matrix, normal, colour and pattern values in the
+    /// colour) by a parallel job into the mesh's own buffer, indices copied in.
+    /// The job reads the dataset's arrays in place (pinned), so nothing the size
+    /// of the data is allocated.
+    /// </summary>
+    internal static class SurfaceMesh
+    {
+        [StructLayout(LayoutKind.Sequential)]
+        struct Vertex
+        {
+            public Vector3 Position;
+            public Vector3 Normal;
+            public Color Color;     // r: colour variable, g: pattern variable
+        }
+
+        static readonly VertexAttributeDescriptor[] Layout =
+        {
+            new VertexAttributeDescriptor(VertexAttribute.Position, VertexAttributeFormat.Float32, 3),
+            new VertexAttributeDescriptor(VertexAttribute.Normal,   VertexAttributeFormat.Float32, 3),
+            new VertexAttributeDescriptor(VertexAttribute.Color,    VertexAttributeFormat.Float32, 4),
+        };
+
+        struct FillVertices : IJobParallelFor
+        {
+            [ReadOnly] public NativeArray<Vector3> Positions, Normals;
+            [ReadOnly] public NativeArray<float> Colors, Patterns;
+            public Matrix4x4 GroupToData;
+            [WriteOnly] public NativeArray<Vertex> Out;
+
+            public void Execute(int i)
+            {
+                Out[i] = new Vertex
+                {
+                    Position = GroupToData.MultiplyPoint3x4(Positions[i]),
+                    // Negated, as ABR always has; back faces flip it in the shader.
+                    Normal = Normals.Length > 0 ? -Normals[i] : Vector3.zero,
+                    Color = new Color(Colors.Length > 0 ? Colors[i] : 0f, Patterns.Length > 0 ? Patterns[i] : 0f, 0f, 0f),
+                };
+            }
+        }
+
+        public static void Fill(Mesh mesh, RawDataset ds, Matrix4x4 groupToData, Vector3[] normals,
+                                float[] colors, float[] patterns, bool keepReadable)
+        {
+            int n = ds.vertexArray.Length;
+            int cellSize = ds.info.meshTopology == DataTopology.Quads ? 4 : 3;
+            int count = Math.Min(ds.indexArray.Length, ds.cellIndexCounts.Length * cellSize);
+            var pins = new List<GCHandle>();
+            var views = new List<AtomicSafetyHandleRef>();
+            var array = Mesh.AllocateWritableMeshData(1);
+            try
+            {
+                var md = array[0];
+                md.SetVertexBufferParams(n, Layout);
+                md.SetIndexBufferParams(count, IndexFormat.UInt32);
+                var job = new FillVertices
+                {
+                    Positions = Pin(ds.vertexArray, pins, views),
+                    Normals = Pin(normals != null && normals.Length >= n ? normals : new Vector3[0], pins, views),
+                    Colors = Pin(colors != null && colors.Length >= n ? colors : new float[0], pins, views),
+                    Patterns = Pin(patterns != null && patterns.Length >= n ? patterns : new float[0], pins, views),
+                    GroupToData = groupToData,
+                    Out = md.GetVertexData<Vertex>(),
+                };
+                job.Schedule(n, 16384).Complete();
+                NativeArray<int>.Copy(ds.indexArray, 0, md.GetIndexData<int>(), 0, count);
+                md.subMeshCount = 1;
+                md.SetSubMesh(0, new SubMeshDescriptor(0, count, (MeshTopology)ds.info.meshTopology));
+                Mesh.ApplyAndDisposeWritableMeshData(array, mesh);
+            }
+            catch
+            {
+                array.Dispose();
+                throw;
+            }
+            finally
+            {
+                foreach (var v in views) v.Release();
+                foreach (var h in pins) h.Free();
+            }
+            mesh.RecalculateBounds();
+            if (normals == null || normals.Length < n) mesh.RecalculateNormals();
+            mesh.UploadMeshData(!keepReadable);   // non-readable: Unity frees its CPU copy
+        }
+
+        // A managed array as a NativeArray a job can read, without copying it.
+        static unsafe NativeArray<T> Pin<T>(T[] a, List<GCHandle> pins, List<AtomicSafetyHandleRef> views) where T : unmanaged
+        {
+            var h = GCHandle.Alloc(a, GCHandleType.Pinned);
+            pins.Add(h);
+            var na = NativeArrayUnsafeUtility.ConvertExistingDataToNativeArray<T>((void*)h.AddrOfPinnedObject(), a.Length, Allocator.None);
+#if ENABLE_UNITY_COLLECTIONS_CHECKS
+            var safety = AtomicSafetyHandle.Create();
+            NativeArrayUnsafeUtility.SetAtomicSafetyHandle(ref na, safety);
+            views.Add(new AtomicSafetyHandleRef { Handle = safety });
+#endif
+            return na;
+        }
+
+        // The safety handle of a pinned view (Editor and development builds only).
+        struct AtomicSafetyHandleRef
+        {
+#if ENABLE_UNITY_COLLECTIONS_CHECKS
+            public AtomicSafetyHandle Handle;
+            public void Release() => AtomicSafetyHandle.Release(Handle);
+#else
+            public void Release() { }
+#endif
         }
     }
 }
