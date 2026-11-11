@@ -59,6 +59,9 @@ namespace ParaViewLink
         [Tooltip("Radius of drawn lines, as a fraction of the domain diagonal.")]
         public float LineWidth = 0.0015f;
 
+        [Tooltip("Vertices per GPU mesh; bigger items are split into chunks. 4,000,000 (112 MB) fits Quest's 128 MB buffer limit.")]
+        public int MaxChunkVertices = 4_000_000;
+
         [Header("Picking")]
         [Tooltip("Give each mesh shown a collider, so it can be picked with a ray (see TryGetItem). " +
                  "Colliders are baked on a worker thread: a mesh becomes pickable a moment after it appears.")]
@@ -98,9 +101,9 @@ namespace ParaViewLink
                 picking = value;
                 foreach (var p in _pairs.Values)
                 {
-                    RemoveCollider(p.Back);
+                    RemoveColliders(p.Back);
                     if (picking) Bake(p.Front);
-                    else RemoveCollider(p.Front);
+                    else RemoveColliders(p.Front);
                 }
             }
         }
@@ -137,13 +140,21 @@ namespace ParaViewLink
 
         // ───────────────────────────────────────── Scene state ──────────
 
-        private sealed class MeshInstance
+        // One GPU mesh of an item (MeshChunk): items too big for one buffer have several.
+        private sealed class ChunkObject
         {
             public GameObject Go;
             public MeshRenderer Renderer;
             public Mesh Mesh;
             public Task Bake;          // baking Mesh for a collider, on a worker thread
-            public Vector3 Origin;     // of the mesh's vertices (BuiltMesh.Origin, Unit)
+        }
+
+        // An item's front or back buffer: its transform, and its chunks as children.
+        private sealed class MeshInstance
+        {
+            public GameObject Go;
+            public readonly List<ChunkObject> Chunks = new List<ChunkObject>();
+            public Vector3 Origin;     // of the vertices (BuiltMesh.Origin, Unit)
             public float Unit = 1f;
         }
 
@@ -202,7 +213,7 @@ namespace ParaViewLink
         private void OnEnable()
         {
             if (!string.IsNullOrEmpty(LocalStorePath))
-                Attach(DMClient.OpenStore(LocalStorePath, State));
+                Attach(DMClient.OpenStore(LocalStorePath, State, nativeKeyData: true));
             else if (!string.IsNullOrEmpty(DataManagerHost))
                 ConnectToDataManager(DataManagerHost, DataManagerPort);
             else
@@ -212,6 +223,8 @@ namespace ParaViewLink
         private void OnDisable()
         {
             StopAllCoroutines();
+            DiscardPendingBuild();
+            WaitForBakes();
             _client?.Dispose();
             _client = null;
             _pendingBatch = null;
@@ -255,7 +268,7 @@ namespace ParaViewLink
             DataManagerHost = host;
             DataManagerPort = port;
             _client?.Dispose();
-            Attach(DMClient.Connect(host, port, State, SystemInfo.deviceName, compress: Compress));
+            Attach(DMClient.Connect(host, port, State, SystemInfo.deviceName, compress: Compress, nativeKeyData: true));
         }
 
         private void Attach(DMClient c)
@@ -355,13 +368,15 @@ namespace ParaViewLink
             // What to build: new or changed KeyData. A colormap whose range changed
             // needs no rebuild: ApplyColorRanges remaps in the shader.
             // Colormap keys are project/variable.
-            var work = new List<KeyValuePair<string, DMKeyData>>();
+            // KeyData arrives as views of native memory (nativeKeyData): read in
+            // place, released as soon as each mesh is built.
+            var work = new List<KeyValuePair<string, DMKeyDataView>>();
             var workColorBy = new Dictionary<string, string>();
             foreach (var it in b.Items.Values)
-                if (it.KeyData != null)
+                if (it.View != null)
                 {
-                    work.Add(new KeyValuePair<string, DMKeyData>(it.Key, it.KeyData));
-                    if (it.KeyData.ColorBy != null) workColorBy[it.Key] = ColormapKey(it.Project, it.KeyData.ColorBy);
+                    work.Add(new KeyValuePair<string, DMKeyDataView>(it.Key, it.View));
+                    if (it.View.ColorBy != null) workColorBy[it.Key] = ColormapKey(it.Project, it.View.ColorBy);
                 }
                 else if (it.Type == "KeyData" && it.DecodeError != null)
                     Debug.LogWarning($"[ParaViewLink] {it.Key}: {it.DecodeError}");
@@ -374,10 +389,15 @@ namespace ParaViewLink
             float diag = haveDomain || work.Count > 0 ? domain.size.magnitude : 1f;
             float pointR = PointSize * diag, lineR = LineWidth * diag;
 
+            // Meshes that get colliders stay within what PhysX can cook.
+            int maxChunkVertices = picking ? Math.Min(MaxChunkVertices, KeyDataGeometry.PickingMaxVertices) : MaxChunkVertices;
+            int maxChunkIndices = picking ? KeyDataGeometry.PickingMaxIndices : KeyDataGeometry.MaxChunkIndices;
             _pendingBatch = b;
             _pendingBuild = Task.Run(() =>
             {
                 var built = new List<BuiltMesh>();
+                try
+                {
                 foreach (var w in work)
                 {
                     var kd = w.Value;
@@ -386,14 +406,34 @@ namespace ParaViewLink
                     if (cmKey != null && colormaps.TryGetValue(cmKey, out var cm))
                         range = new Vector2(cm.Min, cm.Max);
                     float r = kd.Topology == DMTopology.Points ? pointR : lineR;
-                    var m = KeyDataGeometry.Build(w.Key, kd, r, range);
+                    BuiltMesh m;
+                    try { m = KeyDataGeometry.Build(w.Key, kd, r, range, maxChunkVertices, maxChunkIndices); }
+                    finally { kd.Native.Dispose(); }   // the native bytes are no longer needed
                     if (m != null)
                     {
                         m.ColorBy = cmKey;   // the project's colormap for this variable
                         built.Add(m);
                     }
                 }
+                }
+                catch
+                {
+                    foreach (var m in built) m.Dispose();   // native arrays: free what was built
+                    throw;
+                }
                 return built;
+            });
+        }
+
+        // A build that will never be applied: free its native arrays when it ends.
+        private void DiscardPendingBuild()
+        {
+            var task = _pendingBuild;
+            if (task == null) return;
+            task.ContinueWith(t =>
+            {
+                if (t.Status == TaskStatus.RanToCompletion)
+                    foreach (var m in t.Result) m?.Dispose();
             });
         }
 
@@ -416,15 +456,8 @@ namespace ParaViewLink
                 DMAddress.Split(key, out string project, out string type, out string name);
                 if (type == "KeyData" && _pairs.TryGetValue(key, out var pair))
                 {
-                    _itemByObject.Remove(pair.Front.Go);
-                    _itemByObject.Remove(pair.Back.Go);
-                    // Meshes aren't destroyed with their GameObjects. One still
-                    // being baked is destroyed when its bake ends.
-                    foreach (var inst in new[] { pair.Front, pair.Back })
-                    {
-                        if (inst.Bake != null && !inst.Bake.IsCompleted) _orphans.Add((inst.Bake, inst.Mesh));
-                        else SafeDestroy(inst.Mesh);
-                    }
+                    SetChunkCount(pair.Front, 0, key);   // frees their meshes
+                    SetChunkCount(pair.Back, 0, key);
                     SafeDestroy(pair.Parent);
                     _pairs.Remove(key);
                 }
@@ -470,11 +503,17 @@ namespace ParaViewLink
                     try
                     {
                         if (!_pairs.TryGetValue(m.Name, out var pair)) _pairs[m.Name] = pair = CreatePair(m.Name);
-                        FreshMesh(pair.Back);
-                        Upload(pair.Back.Mesh, m, keepReadable: picking);
+                        SetChunkCount(pair.Back, m.Chunks.Count, m.Name);
+                        var material = m.ColorBy != null ? VarMaterial(m.ColorBy) : SolidMaterial();
+                        for (int i = 0; i < m.Chunks.Count; i++)
+                        {
+                            var chunk = pair.Back.Chunks[i];
+                            FreshMesh(chunk);
+                            Upload(chunk.Mesh, m.Chunks[i], keepReadable: picking);
+                            chunk.Renderer.sharedMaterial = material;
+                        }
                         pair.Back.Origin = m.Origin;
                         pair.Back.Unit = m.Unit;
-                        pair.Back.Renderer.sharedMaterial = m.ColorBy != null ? VarMaterial(m.ColorBy) : SolidMaterial();
                         ApplyCoordTransform(pair.Back);
                         // Only what later batches need: the vertex arrays and the
                         // KeyData are dropped once uploaded.
@@ -486,20 +525,32 @@ namespace ParaViewLink
                         Debug.LogError($"[ParaViewLink] {m.Name}: {e.Message}");
                         dropped.Add(m.Name);
                     }
+                    finally
+                    {
+                        m.Dispose();   // uploaded (or failed): free the native arrays
+                    }
                 }
             }
             foreach (var p in swapped)
             {
                 p.Swap();
-                RemoveCollider(p.Back);   // hidden now, and the next batch overwrites it
+                RemoveColliders(p.Back);   // hidden now, and the next batch overwrites it
                 if (picking) Bake(p.Front);
             }
             foreach (var kv in _pairs)
-                kv.Value.Front.Renderer.enabled = !_visible.TryGetValue(kv.Key, out var v) || v;
+            {
+                bool visible = !_visible.TryGetValue(kv.Key, out var v) || v;
+                foreach (var c in kv.Value.Front.Chunks) c.Renderer.enabled = visible;
+            }
             ApplyColorRanges();
 
             CurrentTime = b.Time;
-            Log($"batch {b.Id} t={b.Time}: {swapped.Count} mesh(es) updated, {b.Removed.Count} removed, {_pairs.Count} shown");
+            if (VerboseLogging)
+            {
+                var chunks = new System.Text.StringBuilder();
+                foreach (var p in swapped) chunks.Append(' ').Append(p.Front.Chunks.Count);
+                Log($"batch {b.Id} t={b.Time}: {swapped.Count} mesh(es) updated (chunks:{chunks}), {b.Removed.Count} removed, {_pairs.Count} shown");
+            }
             _client.Ack(b, dropped);
         }
 
@@ -510,7 +561,7 @@ namespace ParaViewLink
 
         // keepReadable: false lets Unity free its CPU copy once the mesh is on the
         // GPU; picking needs it readable (Physics.BakeMesh).
-        private static void Upload(Mesh mesh, BuiltMesh m, bool keepReadable)
+        private static void Upload(Mesh mesh, MeshChunk m, bool keepReadable)
         {
             mesh.Clear();
             var array = Mesh.AllocateWritableMeshData(1);
@@ -553,7 +604,7 @@ namespace ParaViewLink
                 _block.Clear();
                 _block.SetFloat(ColorScaleId, scale);
                 _block.SetFloat(ColorOffsetId, offset);
-                p.Front.Renderer.SetPropertyBlock(_block);
+                foreach (var c in p.Front.Chunks) c.Renderer.SetPropertyBlock(_block);
             }
         }
 
@@ -566,23 +617,32 @@ namespace ParaViewLink
             string label = name.Replace('/', '_');
             var parent = new GameObject(label + "_Pair");
             parent.transform.SetParent(transform, false);
-            var pair = new MeshPair { Parent = parent, Front = MakeInstance(label + "_A", parent), Back = MakeInstance(label + "_B", parent) };
-            _itemByObject[pair.Front.Go] = name;
-            _itemByObject[pair.Back.Go] = name;
-            return pair;
+            return new MeshPair { Parent = parent, Front = MakeInstance(label + "_A", parent), Back = MakeInstance(label + "_B", parent) };
         }
 
         // ──────────────────────────────────── Picking ───────────────────
+
+        // Unity's defaults without UseFastMidphase: PhysX's fast midphase warns
+        // and can crash cooking meshes of around 2 million triangles; the
+        // standard one has no such limit and is fast enough for picking.
+        private const MeshColliderCookingOptions CookingOptions =
+            MeshColliderCookingOptions.CookForFasterSimulation | MeshColliderCookingOptions.EnableMeshCleaning |
+            MeshColliderCookingOptions.WeldColocatedVertices;
 
         // Bakes the mesh for physics on a worker thread; FinishBakes attaches the
         // collider, which then costs almost nothing on the main thread.
         private static void Bake(MeshInstance inst)
         {
-            if (inst.Mesh == null || inst.Mesh.vertexCount == 0) return;
-            if (!inst.Mesh.isReadable) return;   // uploaded while picking was off: pickable from the next update
-            if (inst.Bake != null && !inst.Bake.IsCompleted) return;   // it attaches when it ends
-            int id = inst.Mesh.GetInstanceID();
-            inst.Bake = Task.Run(() => Physics.BakeMesh(id, false));
+            foreach (var c in inst.Chunks)
+            {
+                if (c.Mesh == null || c.Mesh.vertexCount == 0) continue;
+                // Built while picking was off: pickable from its next update.
+                if (!c.Mesh.isReadable) continue;
+                if (c.Mesh.GetIndexCount(0) / 3 > KeyDataGeometry.PickingMaxTriangles) continue;   // PhysX can crash cooking it
+                if (c.Bake != null && !c.Bake.IsCompleted) continue;   // it attaches when it ends
+                int id = c.Mesh.GetInstanceID();
+                c.Bake = Task.Run(() => Physics.BakeMesh(id, false, CookingOptions));
+            }
         }
 
         private void FinishBakes()
@@ -590,18 +650,20 @@ namespace ParaViewLink
             foreach (var p in _pairs.Values)
             {
                 foreach (var inst in new[] { p.Front, p.Back })
+                foreach (var c in inst.Chunks)
                 {
-                    if (inst.Bake == null || !inst.Bake.IsCompleted) continue;
-                    if (inst.Bake.IsFaulted)
-                        Debug.LogWarning($"[ParaViewLink] baking a collider: {inst.Bake.Exception?.GetBaseException().Message}");
-                    inst.Bake = null;
+                    if (c.Bake == null || !c.Bake.IsCompleted) continue;
+                    if (c.Bake.IsFaulted)
+                        Debug.LogWarning($"[ParaViewLink] baking a collider: {c.Bake.Exception?.GetBaseException().Message}");
+                    c.Bake = null;
                     // Only the mesh shown is pickable; a bake that ended after a
                     // swap, or after picking was turned off, is dropped.
                     if (!picking || inst != p.Front) continue;
-                    var collider = inst.Go.GetComponent<MeshCollider>();
-                    if (collider == null) collider = inst.Go.AddComponent<MeshCollider>();
+                    var collider = c.Go.GetComponent<MeshCollider>();
+                    if (collider == null) collider = c.Go.AddComponent<MeshCollider>();
+                    collider.cookingOptions = CookingOptions;   // as baked, so the bake is used
                     collider.sharedMesh = null;
-                    collider.sharedMesh = inst.Mesh;
+                    collider.sharedMesh = c.Mesh;
                 }
             }
             for (int i = _orphans.Count - 1; i >= 0; i--)
@@ -612,38 +674,81 @@ namespace ParaViewLink
             }
         }
 
-        private static void RemoveCollider(MeshInstance inst)
+        // Unity destroys the meshes when this is disabled or Play mode ends; a
+        // bake still reading one would crash. Wait for them (briefly).
+        private void WaitForBakes()
         {
-            var collider = inst.Go.GetComponent<MeshCollider>();
-            if (collider != null) SafeDestroy(collider);
+            var running = new List<Task>();
+            foreach (var p in _pairs.Values)
+                foreach (var inst in new[] { p.Front, p.Back })
+                    foreach (var c in inst.Chunks)
+                        if (c.Bake != null && !c.Bake.IsCompleted) running.Add(c.Bake);
+            foreach (var o in _orphans)
+                if (!o.bake.IsCompleted) running.Add(o.bake);
+            if (running.Count > 0)
+            {
+                try { Task.WaitAll(running.ToArray(), 10000); }
+                catch (AggregateException) { }   // a failed bake has nothing left to wait for
+            }
+        }
+
+        private static void RemoveColliders(MeshInstance inst)
+        {
+            foreach (var c in inst.Chunks)
+            {
+                var collider = c.Go.GetComponent<MeshCollider>();
+                if (collider != null) SafeDestroy(collider);
+            }
         }
 
         // Each upload goes into a new Mesh: one uploaded non-readable can't be
         // written again, and one still being baked must not change under the
         // bake (it is destroyed when the bake ends).
-        private void FreshMesh(MeshInstance inst)
+        private void FreshMesh(ChunkObject c)
         {
-            if (inst.Bake != null && !inst.Bake.IsCompleted)
+            FreeMesh(c);
+            c.Mesh = new Mesh { name = c.Go.name };
+            c.Go.GetComponent<MeshFilter>().sharedMesh = c.Mesh;
+        }
+
+        // Meshes aren't destroyed with their GameObjects. One still being baked
+        // is destroyed when its bake ends.
+        private void FreeMesh(ChunkObject c)
+        {
+            if (c.Bake != null && !c.Bake.IsCompleted) _orphans.Add((c.Bake, c.Mesh));
+            else if (c.Mesh != null) SafeDestroy(c.Mesh);
+            c.Bake = null;
+            c.Mesh = null;
+        }
+
+        // Gives a buffer exactly n chunk objects (children named <buffer>_<i>).
+        private void SetChunkCount(MeshInstance inst, int n, string key)
+        {
+            while (inst.Chunks.Count > n)
             {
-                _orphans.Add((inst.Bake, inst.Mesh));
-                inst.Bake = null;
+                var c = inst.Chunks[inst.Chunks.Count - 1];
+                inst.Chunks.RemoveAt(inst.Chunks.Count - 1);
+                FreeMesh(c);
+                _itemByObject.Remove(c.Go);
+                SafeDestroy(c.Go);
             }
-            else if (inst.Mesh != null)
+            while (inst.Chunks.Count < n)
             {
-                SafeDestroy(inst.Mesh);
+                var go = new GameObject(inst.Go.name + "_" + inst.Chunks.Count);
+                go.transform.SetParent(inst.Go.transform, false);
+                go.AddComponent<MeshFilter>();
+                var c = new ChunkObject { Go = go, Renderer = go.AddComponent<MeshRenderer>() };
+                inst.Chunks.Add(c);
+                _itemByObject[go] = key;
             }
-            inst.Mesh = new Mesh { name = inst.Go.name };
-            inst.Go.GetComponent<MeshFilter>().sharedMesh = inst.Mesh;
         }
 
         private static MeshInstance MakeInstance(string name, GameObject parent)
         {
             var go = new GameObject(name);
             go.transform.SetParent(parent.transform, false);
-            go.AddComponent<MeshFilter>().sharedMesh = new Mesh { name = name };
-            var r = go.AddComponent<MeshRenderer>();
             go.SetActive(false);
-            return new MeshInstance { Go = go, Renderer = r, Mesh = go.GetComponent<MeshFilter>().sharedMesh };
+            return new MeshInstance { Go = go };
         }
 
         // ──────────────────────────────────── Colour ────────────────────

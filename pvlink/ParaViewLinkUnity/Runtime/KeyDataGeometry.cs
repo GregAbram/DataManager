@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Runtime.InteropServices;
 using DataManager;
+using Unity.Collections;
 using UnityEngine;
 using UnityEngine.Rendering;
 
@@ -27,111 +28,272 @@ namespace ParaViewLink
         };
     }
 
-    /// <summary>Triangle geometry ready for upload, built off the main thread.</summary>
-    public class BuiltMesh
+    /// <summary>Part of a mesh small enough for one GPU vertex buffer (Quest:
+    /// 128 MB). Native memory: Dispose once uploaded.</summary>
+    public class MeshChunk : IDisposable
+    {
+        public NativeArray<ScalarVertex> Vertices;
+        public NativeArray<int> Indices;
+        public Bounds LocalBounds;   // of the stored vertices
+
+        public void Dispose()
+        {
+            if (Vertices.IsCreated) Vertices.Dispose();
+            if (Indices.IsCreated) Indices.Dispose();
+        }
+    }
+
+    /// <summary>Triangle geometry for one item, built off the main thread, in
+    /// one or more chunks.</summary>
+    public class BuiltMesh : IDisposable
     {
         public string Name;
-        public ScalarVertex[] Vertices;
-        public int[] Indices;
-        public Bounds Bounds;      // in the data's frame
+        public readonly List<MeshChunk> Chunks = new List<MeshChunk>();
+        public Bounds Bounds;      // in the data's frame (Unity axes)
         // Vertices are stored as (p - Origin) / Unit, about ±0.5, so they keep
         // float precision however large the data's coordinates, and PhysX
         // accepts them for colliders. The GameObject's transform undoes it.
         public Vector3 Origin;
         public float Unit = 1f;
-        public Bounds LocalBounds; // of the stored vertices
         public string ColorBy;     // variable whose colormap/material to use, or null
         public float ColorLo, ColorHi;   // the range ScalarVertex.Value is normalised to
+
+        public void Dispose()
+        {
+            foreach (var c in Chunks) c.Dispose();
+        }
     }
 
     /// <summary>
     /// Turns KeyData into triangle meshes in Unity's frame (SPEC.md 4: z negated,
     /// winding reversed). Points become small octahedra and line strips thin
     /// tubes: Unity's point and line topologies draw 1-pixel primitives, which
-    /// are close to invisible in a headset. Uses no Unity object APIs, so it
-    /// runs on worker threads.
+    /// are close to invisible in a headset. Reads the KeyData in place
+    /// (DMKeyDataView) and writes native arrays, so nothing the size of the
+    /// data lands on the C# heap. A mesh too big for one GPU buffer is split
+    /// into chunks (vertices shared across a seam are repeated). Uses no Unity
+    /// object APIs: runs on worker threads.
     /// </summary>
     public static class KeyDataGeometry
     {
         public const int TubeSides = 6;
+        /// <summary>Indices per chunk: 120 MB, under Quest's 128 MB buffer limit.</summary>
+        public const int MaxChunkIndices = 30_000_000;
+        /// <summary>Limits for a mesh that gets a collider: PhysX's fast midphase
+        /// handles up to 2^21 triangles, and cooking a bigger mesh can crash.</summary>
+        public const int PickingMaxIndices = 6_000_000, PickingMaxVertices = 1_000_000, PickingMaxTriangles = 2_000_000;
 
         /// <param name="radius">point half-size / tube radius, in ParaView units</param>
         /// <param name="colorRange">range for normalising the colour-by array,
         /// or null to use the array's own range</param>
-        public static BuiltMesh Build(string name, DMKeyData kd, float radius, Vector2? colorRange)
+        /// <param name="maxChunkVertices">vertices per chunk; 4,000,000 is 112 MB,
+        /// under Quest's 128 MB buffer limit</param>
+        /// <param name="maxChunkIndices">indices per chunk (MaxChunkIndices at most);
+        /// smaller for meshes that get colliders (PickingMaxIndices)</param>
+        public static BuiltMesh Build(string name, DMKeyDataView kd, float radius, Vector2? colorRange,
+                                      int maxChunkVertices = 4_000_000, int maxChunkIndices = MaxChunkIndices)
         {
-            float[] values = kd.ColorValues();
-            float lo = 0, hi = 1;
-            if (values != null)
+            // The colour-by values: a scalar array in place, or a vector array's
+            // magnitudes (the only case that allocates, one float per point).
+            ReadOnlySpan<float> values = ReadOnlySpan<float>.Empty;
+            string colorBy = kd.ColorBy;
+            if (!string.IsNullOrEmpty(colorBy))
             {
-                if (colorRange.HasValue) { lo = colorRange.Value.x; hi = colorRange.Value.y; }
-                else
+                values = kd.Scalar(colorBy);
+                if (values.IsEmpty)
                 {
-                    int i = Array.IndexOf(kd.Meta.scalarArrayNames, kd.ColorBy);
-                    if (i >= 0) { lo = kd.Meta.scalarMins[i]; hi = kd.Meta.scalarMaxes[i]; }
-                    else { lo = float.MaxValue; hi = float.MinValue; foreach (var v in values) { lo = Mathf.Min(lo, v); hi = Mathf.Max(hi, v); } }
+                    var v = kd.Vector(colorBy);
+                    if (!v.IsEmpty)
+                    {
+                        var mags = new float[v.Length / 3];
+                        for (int i = 0; i < mags.Length; i++)
+                            mags[i] = Mathf.Sqrt(v[3 * i] * v[3 * i] + v[3 * i + 1] * v[3 * i + 1] + v[3 * i + 2] * v[3 * i + 2]);
+                        values = mags;
+                    }
                 }
             }
-            float span = hi - lo;
-            Func<int, float> color = values == null ? (Func<int, float>)(_ => 0f)
-                : i => span > 1e-20f ? (values[i] - lo) / span : 0f;
-
-            BuiltMesh m;
-            switch (kd.Topology)
+            bool colored = !values.IsEmpty;
+            float lo = 0, hi = 1;
+            if (colored)
             {
-                case DMTopology.Triangles:
-                case DMTopology.Quads:
-                    m = Surface(kd, color);
-                    break;
-                case DMTopology.LineStrip:
-                case DMTopology.Lines:
-                    m = Tubes(kd, color, radius);
-                    break;
-                case DMTopology.Points:
-                    m = Octahedra(kd, color, radius);
-                    break;
-                default:
-                    return null;   // Voxels: volume rendering is deferred
+                if (colorRange.HasValue) { lo = colorRange.Value.x; hi = colorRange.Value.y; }
+                else if (!kd.ColorRange(out lo, out hi))
+                {
+                    lo = float.MaxValue; hi = float.MinValue;
+                    foreach (var x in values) { lo = Mathf.Min(lo, x); hi = Mathf.Max(hi, x); }
+                }
             }
-            m.Name = name;
-            m.ColorBy = values != null ? kd.ColorBy : null;
-            m.ColorLo = lo;
-            m.ColorHi = hi;
-            m.Bounds = ComputeBounds(m.Vertices);
-            float extent = Mathf.Max(m.Bounds.size.x, m.Bounds.size.y, m.Bounds.size.z);
-            m.Origin = m.Bounds.center;
-            m.Unit = extent > 1e-20f ? extent : 1f;
-            float inv = 1f / m.Unit;
-            for (int i = 0; i < m.Vertices.Length; i++)
-                m.Vertices[i].Position = (m.Vertices[i].Position - m.Origin) * inv;
-            m.LocalBounds = new Bounds(Vector3.zero, m.Bounds.size * inv);
+
+            var topology = kd.Topology;
+            if (topology != DMTopology.Triangles && topology != DMTopology.Quads && topology != DMTopology.Points
+                && topology != DMTopology.LineStrip && topology != DMTopology.Lines)
+                return null;   // Voxels: volume rendering is deferred
+
+            // The item's frame, from its points (grown by the radius of the
+            // octahedra or tubes drawn around them).
+            var pos = kd.Positions;
+            var b = PointBounds(pos, kd.PointCount);
+            bool surface = topology == DMTopology.Triangles || topology == DMTopology.Quads;
+            if (!surface) b.Expand(2 * radius);
+            float extent = Mathf.Max(b.size.x, b.size.y, b.size.z);
+            var m = new BuiltMesh
+            {
+                Name = name,
+                ColorBy = colored ? colorBy : null,
+                ColorLo = lo,
+                ColorHi = hi,
+                Bounds = b,
+                Origin = b.center,
+                Unit = extent > 1e-20f ? extent : 1f,
+            };
+            var src = new Source
+            {
+                Pos = pos,
+                Values = values,
+                Lo = lo,
+                Span = hi - lo,
+                Origin = m.Origin,
+                Inv = 1f / m.Unit,
+            };
+            int maxV = Math.Max(24, maxChunkVertices);
+            int maxI = Math.Max(24, Math.Min(MaxChunkIndices, maxChunkIndices));
+            try
+            {
+                if (surface) Surface(kd, ref src, m, maxV, maxI);
+                else if (topology == DMTopology.Points) Octahedra(kd, ref src, m, radius, maxV, maxI);
+                else Tubes(kd, ref src, m, radius, maxV, maxI);
+            }
+            catch
+            {
+                m.Dispose();
+                throw;
+            }
             return m;
         }
 
-        static BuiltMesh Surface(DMKeyData kd, Func<int, float> color)
+        // What a builder reads, and how it writes a vertex.
+        ref struct Source
+        {
+            public ReadOnlySpan<float> Pos, Values, Normals;
+            public NativeArray<Vector3> Acc;     // accumulated normals when the data has none
+            public float Lo, Span;
+            public Vector3 Origin;
+            public float Inv;
+
+            public Vector3 Point(int i) => new Vector3(Pos[3 * i], Pos[3 * i + 1], -Pos[3 * i + 2]);   // DMConvert: negate z
+            public float Color(int i) => Values.IsEmpty ? 0f : Span > 1e-20f ? (Values[i] - Lo) / Span : 0f;
+            public Vector3 Local(Vector3 p) => (p - Origin) * Inv;
+
+            public ScalarVertex SurfaceVertex(int i)
+            {
+                Vector3 n;
+                if (!Normals.IsEmpty) n = new Vector3(Normals[3 * i], Normals[3 * i + 1], -Normals[3 * i + 2]);
+                else n = Acc[i].sqrMagnitude > 1e-30f ? Acc[i].normalized : Vector3.up;
+                return new ScalarVertex { Position = Local(Point(i)), Normal = n, Value = Color(i) };
+            }
+        }
+
+        static NativeArray<T> Native<T>(int n, bool clear = false) where T : struct =>
+            new NativeArray<T>(n, Allocator.Persistent, clear ? NativeArrayOptions.ClearMemory : NativeArrayOptions.UninitializedMemory);
+
+        // Copies the first nv vertices and ni indices of the working arrays into
+        // a chunk of exactly that size.
+        static void Flush(BuiltMesh m, NativeArray<ScalarVertex> cv, int nv, NativeArray<int> ci, int ni)
+        {
+            if (ni == 0) return;
+            var chunk = new MeshChunk { Vertices = Native<ScalarVertex>(nv), Indices = Native<int>(ni) };
+            NativeArray<ScalarVertex>.Copy(cv, chunk.Vertices, nv);
+            NativeArray<int>.Copy(ci, chunk.Indices, ni);
+            Vector3 min = cv[0].Position, max = min;
+            for (int i = 1; i < nv; i++) { min = Vector3.Min(min, cv[i].Position); max = Vector3.Max(max, cv[i].Position); }
+            chunk.LocalBounds.SetMinMax(min, max);
+            m.Chunks.Add(chunk);
+        }
+
+        static void Surface(DMKeyDataView kd, ref Source src, BuiltMesh m, int maxV, int maxI)
         {
             int n = kd.PointCount;
-            var verts = new ScalarVertex[n];
-            for (int i = 0; i < n; i++)
-                verts[i] = new ScalarVertex { Position = DMConvert.Point(kd.Positions, i), Value = color(i) };
-            int[] tris = DMConvert.Triangles(kd.Cells, kd.Meta.num_cells);
-            if (kd.Vectors.TryGetValue("Normals", out var nrm))
+            var cells = kd.Cells;
+            src.Normals = kd.Vector("Normals");
+
+            // Triangles, winding reversed (DMConvert.Triangles); polygons as fans.
+            long triCount = 0;
+            for (int i = 0; i < cells.Length; i += cells[i] + 1)
+                if (cells[i] >= 3) triCount += cells[i] - 2;
+
+            if (src.Normals.IsEmpty)
             {
-                for (int i = 0; i < n; i++) verts[i].Normal = DMConvert.Vector(nrm, i);
+                src.Acc = Native<Vector3>(n, clear: true);
+                for (int i = 0; i < cells.Length; i += cells[i] + 1)
+                    for (int j = 1; j < cells[i] - 1; j++)
+                    {
+                        int a = cells[i + 1], bb = cells[i + 2 + j], c = cells[i + 1 + j];
+                        Vector3 pa = src.Point(a);
+                        var f = Vector3.Cross(src.Point(bb) - pa, src.Point(c) - pa);
+                        src.Acc[a] += f; src.Acc[bb] += f; src.Acc[c] += f;
+                    }
             }
-            else
+            try
             {
-                var acc = new Vector3[n];
-                for (int t = 0; t < tris.Length; t += 3)
+                if (n <= maxV && 3 * triCount <= maxI)
                 {
-                    int a = tris[t], b = tris[t + 1], c = tris[t + 2];
-                    var f = Vector3.Cross(verts[b].Position - verts[a].Position, verts[c].Position - verts[a].Position);
-                    acc[a] += f; acc[b] += f; acc[c] += f;
+                    // One chunk: every point, in order.
+                    var chunk = new MeshChunk { Vertices = Native<ScalarVertex>(n), Indices = Native<int>((int)(3 * triCount)) };
+                    m.Chunks.Add(chunk);
+                    for (int i = 0; i < n; i++) chunk.Vertices[i] = src.SurfaceVertex(i);
+                    int t = 0;
+                    for (int i = 0; i < cells.Length; i += cells[i] + 1)
+                        for (int j = 1; j < cells[i] - 1; j++)
+                        {
+                            chunk.Indices[t++] = cells[i + 1];
+                            chunk.Indices[t++] = cells[i + 2 + j];
+                            chunk.Indices[t++] = cells[i + 1 + j];
+                        }
+                    chunk.LocalBounds = PointBoundsLocal(chunk.Vertices);
+                    return;
                 }
-                for (int i = 0; i < n; i++)
-                    verts[i].Normal = acc[i].sqrMagnitude > 1e-30f ? acc[i].normalized : Vector3.up;
+
+                // Chunks of consecutive triangles. A point gets a chunk-local index
+                // the first time a chunk uses it (stamp = that chunk's id).
+                var stamp = Native<int>(n, clear: true);
+                var local = Native<int>(n);
+                var cv = Native<ScalarVertex>(Math.Min(maxV, n));
+                var ci = Native<int>((int)Math.Min(maxI, 3 * triCount));
+                try
+                {
+                    int chunkId = 1, nv = 0, ni = 0;
+                    for (int i = 0; i < cells.Length; i += cells[i] + 1)
+                        for (int j = 1; j < cells[i] - 1; j++)
+                        {
+                            if (nv + 3 > cv.Length || ni + 3 > ci.Length)
+                            {
+                                Flush(m, cv, nv, ci, ni);
+                                chunkId++;
+                                nv = ni = 0;
+                            }
+                            for (int k = 0; k < 3; k++)
+                            {
+                                int v = k == 0 ? cells[i + 1] : k == 1 ? cells[i + 2 + j] : cells[i + 1 + j];
+                                if (stamp[v] != chunkId)
+                                {
+                                    stamp[v] = chunkId;
+                                    local[v] = nv;
+                                    cv[nv++] = src.SurfaceVertex(v);
+                                }
+                                ci[ni++] = local[v];
+                            }
+                        }
+                    Flush(m, cv, nv, ci, ni);
+                }
+                finally
+                {
+                    stamp.Dispose(); local.Dispose(); cv.Dispose(); ci.Dispose();
+                }
             }
-            return new BuiltMesh { Vertices = verts, Indices = tris };
+            finally
+            {
+                if (src.Acc.IsCreated) src.Acc.Dispose();
+            }
         }
 
         static readonly Vector3[] OctDirs =
@@ -139,82 +301,145 @@ namespace ParaViewLink
         static readonly int[] OctTris =
             { 0, 2, 4,  2, 1, 4,  1, 3, 4,  3, 0, 4,  2, 0, 5,  1, 2, 5,  3, 1, 5,  0, 3, 5 };
 
-        static BuiltMesh Octahedra(DMKeyData kd, Func<int, float> color, float r)
+        static void Octahedra(DMKeyDataView kd, ref Source src, BuiltMesh m, float r, int maxV, int maxI)
         {
             // Points are listed as cells [1, i]; draw each referenced point once.
-            var ids = new List<int>(kd.Meta.num_cells);
-            for (int i = 0; i < kd.Cells.Length; i += kd.Cells[i] + 1)
-                for (int j = 1; j <= kd.Cells[i]; j++) ids.Add(kd.Cells[i + j]);
-            var verts = new ScalarVertex[ids.Count * 6];
-            var idx = new int[ids.Count * 24];
-            for (int p = 0; p < ids.Count; p++)
+            var cells = kd.Cells;
+            int count = 0;
+            for (int i = 0; i < cells.Length; i += cells[i] + 1) count += cells[i];
+            int perChunk = Math.Max(1, Math.Min(maxV / 6, maxI / 24));
+            int first = Math.Min(count, perChunk);
+            var cv = Native<ScalarVertex>(first * 6);
+            var ci = Native<int>(first * 24);
+            float lr = r * src.Inv;
+            try
             {
-                int id = ids[p];
-                var c = DMConvert.Point(kd.Positions, id);
-                float col = color(id);
-                for (int k = 0; k < 6; k++)
-                    verts[p * 6 + k] = new ScalarVertex { Position = c + r * OctDirs[k], Normal = OctDirs[k], Value = col };
-                for (int k = 0; k < 24; k++) idx[p * 24 + k] = p * 6 + OctTris[k];
+                int p = 0;   // points in the current chunk
+                for (int i = 0; i < cells.Length; i += cells[i] + 1)
+                    for (int j = 1; j <= cells[i]; j++)
+                    {
+                        if (p == perChunk)
+                        {
+                            Flush(m, cv, p * 6, ci, p * 24);
+                            p = 0;
+                        }
+                        int id = cells[i + j];
+                        var c = src.Local(src.Point(id));
+                        float col = src.Color(id);
+                        for (int k = 0; k < 6; k++)
+                            cv[p * 6 + k] = new ScalarVertex { Position = c + lr * OctDirs[k], Normal = OctDirs[k], Value = col };
+                        for (int k = 0; k < 24; k++) ci[p * 24 + k] = p * 6 + OctTris[k];
+                        p++;
+                    }
+                Flush(m, cv, p * 6, ci, p * 24);
             }
-            return new BuiltMesh { Vertices = verts, Indices = idx };
+            finally
+            {
+                cv.Dispose(); ci.Dispose();
+            }
         }
 
-        static BuiltMesh Tubes(DMKeyData kd, Func<int, float> color, float r)
+        static void Tubes(DMKeyDataView kd, ref Source src, BuiltMesh m, float r, int maxV, int maxI)
         {
-            var verts = new List<ScalarVertex>();
-            var idx = new List<int>();
-            for (int i = 0; i < kd.Cells.Length; i += kd.Cells[i] + 1)
+            var cells = kd.Cells;
+            long vertTotal = 0, idxTotal = 0;
+            int longest = 0;
+            for (int i = 0; i < cells.Length; i += cells[i] + 1)
             {
-                int k = kd.Cells[i];
+                int k = cells[i];
                 if (k < 2) continue;
-                // Rotation-minimising frame along the polyline (parallel transport).
-                var pts = new Vector3[k];
-                for (int j = 0; j < k; j++) pts[j] = DMConvert.Point(kd.Positions, kd.Cells[i + 1 + j]);
-                Vector3 tangent = Tangent(pts, 0);
-                Vector3 normal = Vector3.Cross(tangent, Mathf.Abs(tangent.y) < 0.9f ? Vector3.up : Vector3.right).normalized;
-                int baseVertex = verts.Count;
-                for (int j = 0; j < k; j++)
-                {
-                    Vector3 t = Tangent(pts, j);
-                    if (j > 0)
-                    {
-                        normal -= Vector3.Dot(normal, t) * t;
-                        normal = normal.sqrMagnitude > 1e-12f ? normal.normalized
-                               : Vector3.Cross(t, Mathf.Abs(t.y) < 0.9f ? Vector3.up : Vector3.right).normalized;
-                    }
-                    Vector3 binormal = Vector3.Cross(t, normal);
-                    float col = color(kd.Cells[i + 1 + j]);
-                    for (int s = 0; s < TubeSides; s++)
-                    {
-                        float a = 2 * Mathf.PI * s / TubeSides;
-                        Vector3 dir = Mathf.Cos(a) * normal + Mathf.Sin(a) * binormal;
-                        verts.Add(new ScalarVertex { Position = pts[j] + r * dir, Normal = dir, Value = col });
-                    }
-                }
-                for (int j = 0; j < k - 1; j++)
-                    for (int s = 0; s < TubeSides; s++)
-                    {
-                        int a0 = baseVertex + j * TubeSides + s, a1 = baseVertex + j * TubeSides + (s + 1) % TubeSides;
-                        int b0 = a0 + TubeSides, b1 = a1 + TubeSides;
-                        idx.Add(a0); idx.Add(a1); idx.Add(b0);
-                        idx.Add(a1); idx.Add(b1); idx.Add(b0);
-                    }
+                vertTotal += k * TubeSides;
+                idxTotal += (k - 1) * TubeSides * 6;
+                longest = Math.Max(longest, k);
             }
-            return new BuiltMesh { Vertices = verts.ToArray(), Indices = idx.ToArray() };
+            if (longest == 0) return;
+            // A chunk holds whole lines; one line longer than a chunk gets a chunk
+            // of its own, as big as it needs.
+            int capV = (int)Math.Min(vertTotal, Math.Max(maxV, longest * TubeSides));
+            int capI = (int)Math.Min(idxTotal, Math.Max(maxI, (longest - 1) * TubeSides * 6));
+            var cv = Native<ScalarVertex>(capV);
+            var ci = Native<int>(capI);
+            var pts = new Vector3[longest];   // one polyline at a time
+            float lr = r * src.Inv;
+            try
+            {
+                int nv = 0, ni = 0;
+                for (int i = 0; i < cells.Length; i += cells[i] + 1)
+                {
+                    int k = cells[i];
+                    if (k < 2) continue;
+                    if (nv + k * TubeSides > capV || ni + (k - 1) * TubeSides * 6 > capI)
+                    {
+                        Flush(m, cv, nv, ci, ni);
+                        nv = ni = 0;
+                    }
+                    // Rotation-minimising frame along the polyline (parallel transport).
+                    for (int j = 0; j < k; j++) pts[j] = src.Local(src.Point(cells[i + 1 + j]));
+                    Vector3 tangent = Tangent(pts, k, 0);
+                    Vector3 normal = Vector3.Cross(tangent, Mathf.Abs(tangent.y) < 0.9f ? Vector3.up : Vector3.right).normalized;
+                    int baseVertex = nv;
+                    for (int j = 0; j < k; j++)
+                    {
+                        Vector3 tj = Tangent(pts, k, j);
+                        if (j > 0)
+                        {
+                            normal -= Vector3.Dot(normal, tj) * tj;
+                            normal = normal.sqrMagnitude > 1e-12f ? normal.normalized
+                                   : Vector3.Cross(tj, Mathf.Abs(tj.y) < 0.9f ? Vector3.up : Vector3.right).normalized;
+                        }
+                        Vector3 binormal = Vector3.Cross(tj, normal);
+                        float col = src.Color(cells[i + 1 + j]);
+                        for (int s = 0; s < TubeSides; s++)
+                        {
+                            float a = 2 * Mathf.PI * s / TubeSides;
+                            Vector3 dir = Mathf.Cos(a) * normal + Mathf.Sin(a) * binormal;
+                            cv[nv++] = new ScalarVertex { Position = pts[j] + lr * dir, Normal = dir, Value = col };
+                        }
+                    }
+                    for (int j = 0; j < k - 1; j++)
+                        for (int s = 0; s < TubeSides; s++)
+                        {
+                            int a0 = baseVertex + j * TubeSides + s, a1 = baseVertex + j * TubeSides + (s + 1) % TubeSides;
+                            int b0 = a0 + TubeSides, b1 = a1 + TubeSides;
+                            ci[ni++] = a0; ci[ni++] = a1; ci[ni++] = b0;
+                            ci[ni++] = a1; ci[ni++] = b1; ci[ni++] = b0;
+                        }
+                }
+                Flush(m, cv, nv, ci, ni);
+            }
+            finally
+            {
+                cv.Dispose(); ci.Dispose();
+            }
         }
 
-        static Vector3 Tangent(Vector3[] p, int j)
+        static Vector3 Tangent(Vector3[] p, int n, int j)
         {
-            Vector3 d = j == 0 ? p[1] - p[0] : j == p.Length - 1 ? p[j] - p[j - 1] : p[j + 1] - p[j - 1];
+            Vector3 d = j == 0 ? p[1] - p[0] : j == n - 1 ? p[j] - p[j - 1] : p[j + 1] - p[j - 1];
             return d.sqrMagnitude > 1e-24f ? d.normalized : Vector3.forward;
         }
 
-        static Bounds ComputeBounds(ScalarVertex[] v)
+        // Bounds of the points, in Unity's frame (z negated).
+        static Bounds PointBounds(ReadOnlySpan<float> pos, int n)
         {
-            if (v.Length == 0) return new Bounds();
-            Vector3 min = v[0].Position, max = v[0].Position;
-            for (int i = 1; i < v.Length; i++) { min = Vector3.Min(min, v[i].Position); max = Vector3.Max(max, v[i].Position); }
             var b = new Bounds();
+            if (n == 0 || pos.Length < 3) return b;
+            Vector3 min = new Vector3(pos[0], pos[1], -pos[2]), max = min;
+            for (int i = 1; i < n; i++)
+            {
+                var p = new Vector3(pos[3 * i], pos[3 * i + 1], -pos[3 * i + 2]);
+                min = Vector3.Min(min, p); max = Vector3.Max(max, p);
+            }
+            b.SetMinMax(min, max);
+            return b;
+        }
+
+        static Bounds PointBoundsLocal(NativeArray<ScalarVertex> v)
+        {
+            var b = new Bounds();
+            if (v.Length == 0) return b;
+            Vector3 min = v[0].Position, max = min;
+            for (int i = 1; i < v.Length; i++) { min = Vector3.Min(min, v[i].Position); max = Vector3.Max(max, v[i].Position); }
             b.SetMinMax(min, max);
             return b;
         }
