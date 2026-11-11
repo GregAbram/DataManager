@@ -13,6 +13,9 @@ time with the other clients of that state. It replaces per-project playback
 (5.5) and per-project ABR states (5.8, 6); where sections 1–13 disagree with it,
 section 14 is what the code does.
 
+Section 15, a design not yet built, gives a DM an upstream: another DM whose
+data it caches, checks and fetches only where it differs.
+
 ---
 
 ## 1. Purpose and scope
@@ -171,6 +174,7 @@ u16    protocol_minor      0
 u8     role                1 = source, 2 = client, 3 = control
 u32    capabilities        bit 0: can decode zstd + shuffle (5.0.1)
                            bit 1: wants compressed ITEMs (clients only)
+                           bit 2: uses upstream and cache messages (15.7)
 string peer_name           free text for logs, e.g. "Quest3-Greg"
 string project             source: project to write (required)
                            client/control: unused, ""
@@ -424,6 +428,7 @@ untimed is shown.
 | 40 | `TIME_STATE` (14.6) | DM → client/control |
 | 42–49 | states (14.6) | client/control ↔ DM |
 | 50–99 | reserved: management/stats (section 11) | |
+| 100–105 | upstream and cache: `GET_INDEX`, `INDEX`, `FETCH`, `FETCHED`, `FETCH_DONE`, `HAVE` (15.7) | cached DM ↔ upstream |
 | 1000+ | reserved: experimental | |
 
 ## 6. Item types
@@ -991,6 +996,7 @@ every client is in this repo.
 An app with an internal DM (section 10) uses the same calls, and its clock works the
 same way. A pre-installed store has to include the states and VisAssets it uses, so
 an export copies `.states` and `.visassets` along with the projects.
+An internal DM can also have an upstream, which keeps its store current (section 15).
 
 ### 14.8 What changes
 
@@ -1068,3 +1074,208 @@ an export copies `.states` and `.visassets` along with the projects.
   loads its `abr` part when it changes, and saves each edit to it once it has a
   name. Save As keeps the state's `data`; a state with none gets
   `"<project>/*"` for each project its ABR state uses.
+
+## 15. Upstream and cache
+
+**Status: design** (2026-11-11). Not implemented.
+
+### 15.1 Goals
+
+- An app with an internal DM (14.7) can also have an **upstream**: another DM
+  that holds the authoritative data. The internal DM keeps a copy, its
+  **cache**, in its own store.
+- The cache is always checked against the upstream when it can be reached, so
+  an app never shows data that has since changed upstream, such as timesteps
+  ParaView sent again with different coloring.
+- Only what differs is transferred. Datasets of many GB are expected, and a
+  headset fetches over Wi-Fi at tens of MB/s, so re-sending a whole dataset at
+  each start isn't acceptable.
+- With no upstream reachable, the app shows its cache, and says that it may be
+  out of date.
+- Any DM can have an upstream, `dm` included (`dm --upstream host:port`), so
+  DMs can be chained: a desktop DM caching from one at a remote site, and
+  headsets caching from the desktop.
+
+The upstream is always right. A DM never writes data of its own into a cache,
+so there is nothing to reconcile.
+
+### 15.2 The link
+
+The cached DM connects to its upstream as a **client**, following the same state
+name as its own clients follow (or the upstream's current state). This
+connection is its **link**. Over the link it:
+
+1. validates its cache (15.3),
+2. receives live changes, as any client does (5.3), and stores them,
+3. fetches what its cache lacks, in the background (15.4).
+
+Its own clients keep talking to it, never to the upstream. They see one store
+and one event stream whether the link is up or not.
+
+**Time.** While the link is up, the upstream's clock is the state's clock: the
+cached DM forwards its clients' `MOVE_TO` and `SWEEP` upstream and applies the
+upstream's `TIME_STATE`, so every app following the state, cached or not, moves
+together. While the link is down, the cached DM runs the clock itself (14.5).
+When the link comes back, the upstream's time wins.
+
+**States.** The upstream's `STATE` for the followed state replaces the cached
+one, and the upstream's current state becomes the cached DM's current state.
+A DM with an upstream forwards edits to states up rather than making them
+itself (15.2a).
+
+### 15.2a Chains
+
+A DM's upstream may have an upstream of its own. The DM at the top, with none,
+is the **root**; it holds the authoritative data. Everything in this section
+applies at each link, with these rules so that a chain behaves like one DM:
+
+- **Requests go up.** A DM answering `GET_INDEX` or `FETCH` (15.7) while its own
+  link is up first brings the requested items up to date with its upstream,
+  fetching what it lacks or holds stale, then answers. So a request from the
+  bottom of a chain reaches the root when it needs to, and each DM on the way
+  keeps a copy. With its link down, a DM answers from its cache and marks the
+  answer stale.
+- **Changes come down.** Each link is an ordinary client of the DM above, so
+  live batches, `STATE` and `DATA_NOTICE` travel down the chain, and each DM
+  stores them before passing them on.
+- **Time goes to the root.** `MOVE_TO` and `SWEEP` are forwarded up to the root,
+  whose clock is the state's clock everywhere; `TIME_STATE` comes back down. A
+  part of the chain cut off from the root runs the clock of its topmost
+  connected DM until it reconnects, when the root's time wins.
+- **Writes go to the root.** A DM with an upstream forwards state edits
+  (`SAVE_STATE`, `SET_CURRENT_STATE`, `DELETE_STATE`, `PUT` of VisAssets) up,
+  and receives the result back down like any other change. It refuses sources,
+  with a `REJECT` naming its upstream, so data never exists below the root
+  without existing at the root.
+- **Status covers the chain** (15.6). A DM is current only if every DM above it
+  is: each link reports its own status down, and a DM reports the worst of its
+  own and its upstream's, with the name of the DM that is offline and since when.
+- **No loops.** Every DM has a random id, kept in its store. A link's `HELLO`
+  carries the ids of the DMs below it, and the upstream's `WELCOME` the ids above
+  it. A DM refuses a link that would put its own id on both sides.
+
+### 15.3 Validation
+
+The cached DM validates the items it **cares about**: every item its clients
+have asked for (`SET_ITEMS`, 14.4) and the followed state's `data` list, so a
+cache can be filled before an app asks.
+
+It asks the upstream for an **index** of those items: every timeline entry
+(7.5), with its time and hash, and every untimed version (7.5a). It compares it
+with its own:
+
+| Upstream | Cache | Action |
+|---|---|---|
+| entry at *t*, hash *h* | entry at *t*, hash *h* | current; nothing to do |
+| entry at *t*, hash *h* | entry at *t*, other hash, or none | fetch it |
+| no entry at *t* | entry at *t* | remove it |
+| absent entry at *t* | anything else at *t* | record the absent entry |
+
+Untimed items compare their one current version the same way. Entries are
+matched by key and exact time (`dm_time`, 7.3), so a timestep sent again at the
+same time with new content shows up as a new hash.
+
+Until an entry is current, the cached DM still serves its cached version, and
+reports the item as **stale** (15.6). A removed entry is removed at once.
+
+A **digest** per project avoids most of the index: the hash of the project's
+timeline, in log order. The cached DM sends the digest it last validated, and
+an unchanged project answers with nothing but `unchanged`.
+
+### 15.4 Fetching
+
+Items are fetched by key and hash, and stored exactly as a source write would
+store them (5.2, 7.3), so a cache is an ordinary store that any DM can serve or
+copy.
+
+Order:
+1. The snapshot at the state's current time, so the app shows current data
+   first.
+2. Then timesteps by distance from the current time, ahead of a sweep's
+   direction before behind it.
+3. Then anything else.
+
+The upstream already sends the link the snapshot at the current time as an
+ordinary batch (5.3). To keep it from resending what the cache holds, the link
+first tells the upstream what it has, which seeds the upstream's per-client map
+(5.4). So a validated cache costs one index exchange, and an unchanged dataset
+transfers nothing.
+
+Background fetches yield to live batches. A fetch in progress isn't restarted
+when the time moves; it's re-ordered.
+
+### 15.5 Size
+
+A cache has a size cap, set when the DM opens it. Over the cap, the DM drops the
+timesteps of other states first, then those furthest from the current time. A
+dropped entry leaves the timeline and is fetched again when needed. Entries at
+the current time of a followed state are never dropped.
+
+A state can be **pinned**: fully fetched and never dropped, for taking a headset
+somewhere with no network.
+
+Only the items for the current time are read into memory. A cache of many GB
+needs disk space, not RAM.
+
+### 15.6 Status
+
+The cached DM reports, as a new event, to its own clients:
+
+- `online`: link up, cache current.
+- `syncing`: link up; items stale or missing, with counts and bytes to go.
+- `offline`: no link; when it was last current, and how many items were stale
+  then.
+
+Apps show it, so stale data is never mistaken for current data.
+
+### 15.7 Messages
+
+| Type | Name | Direction | Payload |
+|---|---|---|---|
+| 100 | `GET_INDEX` | client → DM | `u64 request_id, u32 count`, then `count × string` address or `Org/Project/*`, then `u32 n`, then `n × { string project, u8[16] digest }` |
+| 101 | `INDEX` | DM → client | `u64 request_id, u32 count`, then `count × { string key, u8 kind, f64 time, u8[16] hash }`, then `u32 n`, then `n × { string project, u8 unchanged, u8[16] digest }`. `kind`: 0 timed, 1 absent, 2 untimed |
+| 102 | `FETCH` | client → DM | `u64 request_id, u32 count`, then `count × { string key, f64 time, u8[16] hash }` (time NaN for untimed) |
+| 103 | `FETCHED` | DM → client | `u64 request_id, string key, f64 time`, then as `ITEM` (22) from the hash on; one per item found, then `FETCH_DONE` |
+| 104 | `FETCH_DONE` | DM → client | `u64 request_id, u32 missing`, then `missing × { string key, f64 time }`, no longer upstream |
+| 105 | `HAVE` | client → DM | `u32 count`, then `count × { string key, u8[16] hash }`. Seeds this connection's per-client map (5.4) |
+
+They take a new range, so they don't reuse 1.0's numbers (5.5).
+`HELLO` and `WELCOME` gain a final `u32 count`, then `count × u8[16]` DM ids:
+in `HELLO`, the linking DM and those below it; in `WELCOME`, the upstream and
+those above it (15.2a). Peers that aren't DMs send none.
+`HELLO` capability bit 2 marks a client that can use these, so an upstream
+without them is still usable: the link then receives batches only, and
+validation and fetching fall back to whatever batches carry.
+
+### 15.8 API
+
+`dm_open_store` gains a variant with an upstream: a host and port, or "" for
+discovery, and a size cap. The upstream is optional; with none, it behaves as
+14.7. Unity's `DMClient.OpenStore` takes the same options. `dm` gains
+`--upstream host:port` and `--cache-cap SIZE`.
+
+### 15.9 Order of work
+
+1. **Measure.** A synthetic store of a few GB over many timesteps, served by an
+   internal DM on a Quest: memory, load time per timestep, rendering. Large data
+   may need reading items without copying them, or lighter versions of
+   KeyData for headsets, before caching matters.
+2. **The link with write-through**: store what arrives, follow the upstream's
+   state and time, fall back to the cache when offline, report status.
+3. **Validation and `HAVE`**: index, digests, removing stale entries, skipping
+   what's held.
+4. **Background fetching** in time order.
+5. **Size cap, dropping and pinning.**
+
+### 15.10 Open questions
+
+- **Several apps, one cache.** On Quest the examples share
+  `/sdcard/DataManager/store`. Two apps open on it at once would each run a
+  link and write to it. Only one runs at a time on a headset; elsewhere a
+  second opener should serve the cache without a link.
+- **Discovery for the link.** An app with a cache can show data at once, so it
+  can look for an upstream for longer, and keep looking, without delaying
+  anything.
+- **Projects without a state.** A cache filled through a state holds only that
+  state's items. Copying whole projects, as a store export does, could be a
+  separate request.

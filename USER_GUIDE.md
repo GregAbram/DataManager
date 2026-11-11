@@ -79,7 +79,7 @@ PVLink or ABREngine; Unreal apps use PVLink. The library works in one of two way
 |---|---|---|
 | **External** | Live data, and apps moving through time together. This guide uses this mode | Available |
 | **Internal** | Showing stored data with no network and no `dm.exe` | Available |
-| **Internal, connected to an external `dm`** | An app with its own copy of the data that also stays connected | Not built yet |
+| **Internal, connected to an external `dm`** | An app with its own copy of the data that also stays connected, and stays current | Designed (SPEC.md section 15), not built yet |
 
 ### States
 
