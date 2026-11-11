@@ -1,5 +1,6 @@
 // ParaViewLink — ScalarField URP shader
-// Samples a 1D colormap texture using the vertex colour R channel [0,1].
+// Samples a 1D colormap texture at the vertex colour-by value (TEXCOORD0),
+// remapped by _ColorScale/_ColorOffset to the colormap's range and clamped.
 // Fully unlit so the field colours are not affected by scene lighting.
 // Cull Off renders both front and back faces (equivalent to TwoSided in UE5).
 
@@ -7,6 +8,8 @@ Shader "ParaViewLink/ScalarField"
 {
     Properties
     {
+        _ColorScale ("Colour scale (set per renderer)", Float) = 1
+        _ColorOffset ("Colour offset (set per renderer)", Float) = 0
         _Colormap ("Colormap", 2D) = "white" {}
     }
 
@@ -43,12 +46,14 @@ Shader "ParaViewLink/ScalarField"
 
             CBUFFER_START(UnityPerMaterial)
             float4 _Colormap_ST;
+            float  _ColorScale;
+            float  _ColorOffset;
             CBUFFER_END
 
             struct Attributes
             {
                 float4 positionOS : POSITION;
-                float4 color      : COLOR;
+                float  value      : TEXCOORD0;   // colour-by value, normalised at build
                 UNITY_VERTEX_INPUT_INSTANCE_ID
             };
 
@@ -65,8 +70,8 @@ Shader "ParaViewLink/ScalarField"
                 UNITY_SETUP_INSTANCE_ID(IN);
                 UNITY_INITIALIZE_VERTEX_OUTPUT_STEREO(OUT);
                 OUT.positionHCS = TransformObjectToHClip(IN.positionOS.xyz);
-                // Vertex colour R carries the normalised scalar [0,1]
-                OUT.scalar = IN.color.r;
+                // Colour-by value, remapped to the colormap's current range
+                OUT.scalar = IN.value * _ColorScale + _ColorOffset;
                 return OUT;
             }
 
@@ -74,7 +79,7 @@ Shader "ParaViewLink/ScalarField"
             {
                 // 1D colormap lookup: sample at (scalar, 0.5)
                 return SAMPLE_TEXTURE2D(_Colormap, sampler_Colormap,
-                                        float2(IN.scalar, 0.5));
+                                        float2(saturate(IN.scalar), 0.5));
             }
             ENDHLSL
         }

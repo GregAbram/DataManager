@@ -8,6 +8,8 @@ Shader "ParaViewLink/ScalarFieldLit"
 {
     Properties
     {
+        _ColorScale ("Colour scale (set per renderer)", Float) = 1
+        _ColorOffset ("Colour offset (set per renderer)", Float) = 0
         _Colormap  ("Colormap",  2D)    = "white" {}
         _Smoothness("Smoothness", Range(0,1)) = 0.3
         _Specular  ("Specular",   Range(0,1)) = 0.12
@@ -55,6 +57,8 @@ Shader "ParaViewLink/ScalarFieldLit"
 
             CBUFFER_START(UnityPerMaterial)
             float4 _Colormap_ST;
+            float  _ColorScale;
+            float  _ColorOffset;
             float  _Smoothness;
             float  _Specular;
             CBUFFER_END
@@ -63,7 +67,7 @@ Shader "ParaViewLink/ScalarFieldLit"
             {
                 float4 positionOS : POSITION;
                 float3 normalOS   : NORMAL;
-                float4 color      : COLOR;
+                float  value      : TEXCOORD0;   // colour-by value, normalised at build
                 UNITY_VERTEX_INPUT_INSTANCE_ID
             };
 
@@ -85,14 +89,14 @@ Shader "ParaViewLink/ScalarFieldLit"
                 OUT.positionHCS = vpi.positionCS;
                 OUT.positionWS  = vpi.positionWS;
                 OUT.normalWS    = TransformObjectToWorldNormal(IN.normalOS);
-                OUT.scalar      = IN.color.r;
+                OUT.scalar      = IN.value * _ColorScale + _ColorOffset;
                 return OUT;
             }
 
             half4 frag(Varyings IN, FRONT_FACE_TYPE facing : FRONT_FACE_SEMANTIC) : SV_Target
             {
                 half3 albedo = SAMPLE_TEXTURE2D(_Colormap, sampler_Colormap,
-                                                float2(IN.scalar, 0.5)).rgb;
+                                                float2(saturate(IN.scalar), 0.5)).rgb;
 
                 // Two-sided: a back face is lit with its normal flipped, so the
                 // inside of a surface shades like the outside.

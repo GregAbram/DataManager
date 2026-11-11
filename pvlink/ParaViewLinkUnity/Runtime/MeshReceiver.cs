@@ -84,7 +84,10 @@ namespace ParaViewLink
         /// Whether the meshes shown have colliders, so they can be picked with
         /// a ray. Can be changed at any time: turning it on bakes colliders for
         /// what is shown, turning it off removes them. Each new mesh gets its
-        /// collider a moment after it appears, baked off the main thread.
+        /// collider a moment after it appears, baked off the main thread. Meshes
+        /// are kept readable only while picking is on (to save memory), so
+        /// meshes shown before it was turned on become pickable when their data
+        /// next changes.
         /// </summary>
         public bool Picking
         {
@@ -349,8 +352,9 @@ namespace ParaViewLink
             Bounds domain = union ?? _pvBounds;
             bool haveDomain = union.HasValue;
 
-            // What to (re)build: new or changed KeyData, plus shown items whose
-            // colormap range changed in this batch. Colormap keys are project/variable.
+            // What to build: new or changed KeyData. A colormap whose range changed
+            // needs no rebuild: ApplyColorRanges remaps in the shader.
+            // Colormap keys are project/variable.
             var work = new List<KeyValuePair<string, DMKeyData>>();
             var workColorBy = new Dictionary<string, string>();
             foreach (var it in b.Items.Values)
@@ -361,17 +365,6 @@ namespace ParaViewLink
                 }
                 else if (it.Type == "KeyData" && it.DecodeError != null)
                     Debug.LogWarning($"[ParaViewLink] {it.Key}: {it.DecodeError}");
-            foreach (var kv in _pairs)
-            {
-                var shown = kv.Value.Shown;
-                if (shown?.ColorBy == null || b.Items.ContainsKey(kv.Key)) continue;
-                if (colormaps.TryGetValue(shown.ColorBy, out var cm) && _colormaps.TryGetValue(shown.ColorBy, out var old)
-                    && (cm.Min != old.Min || cm.Max != old.Max))
-                {
-                    work.Add(new KeyValuePair<string, DMKeyData>(kv.Key, shown.Source));
-                    workColorBy[kv.Key] = shown.ColorBy;
-                }
-            }
 
             if (!haveDomain && work.Count > 0)
             {
@@ -425,6 +418,13 @@ namespace ParaViewLink
                 {
                     _itemByObject.Remove(pair.Front.Go);
                     _itemByObject.Remove(pair.Back.Go);
+                    // Meshes aren't destroyed with their GameObjects. One still
+                    // being baked is destroyed when its bake ends.
+                    foreach (var inst in new[] { pair.Front, pair.Back })
+                    {
+                        if (inst.Bake != null && !inst.Bake.IsCompleted) _orphans.Add((inst.Bake, inst.Mesh));
+                        else SafeDestroy(inst.Mesh);
+                    }
                     SafeDestroy(pair.Parent);
                     _pairs.Remove(key);
                 }
@@ -470,13 +470,15 @@ namespace ParaViewLink
                     try
                     {
                         if (!_pairs.TryGetValue(m.Name, out var pair)) _pairs[m.Name] = pair = CreatePair(m.Name);
-                        ReplaceIfBaking(pair.Back);
-                        Upload(pair.Back.Mesh, m);
+                        FreshMesh(pair.Back);
+                        Upload(pair.Back.Mesh, m, keepReadable: picking);
                         pair.Back.Origin = m.Origin;
                         pair.Back.Unit = m.Unit;
                         pair.Back.Renderer.sharedMaterial = m.ColorBy != null ? VarMaterial(m.ColorBy) : SolidMaterial();
                         ApplyCoordTransform(pair.Back);
-                        pair.Shown = m;
+                        // Only what later batches need: the vertex arrays and the
+                        // KeyData are dropped once uploaded.
+                        pair.Shown = new BuiltMesh { Name = m.Name, ColorBy = m.ColorBy, ColorLo = m.ColorLo, ColorHi = m.ColorHi };
                         swapped.Add(pair);
                     }
                     catch (Exception e)
@@ -494,6 +496,7 @@ namespace ParaViewLink
             }
             foreach (var kv in _pairs)
                 kv.Value.Front.Renderer.enabled = !_visible.TryGetValue(kv.Key, out var v) || v;
+            ApplyColorRanges();
 
             CurrentTime = b.Time;
             Log($"batch {b.Id} t={b.Time}: {swapped.Count} mesh(es) updated, {b.Removed.Count} removed, {_pairs.Count} shown");
@@ -505,7 +508,9 @@ namespace ParaViewLink
         private const MeshUpdateFlags ApplyFlags =
             MeshUpdateFlags.DontValidateIndices | MeshUpdateFlags.DontRecalculateBounds | MeshUpdateFlags.DontResetBoneBounds;
 
-        private static void Upload(Mesh mesh, BuiltMesh m)
+        // keepReadable: false lets Unity free its CPU copy once the mesh is on the
+        // GPU; picking needs it readable (Physics.BakeMesh).
+        private static void Upload(Mesh mesh, BuiltMesh m, bool keepReadable)
         {
             mesh.Clear();
             var array = Mesh.AllocateWritableMeshData(1);
@@ -527,7 +532,34 @@ namespace ParaViewLink
             md.SetSubMesh(0, new SubMeshDescriptor(0, m.Indices.Length) { bounds = m.LocalBounds, vertexCount = m.Vertices.Length }, ApplyFlags);
             Mesh.ApplyAndDisposeWritableMeshData(array, mesh, ApplyFlags);
             mesh.bounds = m.LocalBounds;
+            if (!keepReadable) mesh.UploadMeshData(true);
         }
+
+        // Each shown mesh's colour-by values were normalised to the range it was
+        // built with; remap them to its colormap's current range in the shader.
+        private void ApplyColorRanges()
+        {
+            if (_block == null) _block = new MaterialPropertyBlock();
+            foreach (var p in _pairs.Values)
+            {
+                var s = p.Shown;
+                float scale = 1f, offset = 0f;
+                if (s?.ColorBy != null && _colormaps.TryGetValue(s.ColorBy, out var cm) && cm.Max - cm.Min > 1e-20f)
+                {
+                    float range = cm.Max - cm.Min;
+                    scale = (s.ColorHi - s.ColorLo) / range;
+                    offset = (s.ColorLo - cm.Min) / range;
+                }
+                _block.Clear();
+                _block.SetFloat(ColorScaleId, scale);
+                _block.SetFloat(ColorOffsetId, offset);
+                p.Front.Renderer.SetPropertyBlock(_block);
+            }
+        }
+
+        private static readonly int ColorScaleId = Shader.PropertyToID("_ColorScale");
+        private static readonly int ColorOffsetId = Shader.PropertyToID("_ColorOffset");
+        private MaterialPropertyBlock _block;   // made on first use: not allowed in a field initializer
 
         private MeshPair CreatePair(string name)
         {
@@ -547,6 +579,7 @@ namespace ParaViewLink
         private static void Bake(MeshInstance inst)
         {
             if (inst.Mesh == null || inst.Mesh.vertexCount == 0) return;
+            if (!inst.Mesh.isReadable) return;   // uploaded while picking was off: pickable from the next update
             if (inst.Bake != null && !inst.Bake.IsCompleted) return;   // it attaches when it ends
             int id = inst.Mesh.GetInstanceID();
             inst.Bake = Task.Run(() => Physics.BakeMesh(id, false));
@@ -585,13 +618,20 @@ namespace ParaViewLink
             if (collider != null) SafeDestroy(collider);
         }
 
-        // A mesh still being baked must not change under the bake: upload into a
-        // new one instead, and destroy the old one when the bake ends.
-        private void ReplaceIfBaking(MeshInstance inst)
+        // Each upload goes into a new Mesh: one uploaded non-readable can't be
+        // written again, and one still being baked must not change under the
+        // bake (it is destroyed when the bake ends).
+        private void FreshMesh(MeshInstance inst)
         {
-            if (inst.Bake == null || inst.Bake.IsCompleted) return;
-            _orphans.Add((inst.Bake, inst.Mesh));
-            inst.Bake = null;
+            if (inst.Bake != null && !inst.Bake.IsCompleted)
+            {
+                _orphans.Add((inst.Bake, inst.Mesh));
+                inst.Bake = null;
+            }
+            else if (inst.Mesh != null)
+            {
+                SafeDestroy(inst.Mesh);
+            }
             inst.Mesh = new Mesh { name = inst.Go.name };
             inst.Go.GetComponent<MeshFilter>().sharedMesh = inst.Mesh;
         }

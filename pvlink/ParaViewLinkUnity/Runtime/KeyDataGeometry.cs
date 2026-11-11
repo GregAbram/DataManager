@@ -7,20 +7,23 @@ using UnityEngine.Rendering;
 
 namespace ParaViewLink
 {
-    /// <summary>Interleaved vertex used by the ScalarField shaders: the colour's
-    /// R channel carries the normalised colour-by value.</summary>
+    /// <summary>Interleaved vertex used by the ScalarField shaders. Value is the
+    /// colour-by value normalised to the range the mesh was built with
+    /// (BuiltMesh.ColorLo..ColorHi), unclamped; the shader remaps it to the
+    /// colormap's current range (_ColorScale, _ColorOffset), so a range change
+    /// needs no rebuild.</summary>
     [StructLayout(LayoutKind.Sequential)]
     public struct ScalarVertex
     {
         public Vector3 Position;
         public Vector3 Normal;
-        public byte R, G, B, A;
+        public float Value;
 
         public static readonly VertexAttributeDescriptor[] Layout =
         {
-            new VertexAttributeDescriptor(VertexAttribute.Position, VertexAttributeFormat.Float32, 3),
-            new VertexAttributeDescriptor(VertexAttribute.Normal,   VertexAttributeFormat.Float32, 3),
-            new VertexAttributeDescriptor(VertexAttribute.Color,    VertexAttributeFormat.UNorm8,  4),
+            new VertexAttributeDescriptor(VertexAttribute.Position,  VertexAttributeFormat.Float32, 3),
+            new VertexAttributeDescriptor(VertexAttribute.Normal,    VertexAttributeFormat.Float32, 3),
+            new VertexAttributeDescriptor(VertexAttribute.TexCoord0, VertexAttributeFormat.Float32, 1),
         };
     }
 
@@ -38,7 +41,7 @@ namespace ParaViewLink
         public float Unit = 1f;
         public Bounds LocalBounds; // of the stored vertices
         public string ColorBy;     // variable whose colormap/material to use, or null
-        public DMKeyData Source;   // kept so a colormap range change can rebuild it
+        public float ColorLo, ColorHi;   // the range ScalarVertex.Value is normalised to
     }
 
     /// <summary>
@@ -70,8 +73,8 @@ namespace ParaViewLink
                 }
             }
             float span = hi - lo;
-            Func<int, byte> color = values == null ? (Func<int, byte>)(_ => 0)
-                : i => (byte)(Mathf.Clamp01(span > 1e-20f ? (values[i] - lo) / span : 0f) * 255f);
+            Func<int, float> color = values == null ? (Func<int, float>)(_ => 0f)
+                : i => span > 1e-20f ? (values[i] - lo) / span : 0f;
 
             BuiltMesh m;
             switch (kd.Topology)
@@ -92,7 +95,8 @@ namespace ParaViewLink
             }
             m.Name = name;
             m.ColorBy = values != null ? kd.ColorBy : null;
-            m.Source = kd;
+            m.ColorLo = lo;
+            m.ColorHi = hi;
             m.Bounds = ComputeBounds(m.Vertices);
             float extent = Mathf.Max(m.Bounds.size.x, m.Bounds.size.y, m.Bounds.size.z);
             m.Origin = m.Bounds.center;
@@ -104,12 +108,12 @@ namespace ParaViewLink
             return m;
         }
 
-        static BuiltMesh Surface(DMKeyData kd, Func<int, byte> color)
+        static BuiltMesh Surface(DMKeyData kd, Func<int, float> color)
         {
             int n = kd.PointCount;
             var verts = new ScalarVertex[n];
             for (int i = 0; i < n; i++)
-                verts[i] = new ScalarVertex { Position = DMConvert.Point(kd.Positions, i), R = color(i), A = 255 };
+                verts[i] = new ScalarVertex { Position = DMConvert.Point(kd.Positions, i), Value = color(i) };
             int[] tris = DMConvert.Triangles(kd.Cells, kd.Meta.num_cells);
             if (kd.Vectors.TryGetValue("Normals", out var nrm))
             {
@@ -135,7 +139,7 @@ namespace ParaViewLink
         static readonly int[] OctTris =
             { 0, 2, 4,  2, 1, 4,  1, 3, 4,  3, 0, 4,  2, 0, 5,  1, 2, 5,  3, 1, 5,  0, 3, 5 };
 
-        static BuiltMesh Octahedra(DMKeyData kd, Func<int, byte> color, float r)
+        static BuiltMesh Octahedra(DMKeyData kd, Func<int, float> color, float r)
         {
             // Points are listed as cells [1, i]; draw each referenced point once.
             var ids = new List<int>(kd.Meta.num_cells);
@@ -147,15 +151,15 @@ namespace ParaViewLink
             {
                 int id = ids[p];
                 var c = DMConvert.Point(kd.Positions, id);
-                byte col = color(id);
+                float col = color(id);
                 for (int k = 0; k < 6; k++)
-                    verts[p * 6 + k] = new ScalarVertex { Position = c + r * OctDirs[k], Normal = OctDirs[k], R = col, A = 255 };
+                    verts[p * 6 + k] = new ScalarVertex { Position = c + r * OctDirs[k], Normal = OctDirs[k], Value = col };
                 for (int k = 0; k < 24; k++) idx[p * 24 + k] = p * 6 + OctTris[k];
             }
             return new BuiltMesh { Vertices = verts, Indices = idx };
         }
 
-        static BuiltMesh Tubes(DMKeyData kd, Func<int, byte> color, float r)
+        static BuiltMesh Tubes(DMKeyData kd, Func<int, float> color, float r)
         {
             var verts = new List<ScalarVertex>();
             var idx = new List<int>();
@@ -179,12 +183,12 @@ namespace ParaViewLink
                                : Vector3.Cross(t, Mathf.Abs(t.y) < 0.9f ? Vector3.up : Vector3.right).normalized;
                     }
                     Vector3 binormal = Vector3.Cross(t, normal);
-                    byte col = color(kd.Cells[i + 1 + j]);
+                    float col = color(kd.Cells[i + 1 + j]);
                     for (int s = 0; s < TubeSides; s++)
                     {
                         float a = 2 * Mathf.PI * s / TubeSides;
                         Vector3 dir = Mathf.Cos(a) * normal + Mathf.Sin(a) * binormal;
-                        verts.Add(new ScalarVertex { Position = pts[j] + r * dir, Normal = dir, R = col, A = 255 });
+                        verts.Add(new ScalarVertex { Position = pts[j] + r * dir, Normal = dir, Value = col });
                     }
                 }
                 for (int j = 0; j < k - 1; j++)
