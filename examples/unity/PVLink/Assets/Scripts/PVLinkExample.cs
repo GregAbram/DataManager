@@ -2,7 +2,8 @@ using ParaViewLink;
 using UnityEngine;
 
 // All a PVLink app needs: a MeshReceiver, told which DataManager to use.
-// With no address it finds one by discovery.
+// With a store in the app's folder it serves that itself; otherwise, with no
+// address, it finds a DataManager by discovery.
 [DefaultExecutionOrder(-1000)]
 [RequireComponent(typeof(MeshReceiver))]
 public class PVLinkExample : MonoBehaviour
@@ -12,9 +13,12 @@ public class PVLinkExample : MonoBehaviour
         var receiver = GetComponent<MeshReceiver>();
         receiver.DataManagerHost = ExampleView.SavedHost;
         receiver.DataManagerPort = ExampleView.SavedPort;
+        var store = ExampleView.LocalStore;
+        receiver.LocalStorePath = store ?? "";
 
         var view = FindAnyObjectByType<ExampleView>();
-        view.Status = () => receiver.IsConnected ? "Connected" : "Looking for a DataManager";
+        view.Status = () => store != null ? "Local store " + store
+            : receiver.IsConnected ? "Connected" : "Looking for a DataManager";
         view.AddressEntered += receiver.ConnectToDataManager;
 
         // The time bar: Play sweeps every app following the state through its timesteps.

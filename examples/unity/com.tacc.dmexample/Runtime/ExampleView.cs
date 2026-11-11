@@ -10,6 +10,8 @@ using UnityEngine.InputSystem.XR;
 //     you when the app starts. The DataManager is found by discovery. The right
 //     thumbstick steps through time: right for the next timestep, left for the
 //     previous.
+//   Everywhere: with a folder named store in the app's own folder (LocalStore),
+//     the data comes from it, with no DataManager needed.
 public class ExampleView : MonoBehaviour
 {
     private const string AddressKey = "dm_address";
@@ -45,6 +47,18 @@ public class ExampleView : MonoBehaviour
     private InputAction stick;  // Quest: the right thumbstick steps through time
     private int stickDirection;
     private float stickRepeatAt;
+
+    // A store in the app's own folder, served in-process with no dm and no network
+    // (the internal DataManager), or null to use a dm. On Quest the folder is
+    // /sdcard/Android/data/<app id>/files/store. Read this before the renderer starts.
+    public static string LocalStore
+    {
+        get
+        {
+            var path = System.IO.Path.Combine(Application.persistentDataPath, "store");
+            return System.IO.Directory.Exists(path) ? path : null;
+        }
+    }
 
     // The saved address, "" for discovery. Read this before the renderer starts.
     public static string SavedHost => Split(PlayerPrefs.GetString(AddressKey, "")).host;

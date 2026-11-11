@@ -2,7 +2,8 @@ using IVLab.ABREngine;
 using UnityEngine;
 
 // All an ABR app needs: an ABREngine, told which DataManager to use.
-// With no address it finds one by discovery. Runs before the engine starts.
+// With a store in the app's folder it serves that itself; otherwise, with no
+// address, it finds a DataManager by discovery. Runs before the engine starts.
 [DefaultExecutionOrder(-1000)]
 public class ABRExample : MonoBehaviour
 {
@@ -13,6 +14,8 @@ public class ABRExample : MonoBehaviour
         engine.Config = Instantiate(engine.Config);
         engine.Config.dataManager.host = ExampleView.SavedHost;
         engine.Config.dataManager.port = ExampleView.SavedPort;
+        // A store in the app's folder is served in-process, with no DataManager.
+        engine.Config.dataManager.store = ExampleView.LocalStore ?? "";
 
         var view = FindAnyObjectByType<ExampleView>();
         view.AddressEntered += (host, port) => engine.SetDataSource(new ABRConfig.DataManagerOptions
