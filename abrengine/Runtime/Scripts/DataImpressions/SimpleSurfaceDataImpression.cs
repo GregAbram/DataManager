@@ -177,8 +177,16 @@ namespace IVLab.ABREngine
         protected override string LayerName { get; } = "ABR_Surface";
 
 
-        // Whether or not to render the back faces of the mesh
-        private bool backFace = true;
+        // Whether to add a reversed copy of the mesh to draw its back faces.
+        // Not needed: the ABR/SurfaceTexture shader draws both sides, lighting
+        // back faces with the normal flipped. The copy doubled the vertices,
+        // the work per update and the memory.
+        private bool backFace = false;
+
+        // What the mesh's vertex colours were computed from (SetupGameObject),
+        // so UpdateStyling right after it doesn't compute them again.
+        private object colorsFor;
+        private ScalarDataVariable colorsColorVariable, colorsPatternVariable;
 
         public bool hilite = false;
  
@@ -411,10 +419,13 @@ namespace IVLab.ABREngine
                 {
                     mesh.RecalculateNormals();
                 }
-                mesh.RecalculateTangents();
+                // No tangents: the shader has no normal map.
                 mesh.UploadMeshData(false);
 
                 meshFilter.mesh = mesh;
+                colorsFor = SSrenderData;
+                colorsColorVariable = colorVariable;
+                colorsPatternVariable = patternVariable;
             }
 
             // Re-enabling makes the collider pick up the new mesh; an empty
@@ -453,21 +464,27 @@ namespace IVLab.ABREngine
                 sourceVertCount /= 2;
             }
 
-            // Initialize variables to track scalar "styling" changes
-            Color[] scalars = new Color[numPoints];
+            // Initialize variables to track scalar "styling" changes. Right after
+            // SetupGameObject the vertex colours are already current: skip them.
+            bool colorsCurrent = colorsFor != null && colorsFor == RenderInfo
+                && colorsColorVariable == colorVariable && colorsPatternVariable == patternVariable;
+            Color[] scalars = colorsCurrent ? null : new Color[numPoints];
             Vector4 scalarMin = Vector4.zero;
             Vector4 scalarMax = Vector4.zero;
 
             // Record changes to color scalars if any occured
             if (colorVariable != null && colorVariable.IsPartOf(keyData))
             {
-                var colorScalars = colorVariable.GetArray(keyData);
-                for (int i = 0; i < sourceVertCount; i++)
-                    scalars[i][0] = colorScalars[i];
+                if (!colorsCurrent)
+                {
+                    var colorScalars = colorVariable.GetArray(keyData);
+                    for (int i = 0; i < sourceVertCount; i++)
+                        scalars[i][0] = colorScalars[i];
 
-                // Back faces
-                for (int i = sourceVertCount, j = 0; i < numPoints; i++, j++)
-                    scalars[i][0] = colorScalars[j];
+                    // Back faces
+                    for (int i = sourceVertCount, j = 0; i < numPoints; i++, j++)
+                        scalars[i][0] = colorScalars[j];
+                }
 
                 // Get keydata-specific range, if there is one
                 if (colorVariable?.SpecificRanges.ContainsKey(keyData.Path) == true)
@@ -485,13 +502,16 @@ namespace IVLab.ABREngine
             // Record changes to pattern scalars if any occured
             if (patternVariable != null && patternVariable.IsPartOf(keyData))
             {
-                var patternScalars = patternVariable.GetArray(keyData);
-                for (int i = 0; i < sourceVertCount; i++)
-                    scalars[i][1] = patternScalars[i];
+                if (!colorsCurrent)
+                {
+                    var patternScalars = patternVariable.GetArray(keyData);
+                    for (int i = 0; i < sourceVertCount; i++)
+                        scalars[i][1] = patternScalars[i];
 
-                // Back faces
-                for (int i = sourceVertCount, j = 0; i < numPoints; i++, j++)
-                    scalars[i][1] = patternScalars[j];
+                    // Back faces
+                    for (int i = sourceVertCount, j = 0; i < numPoints; i++, j++)
+                        scalars[i][1] = patternScalars[j];
+                }
 
                 // Get keydata-specific range, if there is one
                 if (patternVariable?.SpecificRanges.ContainsKey(keyData.Path) == true)
@@ -507,10 +527,16 @@ namespace IVLab.ABREngine
             }
 
             // Update the mesh to match recorded scalar changes
-            mesh.name = "SSS:278@" + System.DateTime.Now.ToString();
-            mesh.colors = scalars;
-            mesh.UploadMeshData(false);
-            meshFilter.mesh = mesh;
+            if (!colorsCurrent)
+            {
+                mesh.name = "SSS:278@" + System.DateTime.Now.ToString();
+                mesh.colors = scalars;
+                mesh.UploadMeshData(false);
+                meshFilter.mesh = mesh;
+                colorsFor = RenderInfo;
+                colorsColorVariable = colorVariable;
+                colorsPatternVariable = patternVariable;
+            }
 
             // Opacity currently just uses the alpha channel of the shader's
             // _Color input

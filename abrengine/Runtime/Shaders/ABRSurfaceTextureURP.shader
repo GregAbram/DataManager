@@ -47,7 +47,9 @@ Shader "ABR/SurfaceTexture"
             Name "ForwardLitCustom"
             Tags { "LightMode"="UniversalForward" }
 
-            Cull Back
+            // Two-sided: back faces are drawn here, lit with the normal flipped
+            // (frag), instead of by a second, reversed copy of the mesh.
+            Cull Off
             ZWrite On
             ZTest LEqual
 
@@ -487,14 +489,16 @@ float3 ApplyMainAndAdditionalLights(float3 albedo, float3 positionWS, float3 nor
 }
 #endif
 #if 1 == 1
-half4 frag(Varyings i) : SV_Target
+half4 frag(Varyings i, FRONT_FACE_TYPE facing : FRONT_FACE_SEMANTIC) : SV_Target
 {
     UNITY_SETUP_INSTANCE_ID(i);
     UNITY_SETUP_STEREO_EYE_INDEX_POST_VERTEX(i);
 
     float4 baseColor = CalculateABRTexturedSurfaceColor(i.positionOS, i.absNormalOS, i.color);
 
-    float3 N = normalize(i.normalWS);
+    // A back face is lit with its normal flipped, as the reversed copy of the
+    // mesh used to be.
+    float3 N = normalize(i.normalWS) * IS_FRONT_VFACE(facing, 1.0, -1.0);
 
     // Ambient lighting (SH)
     float3 ambient = SampleSH(N);
@@ -568,7 +572,7 @@ for (uint li = 0u; li < lightCount; li++)
 
             ZWrite On
             ZTest LEqual
-            Cull Back
+            Cull Off
 
             HLSLPROGRAM
             #pragma target 3.0
