@@ -144,6 +144,7 @@ public class ExampleView : MonoBehaviour
         {
             PlaceInFrontOnce();
             StepWithStick();
+            Measure();
         }
         else
         {
@@ -211,7 +212,56 @@ public class ExampleView : MonoBehaviour
             sliderIndex = next;
             heldUntil = Time.unscaledTime + 0.5f;
             MoveTo(times[next]);
+            stepTarget = times[next];
+            stepStarted = Time.realtimeSinceStartup;
         }
+    }
+
+    // Quest: logs memory every 10 s, and the time each thumbstick step takes to
+    // show, with memory then (adb logcat -s Unity | grep Measure).
+    private double stepTarget = double.NaN;
+    private float stepStarted, nextMemoryLog;
+
+    private void Measure()
+    {
+        var shown = CurrentTime?.Invoke() ?? double.NaN;
+        if (!double.IsNaN(stepTarget) && shown == stepTarget)
+        {
+            Debug.Log($"[Measure] step to t={stepTarget:G4} took {Time.realtimeSinceStartup - stepStarted:F2} s; {Memory()}");
+            stepTarget = double.NaN;
+        }
+        if (Time.realtimeSinceStartup >= nextMemoryLog)
+        {
+            nextMemoryLog = Time.realtimeSinceStartup + 10f;
+            Debug.Log($"[Measure] t={shown:G4}; {Memory()}");
+        }
+    }
+
+    // The process's physical memory now and at its peak (from Linux), the C#
+    // heap, and Unity's own allocations, in MB.
+    private static string Memory()
+    {
+        string rss = "?", peak = "?";
+        try
+        {
+            foreach (var line in System.IO.File.ReadAllLines("/proc/self/status"))
+            {
+                if (line.StartsWith("VmRSS:")) rss = Kb(line);
+                else if (line.StartsWith("VmHWM:")) peak = Kb(line);
+            }
+        }
+        catch (Exception)
+        {
+        }
+        long mb = 1024 * 1024;
+        return $"resident {rss} MB, peak {peak} MB, C# heap {GC.GetTotalMemory(false) / mb} MB, " +
+               $"Unity {UnityEngine.Profiling.Profiler.GetTotalAllocatedMemoryLong() / mb} MB";
+    }
+
+    private static string Kb(string line)
+    {
+        var parts = line.Split((char[])null, StringSplitOptions.RemoveEmptyEntries);
+        return parts.Length > 1 && long.TryParse(parts[1], out var kb) ? (kb / 1024).ToString() : "?";
     }
 
     private void Turn()
