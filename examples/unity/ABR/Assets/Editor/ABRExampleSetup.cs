@@ -44,6 +44,7 @@ public static class ABRExampleSetup
         config.defaultNanColor = Color.yellow;
         config.scale = 1;
         config.dataManager = new ABRConfig.DataManagerOptions { discovery = true, fitToBounds = true };
+        config.picking = false;
         AssetDatabase.CreateAsset(config, ConfigPath);
         return config;
     }

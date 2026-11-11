@@ -172,6 +172,26 @@ namespace IVLab.ABREngine
         /// Provides access to all of the ABRConfig options that were loaded in at startup
         /// </summary>
         public ABRConfig Config;
+
+        /// <summary>
+        /// Whether surfaces, ribbons and glyphs have colliders, so they can be
+        /// picked with a ray. Building colliders takes most of an update for
+        /// large data, so turn it on only while picking. Turning it on rebuilds
+        /// every data impression; turning it off removes their colliders.
+        /// Starts as <c>Config.picking</c>.
+        /// </summary>
+        public bool Picking
+        {
+            get => Config.picking;
+            set
+            {
+                if (Config.picking == value) return;
+                Config.picking = value;
+                foreach (var impression in GetAllDataImpressions() ?? new List<IDataImpression>())
+                    impression.RenderHints.DataChanged = true;
+                Render();
+            }
+        }
         /// <summary>
         /// JSON representation of the state that has been previously loaded into ABR
         /// </summary>

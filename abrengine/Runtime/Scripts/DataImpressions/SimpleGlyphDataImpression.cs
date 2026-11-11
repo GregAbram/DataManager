@@ -593,7 +593,8 @@ namespace IVLab.ABREngine
             colliders = new GameObject("Glyph Colliders");
             colliders.transform.SetParent(currentGameObject.transform, false);
             
-            if (positions != null)
+            // One collider object per glyph: only while picking (ABREngine.Picking).
+            if (positions != null && ABREngine.Instance.Picking)
             {
                 for (int i = 0; i < positions.Length; i++)
                 {

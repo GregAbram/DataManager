@@ -160,6 +160,10 @@ namespace IVLab.ABREngine
         [Tooltip("Color for highlighted geometries")]
         public Color hiliteColor;
 
+        [Tooltip("Give surfaces, ribbons and glyphs colliders, so they can be picked with a ray. " +
+                 "Building them takes most of an update for large data. Can be changed while running: ABREngine.Instance.Picking.")]
+        public bool picking = true;
+
         [Tooltip("Default color for NaN values")]
         public Color defaultNanColor;
 

@@ -360,12 +360,20 @@ namespace IVLab.ABREngine
                 instanceId.id = -1;
             }
 #else
-            if (!currentGameObject.TryGetComponent<MeshCollider>(out MeshCollider collider))
+            // Picking needs a collider; without picking, drop any left from before.
+            MeshCollider collider = null;
+            if (!ABREngine.Instance.Picking)
+            {
+                if (currentGameObject.TryGetComponent<MeshCollider>(out MeshCollider unused))
+                    UnityEngine.Object.Destroy(unused);
+            }
+            else if (!currentGameObject.TryGetComponent<MeshCollider>(out collider))
             {
                 collider = currentGameObject.gameObject.AddComponent<MeshCollider>();
                 collider.sharedMesh = meshFilter.mesh;
                 collider.name = "ABR Surface";
-                InstanceId instanceId = currentGameObject.gameObject.AddComponent<InstanceId>();
+                if (!currentGameObject.TryGetComponent<InstanceId>(out InstanceId instanceId))
+                    instanceId = currentGameObject.gameObject.AddComponent<InstanceId>();
                 instanceId.id = -1;
             }
 #endif
@@ -411,8 +419,11 @@ namespace IVLab.ABREngine
 
             // Re-enabling makes the collider pick up the new mesh; an empty
             // mesh (the data is absent at this time) gets no collider.
-            collider.enabled = false;
-            collider.enabled = meshFilter.mesh != null && meshFilter.mesh.vertexCount > 0;
+            if (collider != null)
+            {
+                collider.enabled = false;
+                collider.enabled = meshFilter.mesh != null && meshFilter.mesh.vertexCount > 0;
+            }
             
             base.SetupGameObject(currentGameObject);
         }

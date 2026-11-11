@@ -539,8 +539,9 @@ namespace IVLab.ABREngine
                 meshFilter.mesh = mesh;
                 meshRenderer.material = ImpressionMaterials[0];            
                 
-                // PhysX rejects a collider without area (e.g. a two-point line's ribbon).
-                if (!HasArea(lineResources.vertices[i], lineResources.indices[i]))
+                // Colliders only while picking (ABREngine.Picking). PhysX rejects
+                // a collider without area (e.g. a two-point line's ribbon).
+                if (!ABREngine.Instance.Picking || !HasArea(lineResources.vertices[i], lineResources.indices[i]))
                     continue;
 
                 GameObject colliderObject = new GameObject();

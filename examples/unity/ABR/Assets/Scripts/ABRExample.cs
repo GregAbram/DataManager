@@ -16,6 +16,9 @@ public class ABRExample : MonoBehaviour
         engine.Config.dataManager.port = ExampleView.SavedPort;
         // A store in the app's folder is served in-process, with no DataManager.
         engine.Config.dataManager.store = ExampleView.LocalStore ?? "";
+        // Nothing here picks, and colliders take most of an update for large
+        // data. An app that picks sets ABREngine.Instance.Picking while it does.
+        engine.Config.picking = false;
 
         var view = FindAnyObjectByType<ExampleView>();
         view.AddressEntered += (host, port) => engine.SetDataSource(new ABRConfig.DataManagerOptions
