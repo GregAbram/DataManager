@@ -46,7 +46,7 @@ namespace ParaViewLink
         public bool FollowLive = true;
 
         [Header("Coordinates")]
-        [Tooltip("Fit the domain bounds into this SimContainer.")]
+        [Tooltip("Fit the domain bounds into this SimContainer: its longest side spans the container, keeping its proportions.")]
         public bool AutoComputeTransform = true;
 
         [Header("Appearance")]
@@ -101,6 +101,8 @@ namespace ParaViewLink
             public GameObject Go;
             public MeshRenderer Renderer;
             public Mesh Mesh;
+            public Vector3 Origin;     // of the mesh's vertices (BuiltMesh.Origin, Unit)
+            public float Unit = 1f;
         }
 
         private sealed class MeshPair
@@ -424,8 +426,10 @@ namespace ParaViewLink
                     {
                         if (!_pairs.TryGetValue(m.Name, out var pair)) _pairs[m.Name] = pair = CreatePair(m.Name);
                         Upload(pair.Back.Mesh, m);
+                        pair.Back.Origin = m.Origin;
+                        pair.Back.Unit = m.Unit;
                         pair.Back.Renderer.sharedMaterial = m.ColorBy != null ? VarMaterial(m.ColorBy) : SolidMaterial();
-                        ApplyCoordTransform(pair.Back.Go.transform);
+                        ApplyCoordTransform(pair.Back);
                         pair.Shown = m;
                         swapped.Add(pair);
                     }
@@ -469,9 +473,9 @@ namespace ParaViewLink
                 md.GetIndexData<int>().CopyFrom(m.Indices);
             }
             md.subMeshCount = 1;
-            md.SetSubMesh(0, new SubMeshDescriptor(0, m.Indices.Length) { bounds = m.Bounds, vertexCount = m.Vertices.Length }, ApplyFlags);
+            md.SetSubMesh(0, new SubMeshDescriptor(0, m.Indices.Length) { bounds = m.LocalBounds, vertexCount = m.Vertices.Length }, ApplyFlags);
             Mesh.ApplyAndDisposeWritableMeshData(array, mesh, ApplyFlags);
-            mesh.bounds = m.Bounds;
+            mesh.bounds = m.LocalBounds;
         }
 
         private MeshPair CreatePair(string name)
@@ -550,22 +554,27 @@ namespace ParaViewLink
         private void ComputeCoordTransform()
         {
             if (!AutoComputeTransform) return;
+            // One scale for every axis, from the longest side, so the data keeps
+            // its proportions: it fits the container without being stretched.
             Vector3 size = _pvBounds.size;
-            for (int i = 0; i < 3; i++) if (size[i] < 1e-10f) size[i] = Mathf.Max(size.x, size.y, size.z, 1e-10f);
-            _coordScale = new Vector3(1f / size.x, 1f / size.y, 1f / size.z);
+            float longest = Mathf.Max(size.x, size.y, size.z, 1e-10f);
+            _coordScale = Vector3.one / longest;
             _coordPos = -Vector3.Scale(_pvBounds.center, _coordScale);
             foreach (var p in _pairs.Values)
             {
-                ApplyCoordTransform(p.Front.Go.transform);
-                ApplyCoordTransform(p.Back.Go.transform);
+                ApplyCoordTransform(p.Front);
+                ApplyCoordTransform(p.Back);
             }
         }
 
-        private void ApplyCoordTransform(Transform t)
+        // The container's transform of the data (_coordPos, _coordScale), applied
+        // to a mesh whose vertices are stored as (p - Origin) / Unit.
+        private void ApplyCoordTransform(MeshInstance inst)
         {
-            t.localPosition = _coordPos;
+            var t = inst.Go.transform;
+            t.localPosition = _coordPos + Vector3.Scale(_coordScale, inst.Origin);
             t.localRotation = Quaternion.identity;
-            t.localScale = _coordScale;
+            t.localScale = _coordScale * inst.Unit;
         }
     }
 }

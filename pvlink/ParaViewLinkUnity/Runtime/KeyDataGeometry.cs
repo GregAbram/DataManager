@@ -30,7 +30,13 @@ namespace ParaViewLink
         public string Name;
         public ScalarVertex[] Vertices;
         public int[] Indices;
-        public Bounds Bounds;
+        public Bounds Bounds;      // in the data's frame
+        // Vertices are stored as (p - Origin) / Unit, about ±0.5, so they keep
+        // float precision however large the data's coordinates, and PhysX
+        // accepts them for colliders. The GameObject's transform undoes it.
+        public Vector3 Origin;
+        public float Unit = 1f;
+        public Bounds LocalBounds; // of the stored vertices
         public string ColorBy;     // variable whose colormap/material to use, or null
         public DMKeyData Source;   // kept so a colormap range change can rebuild it
     }
@@ -88,6 +94,13 @@ namespace ParaViewLink
             m.ColorBy = values != null ? kd.ColorBy : null;
             m.Source = kd;
             m.Bounds = ComputeBounds(m.Vertices);
+            float extent = Mathf.Max(m.Bounds.size.x, m.Bounds.size.y, m.Bounds.size.z);
+            m.Origin = m.Bounds.center;
+            m.Unit = extent > 1e-20f ? extent : 1f;
+            float inv = 1f / m.Unit;
+            for (int i = 0; i < m.Vertices.Length; i++)
+                m.Vertices[i].Position = (m.Vertices[i].Position - m.Origin) * inv;
+            m.LocalBounds = new Bounds(Vector3.zero, m.Bounds.size * inv);
             return m;
         }
 
