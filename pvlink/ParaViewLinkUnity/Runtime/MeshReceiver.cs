@@ -59,6 +59,11 @@ namespace ParaViewLink
         [Tooltip("Radius of drawn lines, as a fraction of the domain diagonal.")]
         public float LineWidth = 0.0015f;
 
+        [Header("Picking")]
+        [Tooltip("Give each mesh shown a collider, so it can be picked with a ray (see TryGetItem). " +
+                 "Colliders are baked on a worker thread: a mesh becomes pickable a moment after it appears.")]
+        [SerializeField] private bool picking = false;
+
         [Header("Debug")]
         public bool VerboseLogging = false;
 
@@ -74,6 +79,39 @@ namespace ParaViewLink
         public double[] Timesteps { get; private set; } = new double[0];
         public double CurrentTime { get; private set; }
         public DMClient Client => _client;
+
+        /// <summary>
+        /// Whether the meshes shown have colliders, so they can be picked with
+        /// a ray. Can be changed at any time: turning it on bakes colliders for
+        /// what is shown, turning it off removes them. Each new mesh gets its
+        /// collider a moment after it appears, baked off the main thread.
+        /// </summary>
+        public bool Picking
+        {
+            get => picking;
+            set
+            {
+                if (picking == value) return;
+                picking = value;
+                foreach (var p in _pairs.Values)
+                {
+                    RemoveCollider(p.Back);
+                    if (picking) Bake(p.Front);
+                    else RemoveCollider(p.Front);
+                }
+            }
+        }
+
+        /// <summary>
+        /// The DataManager item shown by a GameObject, such as the one a ray hit
+        /// (RaycastHit.collider.gameObject): its full key, e.g.
+        /// <c>Org/Project/KeyData/Contour</c>.
+        /// </summary>
+        public bool TryGetItem(GameObject go, out string key)
+        {
+            key = null;
+            return go != null && _itemByObject.TryGetValue(go, out key);
+        }
 
         /// <summary>Moves every client of the state to time t.</summary>
         public void MoveTo(double t) => _client?.MoveTo(t);
@@ -101,6 +139,7 @@ namespace ParaViewLink
             public GameObject Go;
             public MeshRenderer Renderer;
             public Mesh Mesh;
+            public Task Bake;          // baking Mesh for a collider, on a worker thread
             public Vector3 Origin;     // of the mesh's vertices (BuiltMesh.Origin, Unit)
             public float Unit = 1f;
         }
@@ -130,6 +169,9 @@ namespace ParaViewLink
         private readonly Dictionary<string, Texture2D> _textures = new Dictionary<string, Texture2D>();
         private readonly Dictionary<string, Material> _materials = new Dictionary<string, Material>();
         private readonly Dictionary<string, bool> _visible = new Dictionary<string, bool>();
+        private readonly Dictionary<GameObject, string> _itemByObject = new Dictionary<GameObject, string>();
+        // Meshes replaced while a bake still read them; destroyed when it ends.
+        private readonly List<(Task bake, Mesh mesh)> _orphans = new List<(Task, Mesh)>();
         private Material _solidMaterial;
         private Bounds _pvBounds;          // Unity frame
         private bool _haveBounds;
@@ -279,6 +321,7 @@ namespace ParaViewLink
 
         private void Update()
         {
+            FinishBakes();
             if (_client == null) return;
             if (_pendingBuild != null)
             {
@@ -380,6 +423,8 @@ namespace ParaViewLink
                 DMAddress.Split(key, out string project, out string type, out string name);
                 if (type == "KeyData" && _pairs.TryGetValue(key, out var pair))
                 {
+                    _itemByObject.Remove(pair.Front.Go);
+                    _itemByObject.Remove(pair.Back.Go);
                     SafeDestroy(pair.Parent);
                     _pairs.Remove(key);
                 }
@@ -425,6 +470,7 @@ namespace ParaViewLink
                     try
                     {
                         if (!_pairs.TryGetValue(m.Name, out var pair)) _pairs[m.Name] = pair = CreatePair(m.Name);
+                        ReplaceIfBaking(pair.Back);
                         Upload(pair.Back.Mesh, m);
                         pair.Back.Origin = m.Origin;
                         pair.Back.Unit = m.Unit;
@@ -440,7 +486,12 @@ namespace ParaViewLink
                     }
                 }
             }
-            foreach (var p in swapped) p.Swap();
+            foreach (var p in swapped)
+            {
+                p.Swap();
+                RemoveCollider(p.Back);   // hidden now, and the next batch overwrites it
+                if (picking) Bake(p.Front);
+            }
             foreach (var kv in _pairs)
                 kv.Value.Front.Renderer.enabled = !_visible.TryGetValue(kv.Key, out var v) || v;
 
@@ -484,7 +535,65 @@ namespace ParaViewLink
             var parent = new GameObject(label + "_Pair");
             parent.transform.SetParent(transform, false);
             var pair = new MeshPair { Parent = parent, Front = MakeInstance(label + "_A", parent), Back = MakeInstance(label + "_B", parent) };
+            _itemByObject[pair.Front.Go] = name;
+            _itemByObject[pair.Back.Go] = name;
             return pair;
+        }
+
+        // ──────────────────────────────────── Picking ───────────────────
+
+        // Bakes the mesh for physics on a worker thread; FinishBakes attaches the
+        // collider, which then costs almost nothing on the main thread.
+        private static void Bake(MeshInstance inst)
+        {
+            if (inst.Mesh == null || inst.Mesh.vertexCount == 0) return;
+            if (inst.Bake != null && !inst.Bake.IsCompleted) return;   // it attaches when it ends
+            int id = inst.Mesh.GetInstanceID();
+            inst.Bake = Task.Run(() => Physics.BakeMesh(id, false));
+        }
+
+        private void FinishBakes()
+        {
+            foreach (var p in _pairs.Values)
+            {
+                foreach (var inst in new[] { p.Front, p.Back })
+                {
+                    if (inst.Bake == null || !inst.Bake.IsCompleted) continue;
+                    if (inst.Bake.IsFaulted)
+                        Debug.LogWarning($"[ParaViewLink] baking a collider: {inst.Bake.Exception?.GetBaseException().Message}");
+                    inst.Bake = null;
+                    // Only the mesh shown is pickable; a bake that ended after a
+                    // swap, or after picking was turned off, is dropped.
+                    if (!picking || inst != p.Front) continue;
+                    var collider = inst.Go.GetComponent<MeshCollider>();
+                    if (collider == null) collider = inst.Go.AddComponent<MeshCollider>();
+                    collider.sharedMesh = null;
+                    collider.sharedMesh = inst.Mesh;
+                }
+            }
+            for (int i = _orphans.Count - 1; i >= 0; i--)
+            {
+                if (!_orphans[i].bake.IsCompleted) continue;
+                SafeDestroy(_orphans[i].mesh);
+                _orphans.RemoveAt(i);
+            }
+        }
+
+        private static void RemoveCollider(MeshInstance inst)
+        {
+            var collider = inst.Go.GetComponent<MeshCollider>();
+            if (collider != null) SafeDestroy(collider);
+        }
+
+        // A mesh still being baked must not change under the bake: upload into a
+        // new one instead, and destroy the old one when the bake ends.
+        private void ReplaceIfBaking(MeshInstance inst)
+        {
+            if (inst.Bake == null || inst.Bake.IsCompleted) return;
+            _orphans.Add((inst.Bake, inst.Mesh));
+            inst.Bake = null;
+            inst.Mesh = new Mesh { name = inst.Go.name };
+            inst.Go.GetComponent<MeshFilter>().sharedMesh = inst.Mesh;
         }
 
         private static MeshInstance MakeInstance(string name, GameObject parent)
