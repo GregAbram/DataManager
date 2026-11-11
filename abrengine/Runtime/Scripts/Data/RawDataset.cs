@@ -24,6 +24,7 @@ using System.Collections.Generic;
 using UnityEngine;
 using System.Linq;
 using System.Text.RegularExpressions;
+using DataManager;
 
 
 namespace IVLab.ABREngine
@@ -359,6 +360,74 @@ namespace IVLab.ABREngine
 
             LoadByteData(bytes);
         } 
+
+        /// <summary>
+        /// Filled straight from KeyData read in place (DMKeyDataView, a
+        /// DataManager item left in native memory), each array written once.
+        /// The same result as the byte[] constructor on that item with its
+        /// positions' z negated (DMDataSource.ToRawDataset): positions get z
+        /// negated, then ABRConfig center and scale; vectors get z negated.
+        /// </summary>
+        public RawDataset(JsonHeader jh, DMKeyDataView view)
+        {
+            info = jh;
+            bool voxels = info.meshTopology == DataTopology.Voxels;
+            int n = info.num_points;
+            if (voxels)
+            {
+                dimensions = new Vector3Int(info.dimensions[0], info.dimensions[1], info.dimensions[2]);
+            }
+            else
+            {
+                Vector3 center = ABREngine.Instance.Config.center;
+                float scale = (float)ABREngine.Instance.Config.scale;
+                var pos = view.Positions;
+                vertexArray = new Vector3[n];
+                for (int i = 0; i < n; i++)
+                    vertexArray[i] = new Vector3((pos[3 * i] - center.x) * scale,
+                                                 (pos[3 * i + 1] - center.y) * scale,
+                                                 (-pos[3 * i + 2] - center.z) * scale);
+            }
+
+            // Cells arrive as {count, ids..., count, ids...}; ABR keeps the ids
+            // in indexArray with each cell's offset and count.
+            var cells = view.Cells;
+            int numCells = info.num_cells;
+            long numIndices = 0;
+            if (info.meshTopology == DataTopology.Points || voxels)
+                numIndices = numCells;
+            else
+                for (int c = 0, i = 0; c < numCells; c++) { numIndices += cells[i]; i += cells[i] + 1; }
+            cellIndexOffsets = new int[numCells];
+            cellIndexCounts = new int[numCells];
+            indexArray = new int[numIndices];
+            int src = 0, dst = 0;
+            for (int c = 0; c < numCells; c++)
+            {
+                cellIndexOffsets[c] = dst;
+                cellIndexCounts[c] = cells[src++];
+                for (int p = 0; p < cellIndexCounts[c]; p++) indexArray[dst++] = cells[src++];
+            }
+
+            bounds = info.bounds;
+            scalarArrayNames = info.scalarArrayNames;
+            vectorArrayNames = info.vectorArrayNames;
+            scalarMins = info.scalarMins;
+            scalarMaxes = info.scalarMaxes;
+
+            scalarArrays = new SerializableFloatArray[scalarArrayNames.Length];
+            for (int i = 0; i < scalarArrays.Length; i++)
+                scalarArrays[i] = new SerializableFloatArray { array = view.Scalar(scalarArrayNames[i]).ToArray() };
+
+            vectorArrays = new SerializableVectorArray[vectorArrayNames.Length];
+            for (int i = 0; i < vectorArrays.Length; i++)
+            {
+                var v = view.Vector(vectorArrayNames[i]);
+                var a = new Vector3[v.Length / 3];
+                for (int j = 0; j < a.Length; j++) a[j] = new Vector3(v[3 * j], v[3 * j + 1], -v[3 * j + 2]);
+                vectorArrays[i] = new SerializableVectorArray { array = a };
+            }
+        }
 
         /// <summary>
         /// A dataset with no points and the same topology, array names and

@@ -106,7 +106,7 @@ namespace IVLab.ABREngine
             {
                 string store = Path.IsPathRooted(o.store) || abrRoot == null ? o.store : Path.Combine(abrRoot, o.store);
                 Debug.Log($"[ABR DataManager] serving store {store}, state '{o.state}'");
-                Attach(DMClient.OpenStore(store, o.state ?? "", decodeKeyData: false));
+                Attach(DMClient.OpenStore(store, o.state ?? "", nativeKeyData: true));
             }
             else if (!string.IsNullOrEmpty(o.host))
             {
@@ -123,7 +123,7 @@ namespace IVLab.ABREngine
             Client?.Dispose();
             Debug.Log($"[ABR DataManager] connecting to {host}:{port}, state '{_opts.state}'");
             Attach(DMClient.Connect(host, port, _opts.state ?? "", "ABR " + SystemInfo.deviceName,
-                                    compress: _opts.compress, decodeKeyData: false));
+                                    compress: _opts.compress, nativeKeyData: true));
         }
 
         private void Attach(DMClient c)
@@ -343,7 +343,8 @@ namespace IVLab.ABREngine
             var visAssets = new List<DMItem>();
             foreach (var it in b.Items.Values)
             {
-                if (it.Type == "KeyData" && it.Data != null) items.Add(it);
+                if (it.Type == "KeyData" && it.View != null) items.Add(it);   // read in place (nativeKeyData)
+                else if (it.Type == "KeyData" && it.DecodeError != null) Debug.LogWarning($"[ABR DataManager] {it.Key}: {it.DecodeError}");
                 else if (it.Type == "VisAsset" && it.Files != null) visAssets.Add(it);
                 else if (it.Type == "Bounds" && it.Bounds != null) _bounds[it.Project] = it.Bounds.Value;
             }
@@ -382,8 +383,9 @@ namespace IVLab.ABREngine
                 foreach (var it in items)
                 {
                     var r = new Built { Path = it.Key };
-                    try { r.Data = ToRawDataset(it.Meta, it.Data); }
+                    try { r.Data = ToRawDataset(it.Meta, it.View); }
                     catch (Exception e) { r.Error = e.Message; }
+                    finally { it.Native.Dispose(); }   // the native bytes are no longer needed
                     built.Add(r);
                 }
                 return built;
@@ -470,6 +472,15 @@ namespace IVLab.ABREngine
         /// to do. Vectors stay in the ParaView frame; RawDataset negates their z
         /// when it decodes them.
         /// </summary>
+        public static RawDataset ToRawDataset(string meta, DMKeyDataView view)
+        {
+            var hdr = JsonUtility.FromJson<RawDataset.JsonHeader>(meta);
+            var c = hdr.bounds.center;
+            hdr.bounds.center = new Vector3(c.x, c.y, -c.z);
+            return new RawDataset(hdr, view);   // checked against the header by the view
+        }
+
+        /// <summary>The same, from bytes copied into C# (for KeyData not read in place).</summary>
         public static RawDataset ToRawDataset(string meta, byte[] data)
         {
             var hdr = JsonUtility.FromJson<RawDataset.JsonHeader>(meta);
