@@ -7,7 +7,8 @@ using UnityEngine.InputSystem.XR;
 //   Editor and iOS: a plain camera. Drag turns the data; scroll or pinch zooms.
 //     An address box names the DataManager; left empty, it is found by discovery.
 //   Quest: the camera follows the headset, and the data is placed in front of
-//     you when the app starts. The DataManager is found by discovery. The right
+//     you when the app starts. The DataManager is the one named in
+//     /sdcard/DataManager/address.txt, else found by discovery. The right
 //     thumbstick steps through time: right for the next timestep, left for the
 //     previous.
 //   Everywhere: with a folder named store in the app's own folder, or on Quest
@@ -99,9 +100,75 @@ public class ExampleView : MonoBehaviour
         return false;
     }
 
-    // The saved address, "" for discovery. Read this before the renderer starts.
-    public static string SavedHost => Split(PlayerPrefs.GetString(AddressKey, "")).host;
-    public static int SavedPort => Split(PlayerPrefs.GetString(AddressKey, "")).port;
+    // On Quest, a DataManager address for every example app, so a lab can point
+    // its headsets at its dm without rebuilding:
+    //   adb shell "echo 10.0.0.49 > /sdcard/DataManager/address.txt"
+    // The first line that isn't empty or a # comment: host or host:port.
+    public const string AddressFile = "/sdcard/DataManager/address.txt";
+
+    // The address to use, "" for none: the address file (Quest), else the one
+    // typed in the app. With none, the renderer's own setting is kept (else
+    // discovery). Read this before the renderer starts.
+    public static string SavedHost => Split(Address).host;
+    public static int SavedPort => Split(Address).port;
+
+    private static string savedAddress;   // read once per launch
+    private static string Address => savedAddress ?? (savedAddress = ReadAddress());
+
+    private static string ReadAddress()
+    {
+        if (Application.platform == RuntimePlatform.Android)
+        {
+            if (System.IO.File.Exists(AddressFile))
+            {
+                try
+                {
+                    foreach (var line in System.IO.File.ReadAllLines(AddressFile))
+                    {
+                        var text = line.Trim();
+                        if (text.Length > 0 && !text.StartsWith("#"))
+                        {
+                            Debug.Log($"[Example] DataManager address {text}, from {AddressFile}");
+                            return text;
+                        }
+                    }
+                }
+                catch (Exception e)
+                {
+                    Debug.LogWarning($"[Example] can't read {AddressFile}: {e.Message}");
+                }
+            }
+            else
+            {
+                WarnIfNoAllFilesAccess();
+            }
+        }
+        return PlayerPrefs.GetString(AddressKey, "");
+    }
+
+    // Without All files access Android hides the files in /sdcard/DataManager,
+    // so a missing address file or store may only be invisible.
+    private static bool warnedAccess;
+
+    private static void WarnIfNoAllFilesAccess()
+    {
+        if (warnedAccess || !System.IO.Directory.Exists("/sdcard/DataManager")) return;
+        bool granted;
+        try
+        {
+            using (var env = new AndroidJavaClass("android.os.Environment"))
+                granted = env.CallStatic<bool>("isExternalStorageManager");
+        }
+        catch (Exception)
+        {
+            return;
+        }
+        if (granted) return;
+        warnedAccess = true;
+        Debug.LogWarning($"[Example] /sdcard/DataManager is there but this app can't read its files " +
+            $"(address.txt, store). Grant All files access: adb shell appops set {Application.identifier} " +
+            "MANAGE_EXTERNAL_STORAGE allow");
+    }
 
     private static (string host, int port) Split(string text)
     {

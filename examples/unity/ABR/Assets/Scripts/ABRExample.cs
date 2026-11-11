@@ -12,8 +12,13 @@ public class ABRExample : MonoBehaviour
         var engine = GetComponent<ABREngine>();
         // A copy, so running doesn't change the asset in the project.
         engine.Config = Instantiate(engine.Config);
-        engine.Config.dataManager.host = ExampleView.SavedHost;
-        engine.Config.dataManager.port = ExampleView.SavedPort;
+        // An address from the address file or typed in the app; else the
+        // config's own setting, else discovery.
+        if (ExampleView.SavedHost.Length > 0)
+        {
+            engine.Config.dataManager.host = ExampleView.SavedHost;
+            engine.Config.dataManager.port = ExampleView.SavedPort;
+        }
         // A store in the app's folder is served in-process, with no DataManager.
         engine.Config.dataManager.store = ExampleView.LocalStore ?? "";
         // Nothing here picks, and colliders take most of an update for large

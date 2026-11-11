@@ -17,8 +17,13 @@ public class PVLinkExample : MonoBehaviour
     private void Awake()
     {
         receiver = GetComponent<MeshReceiver>();
-        receiver.DataManagerHost = ExampleView.SavedHost;
-        receiver.DataManagerPort = ExampleView.SavedPort;
+        // An address from the address file or typed in the app; else the
+        // receiver's own (Inspector) setting, else discovery.
+        if (ExampleView.SavedHost.Length > 0)
+        {
+            receiver.DataManagerHost = ExampleView.SavedHost;
+            receiver.DataManagerPort = ExampleView.SavedPort;
+        }
         var store = ExampleView.LocalStore;
         receiver.LocalStorePath = store ?? "";
         receiver.Picking = Application.platform != RuntimePlatform.Android;

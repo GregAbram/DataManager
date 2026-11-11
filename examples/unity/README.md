@@ -25,7 +25,17 @@ Start a DataManager with a project in its store, then:
   LAN, or enter `host` or `host:port` and press Connect.
 - **Quest:** run **Tools > Example > Build Quest**, then install
   `Builds/Quest/<name>.apk`. The data appears 1 m in front of you when the app
-  starts, and the DataManager is found on the LAN.
+  starts, and the DataManager is found on the LAN. To name one instead (a
+  network that blocks discovery, or a lab with several), put its address in
+  `/sdcard/DataManager/address.txt`, which both apps read; no rebuild needed:
+
+  ```bat
+  adb shell "mkdir -p /sdcard/DataManager; echo 10.0.0.49 > /sdcard/DataManager/address.txt"
+  ```
+
+  Use `host` or `host:port`; lines starting with `#` are comments. Each app
+  needs All files access to read it (see Without a DataManager); a store on the
+  headset still comes first.
 - **iOS:** run **Tools > Example > Build iOS** on a Mac, then build `Builds/iOS` in
   Xcode. Drag to turn the data; pinch to zoom. Enter the DataManager's address:
   iOS blocks LAN discovery unless an app has Apple's multicast entitlement.
