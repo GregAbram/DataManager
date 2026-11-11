@@ -10,8 +10,9 @@ using UnityEngine.InputSystem.XR;
 //     you when the app starts. The DataManager is found by discovery. The right
 //     thumbstick steps through time: right for the next timestep, left for the
 //     previous.
-//   Everywhere: with a folder named store in the app's own folder (LocalStore),
-//     the data comes from it, with no DataManager needed.
+//   Everywhere: with a folder named store in the app's own folder, or on Quest
+//     the shared /sdcard/DataManager/store (LocalStore), the data comes from it,
+//     with no DataManager needed.
 public class ExampleView : MonoBehaviour
 {
     private const string AddressKey = "dm_address";
@@ -48,16 +49,54 @@ public class ExampleView : MonoBehaviour
     private int stickDirection;
     private float stickRepeatAt;
 
-    // A store in the app's own folder, served in-process with no dm and no network
-    // (the internal DataManager), or null to use a dm. On Quest the folder is
-    // /sdcard/Android/data/<app id>/files/store. Read this before the renderer starts.
+    // On Quest, a store every example app can use. Reading it needs All files
+    // access, granted with adb (see the README).
+    public const string SharedStore = "/sdcard/DataManager/store";
+
+    // A store served in-process with no dm and no network (the internal
+    // DataManager), or null to use a dm: a store in the app's own folder (on Quest
+    // /sdcard/Android/data/<app id>/files/store), else on Quest the shared store.
+    // Read this before the renderer starts.
     public static string LocalStore
     {
         get
         {
-            var path = System.IO.Path.Combine(Application.persistentDataPath, "store");
-            return System.IO.Directory.Exists(path) ? path : null;
+            var own = System.IO.Path.Combine(Application.persistentDataPath, "store");
+            if (System.IO.Directory.Exists(own))
+            {
+                return own;
+            }
+            if (Application.platform != RuntimePlatform.Android || !System.IO.Directory.Exists(SharedStore))
+            {
+                return null;
+            }
+            if (CanRead(SharedStore))
+            {
+                return SharedStore;
+            }
+            Debug.LogWarning($"[Example] {SharedStore} is there but this app can't read it, so it looks " +
+                $"for a DataManager instead. Grant All files access: adb shell appops set " +
+                $"{Application.identifier} MANAGE_EXTERNAL_STORAGE allow");
+            return null;
         }
+    }
+
+    // Without All files access, Android shows an app the folders in shared storage
+    // but not the files in them.
+    private static bool CanRead(string store)
+    {
+        try
+        {
+            foreach (var file in System.IO.Directory.EnumerateFiles(store, "*", System.IO.SearchOption.AllDirectories))
+            {
+                using (System.IO.File.OpenRead(file)) { }
+                return true;
+            }
+        }
+        catch (Exception)
+        {
+        }
+        return false;
     }
 
     // The saved address, "" for discovery. Read this before the renderer starts.

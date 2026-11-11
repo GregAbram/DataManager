@@ -32,37 +32,35 @@ Start a DataManager with a project in its store, then:
 
 ABR needs a state with ABR styling; `abr_server` adds it to the current state.
 
-## Without a DataManager
-
-An app with a folder named `store` in its own folder serves that store itself
-(the internal DataManager), with no `dm` and no network. Copy a whole store into
-it, including `.states` and `.visassets`, for example the `media\datasets` that
-`dm` serves. Time works the same, but only this app follows it. Delete the folder
-to go back to using `dm`.
-
-- **Quest:** the folder is `/sdcard/Android/data/<app id>/files/store`, where the
-  app id is `edu.utexas.tacc.pvlinkexample` or `edu.utexas.tacc.abrexample`. Push
-  to a temporary folder first, since `adb push` can't make folders inside the
-  app's folder, then let the app read it: the copy belongs to adb's user, and
-  without that the app quietly finds no current state.
-
-  ```bat
-  adb push media\datasets /data/local/tmp/dmstore
-  adb shell "cp -r /data/local/tmp/dmstore /sdcard/Android/data/edu.utexas.tacc.pvlinkexample/files/store"
-  adb shell "chmod -R a+rwX /sdcard/Android/data/edu.utexas.tacc.pvlinkexample/files/store"
-  ```
-
-  Run the app once before copying, so that Android makes its folder.
-  Uninstalling the app deletes the folder, store included.
-
-- **Editor:** the folder is `store` in Unity's `Application.persistentDataPath`.
-
 In the Editor and on iOS, a time bar under the address box appears once the data
 has two or more timesteps. **Play** steps every app following the state through
 them, looping, and **Pause** stops where it is; the slider moves every app to a
 timestep. The time is the DataManager's, so a slider in one app moves the
 others too. On Quest, the right thumbstick steps through the timesteps: right
 for the next, left for the previous; holding it repeats.
+
+## Without a DataManager
+
+An app with a store of its own serves it itself (the internal DataManager), with
+no `dm` and no network. Copy a whole store, including `.states` and
+`.visassets`, for example the `media\datasets` that `dm` serves. Time works the
+same, but only this app follows it. Remove the store to go back to using `dm`.
+
+- **Quest:** both examples use `/sdcard/DataManager/store`. Copy a store there
+  once, and give each app All files access, which reading it needs:
+
+  ```bat
+  adb push media\datasets /sdcard/DataManager/store
+  adb shell appops set edu.utexas.tacc.pvlinkexample MANAGE_EXTERNAL_STORAGE allow
+  adb shell appops set edu.utexas.tacc.abrexample MANAGE_EXTERNAL_STORAGE allow
+  ```
+
+  Grant it again after installing an app afresh. An app that can't read the
+  store says so in its log and looks for `dm` instead. A store in the app's own
+  folder, `/sdcard/Android/data/<app id>/files/store`, comes first, for one app
+  only.
+
+- **Editor:** the folder is `store` in Unity's `Application.persistentDataPath`.
 
 ## Test
 

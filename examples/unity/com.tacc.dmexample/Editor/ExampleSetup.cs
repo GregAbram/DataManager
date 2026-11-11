@@ -150,3 +150,25 @@ public static class ExampleSetup
     }
 #endif
 }
+
+// Quest: the examples share a store in /sdcard/DataManager, and reading files
+// there needs All files access. Declared here; granted with adb (see the README).
+public class ExampleAllFilesAccess : UnityEditor.Android.IPostGenerateGradleAndroidProject
+{
+    private const string Permission = "android.permission.MANAGE_EXTERNAL_STORAGE";
+
+    public int callbackOrder => 0;
+
+    public void OnPostGenerateGradleAndroidProject(string path)
+    {
+        var manifest = Path.Combine(path, "src", "main", "AndroidManifest.xml");
+        var text = File.ReadAllText(manifest);
+        if (text.Contains(Permission))
+        {
+            return;
+        }
+        var at = text.IndexOf("<application", StringComparison.Ordinal);
+        text = text.Insert(at, $"<uses-permission android:name=\"{Permission}\" />\n  ");
+        File.WriteAllText(manifest, text);
+    }
+}
