@@ -3,6 +3,7 @@ using System;
 using System.Collections.Generic;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Threading;
 using UnityEngine;
 
 namespace DataManager
@@ -51,6 +52,8 @@ namespace DataManager
         public Hash128 Hash;
         public string Meta;             // UTF-8 JSON
         public byte[] Data;             // null once decoded into KeyData (to save memory)
+        public DMNativeData Native;     // KeyData with nativeKeyData: the bytes, left in the native library
+        public DMKeyDataView View;      // KeyData with nativeKeyData: read in place from Native
 
         public DMKeyData KeyData;       // Type == "KeyData"
         public DMColormap Colormap;     // Type == "Colormap"
@@ -80,6 +83,129 @@ namespace DataManager
         public float[] scalarMaxes = new float[0];
         public string[] vectorArrayNames = new string[0];
         public DMColorByJson colorBy;
+    }
+
+    /// <summary>
+    /// An item's bytes left in the native library's memory instead of being
+    /// copied into a C# array (DMClient's nativeKeyData). Valid until disposed;
+    /// dispose it as soon as it has been read, from any thread. A forgotten one
+    /// is released by the finalizer.
+    /// </summary>
+    public sealed class DMNativeData : IDisposable
+    {
+        private DMNative.Event _ev;
+        private int _released;
+
+        public IntPtr Pointer { get; }
+        public long Length { get; }
+        public bool Released => Volatile.Read(ref _released) != 0;
+
+        internal DMNativeData(DMNative.Event ev)
+        {
+            _ev = ev;
+            Pointer = ev.data;
+            Length = (long)ev.data_length;
+        }
+
+        /// <summary>The bytes (items up to 2 GB).</summary>
+        public unsafe ReadOnlySpan<byte> Span
+        {
+            get
+            {
+                if (Released) throw new ObjectDisposedException(nameof(DMNativeData));
+                return new ReadOnlySpan<byte>((void*)Pointer, checked((int)Length));
+            }
+        }
+
+        public void Dispose()
+        {
+            Release();
+            GC.SuppressFinalize(this);
+        }
+
+        ~DMNativeData() => Release();
+
+        private void Release()
+        {
+            if (Interlocked.Exchange(ref _released, 1) == 0) DMNative.dm_release(IntPtr.Zero, ref _ev);
+        }
+    }
+
+    /// <summary>
+    /// KeyData read in place from <see cref="DMNativeData"/>, with no copy:
+    /// the same arrays as <see cref="DMKeyData"/>, as spans. In ParaView's frame
+    /// (SPEC.md 4). Valid until its Native is disposed.
+    /// </summary>
+    public sealed class DMKeyDataView
+    {
+        public DMKeyDataMeta Meta;
+        public DMNativeData Native;
+        private int _cellsOffset, _scalarsOffset, _vectorsOffset;
+
+        public DMTopology Topology => (DMTopology)Meta.meshTopology;
+        public int PointCount => Meta.num_points;
+        public string ColorBy => Meta.colorBy != null ? Meta.colorBy.array : null;
+
+        public Bounds Bounds
+        {
+            get
+            {
+                var c = Meta.bounds.m_Center; var e = Meta.bounds.m_Extent;
+                return new Bounds(new Vector3(c.x, c.y, c.z), 2f * new Vector3(e.x, e.y, e.z));
+            }
+        }
+
+        /// <summary>Checks the size against the header (SPEC.md 6.2), as DMKeyData.Decode does.</summary>
+        public static DMKeyDataView From(string meta, DMNativeData native)
+        {
+            var v = new DMKeyDataView { Meta = JsonUtility.FromJson<DMKeyDataMeta>(meta), Native = native };
+            var m = v.Meta;
+            long n = m.num_points;
+            long positions = m.meshTopology == (int)DMTopology.Voxels ? 0 : 3 * n;
+            long need = 4L * (positions + m.num_cell_indices + (long)m.scalarArrayNames.Length * n
+                              + 3L * m.vectorArrayNames.Length * n);
+            if (need != native.Length)
+                throw new FormatException($"KeyData size {native.Length} != {need} expected from its header");
+            if (need > int.MaxValue)
+                throw new FormatException($"KeyData of {need} bytes: items over 2 GB are not supported");
+            v._cellsOffset = (int)(4 * positions);
+            v._scalarsOffset = v._cellsOffset + 4 * m.num_cell_indices;
+            v._vectorsOffset = v._scalarsOffset + 4 * m.scalarArrayNames.Length * (int)n;
+            return v;
+        }
+
+        /// <summary>xyz per point (empty for Voxels).</summary>
+        public ReadOnlySpan<float> Positions => Floats(0, _cellsOffset / 4);
+        /// <summary>VTK legacy cells: count, ids..., count, ids...</summary>
+        public ReadOnlySpan<int> Cells => MemoryMarshal.Cast<byte, int>(Native.Span.Slice(_cellsOffset, 4 * Meta.num_cell_indices));
+
+        /// <summary>A scalar array, one value per point; empty if there is none of that name.</summary>
+        public ReadOnlySpan<float> Scalar(string name)
+        {
+            int i = Array.IndexOf(Meta.scalarArrayNames, name);
+            return i < 0 ? ReadOnlySpan<float>.Empty : Floats(_scalarsOffset / 4 + i * PointCount, PointCount);
+        }
+
+        /// <summary>A vector array, xyz per point; empty if there is none of that name.</summary>
+        public ReadOnlySpan<float> Vector(string name)
+        {
+            int i = Array.IndexOf(Meta.vectorArrayNames, name);
+            return i < 0 ? ReadOnlySpan<float>.Empty : Floats(_vectorsOffset / 4 + 3 * i * PointCount, 3 * PointCount);
+        }
+
+        /// <summary>The colour-by array's range from the header, or false.</summary>
+        public bool ColorRange(out float min, out float max)
+        {
+            min = max = 0;
+            int i = Array.IndexOf(Meta.scalarArrayNames, ColorBy);
+            if (i < 0 || i >= Meta.scalarMins.Length) return false;
+            min = Meta.scalarMins[i];
+            max = Meta.scalarMaxes[i];
+            return true;
+        }
+
+        private ReadOnlySpan<float> Floats(int start, int count) =>
+            MemoryMarshal.Cast<byte, float>(Native.Span).Slice(start, count);
     }
 
     /// <summary>

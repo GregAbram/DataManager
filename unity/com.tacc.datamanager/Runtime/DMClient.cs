@@ -71,6 +71,13 @@ namespace DataManager
         public readonly List<KeyValuePair<string, Hash128>> Manifest = new List<KeyValuePair<string, Hash128>>();
         public readonly Dictionary<string, DMItem> Items = new Dictionary<string, DMItem>();
         public readonly List<string> Removed = new List<string>();
+
+        /// <summary>Releases every item's native bytes (nativeKeyData) not yet
+        /// released. Call once the batch has been applied or dropped.</summary>
+        public void ReleaseNative()
+        {
+            foreach (var it in Items.Values) it.Native?.Dispose();
+        }
     }
 
     /// <summary>
@@ -129,10 +136,14 @@ namespace DataManager
         /// <summary>Connects to a DataManager; reconnects automatically.</summary>
         /// <param name="decodeKeyData">false: KeyData items keep their raw meta/data
         /// (DMItem.Data) for clients with their own decoder, such as ABR.</param>
+        /// <param name="nativeKeyData">KeyData items are not copied into C# at all:
+        /// DMItem.Native holds their bytes in the native library and DMItem.View
+        /// reads them in place. The receiver disposes Native once it has read it
+        /// (or calls DMBatch.ReleaseNative). Overrides decodeKeyData.</param>
         /// <param name="state">The state to follow; "" for the DataManager's current one.</param>
         public static DMClient Connect(string host, int port = 9010, string state = "", string peerName = "",
                                        string token = "", bool compress = false, bool controlOnly = false,
-                                       bool decodeKeyData = true)
+                                       bool decodeKeyData = true, bool nativeKeyData = false)
         {
             CheckLayout();
             uint flags = (compress ? DMNative.WantCompression : 0) | (controlOnly ? DMNative.ControlOnly : 0);
@@ -140,18 +151,19 @@ namespace DataManager
                                         string.IsNullOrEmpty(peerName) ? SystemInfo.deviceName : peerName,
                                         token ?? "", flags);
             if (h == IntPtr.Zero) throw new ArgumentException("dm_connect failed");
-            return new DMClient(h, decodeKeyData);
+            return new DMClient(h, decodeKeyData, nativeKeyData);
         }
 
         /// <summary>Serves a local store in-process, with no network (SPEC.md 14.7).</summary>
-        public static DMClient OpenStore(string storePath, string state = "", bool decodeKeyData = true)
+        public static DMClient OpenStore(string storePath, string state = "", bool decodeKeyData = true,
+                                         bool nativeKeyData = false)
         {
             CheckLayout();
             var err = new byte[512];
             var h = DMNative.dm_open_store(storePath, state ?? "", err, (UIntPtr)err.Length);
             if (h == IntPtr.Zero)
                 throw new InvalidOperationException("dm_open_store: " + Encoding.UTF8.GetString(err).TrimEnd('\0'));
-            return new DMClient(h, decodeKeyData);
+            return new DMClient(h, decodeKeyData, nativeKeyData);
         }
 
         /// <summary>Listens for DataManager announcements (blocks for timeoutMs).</summary>
@@ -182,12 +194,13 @@ namespace DataManager
                     $"DataManager: dm_event is {native} bytes natively but {managed} in C#; the plugin and bindings disagree");
         }
 
-        private readonly bool _decodeKeyData;
+        private readonly bool _decodeKeyData, _nativeKeyData;
 
-        private DMClient(IntPtr handle, bool decodeKeyData)
+        private DMClient(IntPtr handle, bool decodeKeyData, bool nativeKeyData)
         {
             _handle = handle;
             _decodeKeyData = decodeKeyData;
+            _nativeKeyData = nativeKeyData;
             _running = true;
             _thread = new Thread(PollLoop) { IsBackground = true, Name = "DataManager poll" };
             _thread.Start();
@@ -230,6 +243,7 @@ namespace DataManager
         /// dropped could not be applied and will be resent.</summary>
         public void Ack(DMBatch batch, IList<string> dropped = null)
         {
+            batch.ReleaseNative();   // shown: native bytes the receiver kept are no longer needed
             var ptrs = new IntPtr[dropped?.Count ?? 0];
             try
             {
@@ -361,9 +375,11 @@ namespace DataManager
                     got = _handle != IntPtr.Zero && DMNative.dm_poll(_handle, ref ev) != 0;
                     if (got)
                     {
+                        _keepEvent = false;
                         try { after = Handle(ref ev); }
                         catch (Exception e) { Debug.LogException(e); }
-                        finally { DMNative.dm_release(_handle, ref ev); }
+                        // An item kept native (nativeKeyData) owns its event now.
+                        finally { if (!_keepEvent) DMNative.dm_release(_handle, ref ev); }
                     }
                 }
                 try { after?.Invoke(); }
@@ -390,6 +406,7 @@ namespace DataManager
                 case DMNative.EvDisconnected:
                 {
                     string reason = DMNative.Str(ev.message);
+                    _building?.ReleaseNative();
                     _building = null;   // a partial batch is never delivered
                     _lastManifest = new HashSet<string>();   // a reconnect starts from nothing
                     Post(() => { IsConnected = false; Disconnected?.Invoke(reason); });
@@ -456,6 +473,15 @@ namespace DataManager
                 case DMNative.EvItem:
                 {
                     if (_building == null) break;
+                    if (_nativeKeyData && DMNative.Str(ev.key).Contains("/KeyData/"))
+                    {
+                        var native = new DMNativeData(ev);
+                        _keepEvent = true;
+                        var kept = NewItem(ref ev);
+                        kept.Native = native;
+                        var into = _building;
+                        return () => { MakeView(kept); into.Items[kept.Key] = kept; };
+                    }
                     var item = CopyItem(ref ev);
                     var batch = _building;
                     return () => { Decode(item); batch.Items[item.Key] = item; };
@@ -464,7 +490,11 @@ namespace DataManager
                 {
                     var b = _building;
                     _building = null;
-                    if (b == null || b.Id != ev.batch_id) break;
+                    if (b == null || b.Id != ev.batch_id)
+                    {
+                        b?.ReleaseNative();
+                        break;
+                    }
                     var now = new HashSet<string>();
                     foreach (var kv in b.Manifest) now.Add(kv.Key);
                     foreach (var k in _lastManifest)
@@ -495,6 +525,38 @@ namespace DataManager
             for (int i = 0; i < names.Length; i++)
                 names[i] = DMNative.Str(Marshal.ReadIntPtr(keys, i * IntPtr.Size));
             return names;
+        }
+
+        private bool _keepEvent;   // poll thread: Handle kept the event (native item)
+
+        // Reads a native item's header and checks its size; on failure the item
+        // carries DecodeError and its bytes are released at once.
+        private static void MakeView(DMItem item)
+        {
+            try
+            {
+                item.View = DMKeyDataView.From(item.Meta, item.Native);
+            }
+            catch (Exception e)
+            {
+                item.DecodeError = e.Message;
+                item.Native.Dispose();
+            }
+        }
+
+        private static DMItem NewItem(ref DMNative.Event ev)
+        {
+            string key = DMNative.Str(ev.key);
+            DMAddress.Split(key, out string project, out string type, out string name);
+            return new DMItem
+            {
+                Key = key,
+                Project = project,
+                Type = type,
+                Name = name,
+                Hash = new Hash128(ev.hash0, ev.hash1),
+                Meta = ev.meta_length > 0 ? DMNative.Str(ev.meta) : "{}",
+            };
         }
 
         private static DMItem CopyItem(ref DMNative.Event ev)
