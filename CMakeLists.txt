@@ -79,6 +79,15 @@ if(DM_BUILD_TOOLS)
     target_link_libraries(dm PRIVATE ws2_32 iphlpapi)
   endif()
 
+  # dm_gen writes a synthetic project into a store, for measuring large data.
+  add_executable(dm_gen tools/dm_gen.cpp ${DM_SOURCES})
+  target_include_directories(dm_gen PRIVATE include src third_party ${zstd_SOURCE_DIR}/lib)
+  target_compile_definitions(dm_gen PRIVATE DM_STATIC_INTERNAL)
+  target_link_libraries(dm_gen PRIVATE libzstd_static Threads::Threads)
+  if(WIN32)
+    target_link_libraries(dm_gen PRIVATE ws2_32 iphlpapi)
+  endif()
+
   # dm_probe is a client written only against the public C API.
   add_executable(dm_probe tools/dm_probe.c)
   target_link_libraries(dm_probe PRIVATE dmcore)
