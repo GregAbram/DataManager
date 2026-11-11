@@ -8,6 +8,8 @@
 #ifdef _WIN32
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#include <iphlpapi.h>
+#include <vector>
 using ssize_t = int;
 #define DM_CLOSE closesocket
 #define DM_SHUT SD_BOTH
@@ -324,7 +326,9 @@ UdpBroadcaster::~UdpBroadcaster() {
 
 // Sends to every interface's directed broadcast address, to loopback (for
 // clients on this machine) and to 255.255.255.255. The limited broadcast
-// alone is not enough: with a VPN up, macOS routes it into the tunnel.
+// alone is not enough: with a VPN up, macOS routes it into the tunnel, and
+// Windows sends it out of one interface only, which may be a virtual one
+// (Hyper-V's Default Switch) rather than the Wi-Fi.
 void UdpBroadcaster::send(const std::string& text) {
     std::vector<in_addr> targets;
     in_addr a;
@@ -332,7 +336,31 @@ void UdpBroadcaster::send(const std::string& text) {
     targets.push_back(a);
     a.s_addr = htonl(INADDR_BROADCAST);
     targets.push_back(a);
-#ifndef _WIN32
+#ifdef _WIN32
+    ULONG size = 16 * 1024;
+    std::vector<char> buf(size);
+    const ULONG flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
+    auto* adapters = reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buf.data());
+    ULONG r = GetAdaptersAddresses(AF_INET, flags, nullptr, adapters, &size);
+    if (r == ERROR_BUFFER_OVERFLOW) {
+        buf.resize(size);
+        adapters = reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buf.data());
+        r = GetAdaptersAddresses(AF_INET, flags, nullptr, adapters, &size);
+    }
+    if (r == NO_ERROR) {
+        for (auto* ad = adapters; ad; ad = ad->Next) {
+            if (ad->OperStatus != IfOperStatusUp || ad->IfType == IF_TYPE_SOFTWARE_LOOPBACK) continue;
+            for (auto* u = ad->FirstUnicastAddress; u; u = u->Next) {
+                const unsigned len = u->OnLinkPrefixLength;
+                if (u->Address.lpSockaddr->sa_family != AF_INET || len == 0 || len > 30) continue;
+                const uint32_t ip = ntohl(reinterpret_cast<sockaddr_in*>(u->Address.lpSockaddr)->sin_addr.s_addr);
+                const uint32_t host = 0xFFFFFFFFu >> len;
+                a.s_addr = htonl(ip | host);
+                targets.push_back(a);
+            }
+        }
+    }
+#else
     ifaddrs* ifs = nullptr;
     if (getifaddrs(&ifs) == 0) {
         for (ifaddrs* i = ifs; i; i = i->ifa_next) {
