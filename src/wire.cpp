@@ -110,6 +110,10 @@ Bytes encode_hello(const Hello& h) {
     w.str(h.project);
     w.str(h.token);
     w.str(h.state);
+    if (!h.dm_ids.empty()) {
+        w.u32(uint32_t(h.dm_ids.size()));
+        for (auto& id : h.dm_ids) w.hash(id);
+    }
     return w.buf;
 }
 
@@ -124,6 +128,10 @@ Hello decode_hello(const Bytes& payload) {
     h.project = r.str();
     h.token = r.str();
     if (r.remaining()) h.state = r.str();
+    if (r.remaining() >= 4) {
+        uint32_t n = r.u32();
+        for (uint32_t i = 0; i < n; ++i) h.dm_ids.push_back(r.hash());
+    }
     return h;
 }
 

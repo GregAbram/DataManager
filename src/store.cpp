@@ -16,6 +16,7 @@
 #ifdef _WIN32
 #include <windows.h>
 #else
+#include <cerrno>
 #include <fcntl.h>
 #include <sys/file.h>
 #include <unistd.h>
@@ -380,6 +381,23 @@ const Entry* ProjectStore::current_at(const std::string& key, double t) const {
     return &*(e - 1);
 }
 
+bool ProjectStore::find_entry(const std::string& key, const Hash128& h, Entry& out) const {
+    std::shared_lock<std::shared_mutex> lk(mu_);
+    auto u = untimed_.find(key);
+    if (u != untimed_.end() && u->second.hash == h) {
+        out = u->second;
+        return true;
+    }
+    auto it = timelines_.find(key);
+    if (it == timelines_.end()) return false;
+    for (auto& e : it->second)
+        if (!e.absent && e.hash == h) {
+            out = e;
+            return true;
+        }
+    return false;
+}
+
 std::vector<SnapshotItem> ProjectStore::snapshot(double t) const {
     std::shared_lock<std::shared_mutex> lk(mu_);
     std::vector<SnapshotItem> out;
@@ -460,8 +478,12 @@ bool ProjectStore::try_lock_writer(const std::string& holder) {
     int fd = ::open(lp.c_str(), O_RDWR | O_CREAT, 0644);
     if (fd < 0) return false;
     if (flock(fd, LOCK_EX | LOCK_NB) != 0) {
-        ::close(fd);
-        return false;
+        // Held by another writer. Some filesystems, such as Android's shared
+        // storage (/sdcard), can't lock at all: write unlocked there.
+        if (errno == EWOULDBLOCK || errno == EAGAIN || errno == EINTR) {
+            ::close(fd);
+            return false;
+        }
     }
     info["pid"] = int(getpid());
     char host[256] = {};

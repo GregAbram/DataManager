@@ -171,6 +171,12 @@ In its own window, and leave it running:
 build-win\dm.exe --store media\datasets
 ```
 
+A `dm` can also cache another one, its upstream: `dm.exe --store cache
+--upstream 10.0.0.49` serves the upstream's data and states to its own apps,
+keeps what it sends in `cache`, and goes on serving that when the upstream can't
+be reached. Such a `dm` takes no data from ParaView; send it to the upstream.
+Chains work too: a `dm` caching one that caches another (SPEC.md 15).
+
 ### Send data from ParaView
 
 1. In ParaView, open **Tools > Manage Plugins > Load New**, choose

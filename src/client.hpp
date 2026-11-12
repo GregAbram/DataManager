@@ -71,7 +71,10 @@ private:
 
 class LocalClient : public ClientCore {
 public:
-    LocalClient(const std::string& store, const std::string& state);
+    // With an upstream host (or discovery), the store is its cache (SPEC.md 15).
+    LocalClient(const std::string& store, const std::string& state, const std::string& upstream_host = "",
+                uint16_t upstream_port = 9010, bool upstream_discovery = false,
+                uint16_t discovery_port = 9011);
     ~LocalClient() override;
     bool send(uint16_t type, const Bytes& payload) override;
     void close() override;

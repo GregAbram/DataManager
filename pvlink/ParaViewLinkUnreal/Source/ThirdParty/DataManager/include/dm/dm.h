@@ -55,7 +55,11 @@ enum dm_event_type {
     DM_EV_STATE_LIST     = 13,  /* message: current state; count, keys: state names */
     DM_EV_TIME_RANGE     = 14,  /* batch_id: request id; time, time_max: overall range;
                                    count, times: every entry time, sorted */
-    DM_EV_DATA_NOTICE    = 15   /* time: newest time written to a project this client wants */
+    DM_EV_DATA_NOTICE    = 15,  /* time: newest time written to a project this client wants */
+    DM_EV_UPSTREAM_STATUS = 16  /* from a DataManager with an upstream (SPEC.md 15.6); code:
+                                   0 online, 1 syncing, 2 offline; message: the DataManager
+                                   that is offline; time: when it was last reached (Unix
+                                   seconds, 0 never) */
 };
 
 /* Sweep modes for dm_sweep. */
@@ -105,6 +109,14 @@ DM_API dm_client* dm_connect(const char* host, uint16_t port, const char* state,
 /* Serves a local store in-process, with no network (SPEC.md 14.7). state as
  * for dm_connect. Returns NULL and fills err (if given) on failure. */
 DM_API dm_client* dm_open_store(const char* store_path, const char* state, char* err, size_t err_len);
+
+/* As dm_open_store, with an upstream DataManager whose data the store caches
+ * (SPEC.md 15): upstream_host and upstream_port, or NULL or "" to find one by
+ * discovery on discovery_port. The cached data is shown while the upstream
+ * can't be reached; DM_EV_UPSTREAM_STATUS says which. */
+DM_API dm_client* dm_open_store_upstream(const char* store_path, const char* state,
+                                         const char* upstream_host, uint16_t upstream_port,
+                                         uint16_t discovery_port, char* err, size_t err_len);
 
 /* Returns 1 and fills *ev if an event was pending, 0 otherwise. */
 DM_API int dm_poll(dm_client* c, dm_event* ev);

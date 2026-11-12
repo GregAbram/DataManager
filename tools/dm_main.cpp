@@ -11,6 +11,8 @@
 //   --no-discovery         do not announce
 //   --name NAME            name to announce (default host name)
 //   --compress-threshold N minimum item size to compress, bytes (default 65536)
+//   --upstream HOST[:PORT] cache another DataManager's data in this store and serve
+//                          it, also while that one can't be reached (SPEC.md 15)
 //   -v, --verbose          log every batch
 
 #include <atomic>
@@ -28,7 +30,8 @@ static std::atomic<bool> g_stop{false};
 
 static void usage() {
     std::cerr << "usage: dm [ls] [--store DIR] [--host ADDR] [--port N] [--discovery-port N]\n"
-                 "          [--no-discovery] [--name NAME] [--compress-threshold N] [-v]\n"
+                 "          [--no-discovery] [--name NAME] [--compress-threshold N]\n"
+                 "          [--upstream HOST[:PORT]] [-v]\n"
                  "          [project]   (ls only)\n";
 }
 
@@ -87,6 +90,15 @@ int main(int argc, char** argv) {
         else if (a == "--no-discovery") srv_opts.discovery = false;
         else if (a == "--name") srv_opts.name = next();
         else if (a == "--compress-threshold") hub_opts.compress_threshold = std::stoul(next());
+        else if (a == "--upstream") {
+            std::string u = next();
+            auto colon = u.rfind(':');
+            if (colon != std::string::npos && u.find(']') == std::string::npos && colon + 1 < u.size()) {
+                hub_opts.upstream_port = uint16_t(std::stoi(u.substr(colon + 1)));
+                u = u.substr(0, colon);
+            }
+            hub_opts.upstream_host = u;
+        }
         else if (a == "-v" || a == "--verbose") hub_opts.verbose = true;
         else if (a == "-h" || a == "--help") { usage(); return 0; }
         else if (ls && a[0] != '-') ls_project = a;

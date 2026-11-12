@@ -7,10 +7,15 @@
 #include <ctime>
 #include <fstream>
 #include <iostream>
+#include <random>
 #include <sstream>
 
 #include "codec.hpp"
 #include "nlohmann/json.hpp"
+
+#ifdef __ANDROID__
+#include <android/log.h>
+#endif
 
 namespace dm {
 
@@ -105,6 +110,7 @@ void ClientSession::close() {
     }
     cv_.notify_all();
     if (c) c->remove_client(this);
+    if (auto up = hub_.upstream()) up->reconcile();
 }
 
 // Switching state keeps what the client holds: it is sent only what it lacks
@@ -139,6 +145,7 @@ void ClientSession::attach(std::shared_ptr<StateClock> clock) {
         }
     }
     post_time_state();
+    if (auto up = hub_.upstream()) up->reconcile();
 }
 
 std::string ClientSession::effective_state() {
@@ -189,8 +196,43 @@ void ClientSession::post_notice(double newest) {
     cv_.notify_all();
 }
 
+void ClientSession::post_status() {
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        status_due_ = true;
+    }
+    cv_.notify_all();
+}
+
+// The cache status of each state (SPEC.md 15.7): 2 (fully held) from a DM with
+// no upstream; with one, 1 for a state held here, else 0. Step 3 of 15.9 will
+// tell fully from partly held.
+void ClientSession::send_state_list(const Bytes* from_upstream) {
+    std::string current;
+    std::vector<std::string> names;
+    if (from_upstream) {
+        Reader r(*from_upstream);
+        current = r.str();
+        uint32_t n = r.u32();
+        for (uint32_t i = 0; i < n; ++i) names.push_back(r.str());
+    } else {
+        current = hub_.current_state();
+        names = hub_.states();
+    }
+    std::vector<std::string> here = from_upstream ? hub_.states() : names;
+    Writer w;
+    w.str(current);
+    w.u32(uint32_t(names.size()));
+    for (auto& s : names) w.str(s);
+    for (auto& s : names) {
+        bool held = std::find(here.begin(), here.end(), s) != here.end();
+        w.u8(!hub_.upstream() ? 2 : held ? 1 : 0);
+    }
+    sink_->send(kStateList, 0, w.buf);
+}
+
 void ClientSession::send_due_messages() {
-    bool state, time, notice;
+    bool state, time, notice, status;
     double notice_t;
     std::shared_ptr<StateClock> c;
     {
@@ -199,7 +241,8 @@ void ClientSession::send_due_messages() {
         time = time_due_;
         notice = notice_due_;
         notice_t = notice_time_;
-        state_due_ = time_due_ = notice_due_ = false;
+        status = status_due_;
+        state_due_ = time_due_ = notice_due_ = status_due_ = false;
         c = clock_;
     }
     if (state) {
@@ -223,6 +266,14 @@ void ClientSession::send_due_messages() {
         w.f64(notice_t);
         sink_->send(kDataNotice, 0, w.buf);
     }
+    if (status && hub_.upstream()) {
+        UpstreamStatus st = hub_.upstream()->status();
+        Writer w;
+        w.u8(st.state);
+        w.str(st.name);
+        w.f64(st.since);
+        sink_->send(kUpstreamStatus, 0, w.buf);
+    }
 }
 
 void ClientSession::sender_loop() {
@@ -235,7 +286,7 @@ void ClientSession::sender_loop() {
                        (clock_.get() != sent_clock_ || clock_->generation() != sent_generation_ ||
                         items_gen_ != sent_items_gen_);
             };
-            cv_.wait(lk, [&] { return closing_ || state_due_ || time_due_ || notice_due_ || due(); });
+            cv_.wait(lk, [&] { return closing_ || state_due_ || time_due_ || notice_due_ || status_due_ || due(); });
             if (closing_) return;
             batch_due = due();
         }
@@ -379,6 +430,35 @@ void ClientSession::on_frame(Frame& f) {
         std::lock_guard<std::mutex> lk(mu_);
         c = clock_;
     }
+    // With an upstream, time commands and requests go up while it can be
+    // reached (SPEC.md 15.2a); writes are refused while it can't.
+    Upstream* up = hub_.upstream();
+    if (up) {
+        switch (f.type) {
+        case kMoveTo:
+        case kSweep:
+            if (c && up->forward_time(c->name(), f.type, f.payload)) return;
+            break;
+        case kGetTimeRange:
+            if (up->forward_request(shared_from_this(), f.type, f.payload)) return;
+            break;
+        case kSaveState:
+        case kSetCurrentState:
+        case kDeleteState:
+        case kPut:
+        case kRemoveUntimed:
+            if (!up->forward_request(shared_from_this(), f.type, f.payload)) {
+                Reader r(f.payload);
+                reply_status(r.u64(), false,
+                             "upstream " + up->name() + " can't be reached; changes are made there");
+            }
+            return;
+        case kListStates:
+            if (up->forward_list_states(shared_from_this())) return;
+            break;
+        default: break;
+        }
+    }
     Reader r(f.payload);
     switch (f.type) {
     case kBatchAck: {
@@ -429,6 +509,7 @@ void ClientSession::on_frame(Frame& f) {
             if (!times.empty()) c->set_time_if_unset(times.back());
         }
         notify();
+        if (up) up->reconcile();
         break;
     }
     case kGetTimeRange: {
@@ -488,15 +569,7 @@ void ClientSession::on_frame(Frame& f) {
         reply_status(id, hub_.delete_state(name, err), err);
         break;
     }
-    case kListStates: {
-        auto list = hub_.states();
-        Writer w;
-        w.str(hub_.current_state());
-        w.u32(uint32_t(list.size()));
-        for (auto& s : list) w.str(s);
-        sink_->send(kStateList, 0, w.buf);
-        break;
-    }
+    case kListStates: send_state_list(nullptr); break;
     case kListProjects: {
         auto list = hub_.projects();
         Writer w;
@@ -654,6 +727,44 @@ void StateClock::data_changed() {
     cv_.notify_all();
 }
 
+bool StateClock::follow(double t, bool sweeping) {
+    bool moved = false, changed = false;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        following_ = true;
+        if (sweeping_ != sweeping) {
+            sweeping_ = sweeping;
+            changed = true;
+        }
+        if (!std::isnan(t) && !(t == time_)) {
+            set_position_locked(t);
+            moved = true;
+        }
+    }
+    if (moved || changed) broadcast_time_state();
+    return moved;
+}
+
+void StateClock::unfollow() {
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (!following_) return;
+        following_ = false;
+        sweeping_ = false;
+    }
+    broadcast_time_state();
+}
+
+void StateClock::wait_ready(const std::atomic<bool>& stop) {
+    std::unique_lock<std::mutex> lk(mu_);
+    for (;;) {
+        bool any;
+        if (stop || stopping_ || every_client_ready_locked(any)) return;
+        // Timed, since a client becoming stalled wakes nobody.
+        cv_.wait_for(lk, std::chrono::milliseconds(100));
+    }
+}
+
 // Every client of the state that counts (ClientSession::paces_locked) has
 // acknowledged the current position. `any`: whether any counted.
 bool StateClock::every_client_ready_locked(bool& any) {
@@ -674,7 +785,7 @@ void StateClock::ticker_loop() {
     using clock = std::chrono::steady_clock;
     std::unique_lock<std::mutex> lk(mu_);
     while (!stopping_) {
-        if (!sweeping_) {
+        if (!sweeping_ || following_) {
             cv_.wait(lk);
             continue;
         }
@@ -815,11 +926,29 @@ Hub::Hub(HubOptions opts) : opts_(std::move(opts)) {
     while (!cur.empty() && (cur.back() == '\n' || cur.back() == '\r' || cur.back() == ' ')) cur.pop_back();
     std::error_code ec;
     if (valid_state_name(cur) && fs::exists(states_dir() / (cur + ".json"), ec)) current_ = cur;
+
+    // This DM's id, kept in its store, so chains can refuse loops (SPEC.md 15.2a).
+    fs::path idf = opts_.store_root / ".dm-id";
+    if (!Hash128::from_hex(read_text(idf).substr(0, 32), id_)) {
+        std::random_device rd;
+        for (auto& b : id_.b) b = uint8_t(rd());
+        try {
+            write_text_atomic(idf, id_.hex());
+        } catch (const std::exception&) {
+        }
+    }
+    if (!opts_.upstream_host.empty() || opts_.upstream_discovery) {
+        upstream_ = std::make_unique<Upstream>(*this, opts_.upstream_host, opts_.upstream_port,
+                                               opts_.upstream_discovery, opts_.discovery_port);
+        log("upstream " + upstream_->name() + "; this store is its cache");
+        upstream_->reconcile();
+    }
 }
 
 Hub::~Hub() { shutdown(); }
 
 void Hub::shutdown() {
+    if (upstream_) upstream_->stop();
     std::map<std::string, std::shared_ptr<StateClock>> cs;
     {
         std::lock_guard<std::mutex> lk(mu_);
@@ -834,7 +963,12 @@ void Hub::log(const std::string& msg, bool verbose_only) {
     char ts[32];
     std::strftime(ts, sizeof ts, "%H:%M:%S", std::localtime(&now));
     std::lock_guard<std::mutex> lk(log_mu_);
+#ifdef __ANDROID__
+    // An app's stderr goes nowhere on Android: adb logcat -s DataManager
+    __android_log_print(ANDROID_LOG_INFO, "DataManager", "%s", msg.c_str());
+#else
     std::cerr << "[dm " << ts << "] " << msg << std::endl;
+#endif
 }
 
 // ---------------------------------------------------------------- data
@@ -1125,6 +1259,59 @@ void Hub::add_project_to_state(const std::string& name, const std::string& proje
     if (changed || made_current) state_changed(name, made_current);
 }
 
+void Hub::apply_upstream_state(const std::string& name, const std::string& text, bool current) {
+    if (!valid_state_name(name) || text.empty()) return;
+    bool content = false, made_current = false;
+    try {
+        std::lock_guard<std::mutex> lk(states_mu_);
+        if (read_text(states_dir() / (name + ".json")) != text) {
+            write_state_file(name, text);
+            content = true;
+        }
+        if (current && name != current_) {
+            write_text_atomic(states_dir() / "current", name);
+            current_ = name;
+            made_current = true;
+        }
+    } catch (const std::exception& e) {
+        log("state " + name + " from upstream not stored: " + e.what());
+        return;
+    }
+    if (made_current) log("current state is " + name + " (from upstream)");
+    if (content || made_current) state_changed(name, made_current);
+}
+
+void Hub::cache_committed() { untimed_changed(); }
+
+void Hub::post_notice_to_state(const std::string& name, double newest) {
+    for (auto& s : sessions()) {
+        std::shared_ptr<StateClock> c;
+        {
+            std::lock_guard<std::mutex> lk(s->mu_);
+            c = s->clock_;
+        }
+        if (c && c->name() == name) s->post_notice(newest);
+    }
+}
+
+void Hub::status_changed() {
+    if (upstream_) {
+        auto st = upstream_->status();
+        log(st.state == kUpstreamOnline ? std::string("upstream online")
+                                        : "upstream " + st.name + (st.state == kUpstreamOffline ? " offline" : " syncing"),
+            true);
+    }
+    for (auto& s : sessions()) s->post_status();
+}
+
+std::vector<Hash128> Hub::ids_below() {
+    std::vector<Hash128> out;
+    for (auto& s : sessions())
+        for (auto& i : s->hello_.dm_ids)
+            if (std::find(out.begin(), out.end(), i) == out.end()) out.push_back(i);
+    return out;
+}
+
 // Sessions on `name` get its new content; when the current state changed,
 // sessions following the current state move to it.
 void Hub::state_changed(const std::string& name, bool current_changed) {
@@ -1172,8 +1359,9 @@ std::shared_ptr<const Bytes> Hub::compressed_item(const std::string& key, const 
     return made;
 }
 
-// WELCOME's last field is the project (sources) or state (clients) attached to.
-static void send_welcome(Sink& sink, const std::string& name) {
+// WELCOME's last fields are the project (sources) or state (clients) attached
+// to, then this DM's id and those above it (SPEC.md 15.7).
+void Hub::send_welcome(Sink& sink, const std::string& name) {
     Writer w;
     w.u16(kProtocolMajor);
     w.u16(kProtocolMinor);
@@ -1181,6 +1369,11 @@ static void send_welcome(Sink& sink, const std::string& name) {
     static std::atomic<uint64_t> next_session{1};
     w.u64(next_session++);
     w.str(name);
+    std::vector<Hash128> ids{id_};
+    if (upstream_)
+        for (auto& i : upstream_->ids_above()) ids.push_back(i);
+    w.u32(uint32_t(ids.size()));
+    for (auto& i : ids) w.hash(i);
     sink.send(kWelcome, 0, w.buf);
 }
 
@@ -1195,6 +1388,16 @@ std::shared_ptr<ClientSession> Hub::accept_client(std::shared_ptr<Sink> sink, co
         rej = {kRejectBadRequest, "invalid state name '" + h.state + "'"};
         return nullptr;
     }
+    // A DM linking from below that is already above this one, or is this
+    // one, would make a loop (SPEC.md 15.2a).
+    if (!h.dm_ids.empty()) {
+        auto above = upstream_ ? upstream_->ids_above() : std::vector<Hash128>();
+        for (auto& i : h.dm_ids)
+            if (i == id_ || std::find(above.begin(), above.end(), i) != above.end()) {
+                rej = {kRejectBadRequest, "this DataManager is already above the one linking (a loop)"};
+                return nullptr;
+            }
+    }
     std::string name = h.state.empty() ? current_state() : h.state;
     send_welcome(*sink, name);
     auto session = std::make_shared<ClientSession>(*this, sink, h, peer);
@@ -1203,6 +1406,7 @@ std::shared_ptr<ClientSession> Hub::accept_client(std::shared_ptr<Sink> sink, co
         sessions_.push_back(session);
     }
     session->post_state();
+    if (upstream_) session->post_status();
     // With no state yet, clients share an unnamed clock (SPEC.md 14.3).
     session->attach(clock(name));
     log((h.role == kRoleControl ? "control " : "client ") + peer + " (" + h.peer_name + ") on state " +
@@ -1215,6 +1419,11 @@ std::unique_ptr<SourceSession> Hub::accept_source(std::shared_ptr<Sink> sink, co
     if (h.major != kProtocolMajor) {
         rej = {kRejectVersion, "protocol major version " + std::to_string(h.major) + " not supported (this DataManager speaks " +
                                    std::to_string(kProtocolMajor) + ")"};
+        return nullptr;
+    }
+    if (upstream_) {
+        // Data never exists below the root without existing at the root (15.2a).
+        rej = {kRejectBadRequest, "this DataManager caches " + upstream_->name() + "; send data there"};
         return nullptr;
     }
     if (!valid_project_name(h.project)) {

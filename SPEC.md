@@ -1077,7 +1077,13 @@ An internal DM can also have an upstream, which keeps its store current (section
 
 ## 15. Upstream and cache
 
-**Status: design** (2026-11-11). Not implemented.
+**Status:** step 2 of 15.9 (the link with write-through) implemented
+2026-11-11, with listing and switching states (15.2a), status (15.6) and loop
+refusal; validation, background fetching and the size cap are design.
+Until validation (15.3), a link records each item at the time of the batch that
+brought it, so the cache holds the times that were looked at, not the
+upstream's whole timeline, and a `GET_TIME_RANGE` answered offline lists only
+those.
 
 ### 15.1 Goals
 
@@ -1251,6 +1257,7 @@ Apps show it, so stale data is never mistaken for current data.
 | 103 | `FETCHED` | DM → client | `u64 request_id, string key, f64 time`, then as `ITEM` (22) from the hash on; one per item found, then `FETCH_DONE` |
 | 104 | `FETCH_DONE` | DM → client | `u64 request_id, u32 missing`, then `missing × { string key, f64 time }`, no longer upstream |
 | 105 | `HAVE` | client → DM | `u32 count`, then `count × { string key, u8[16] hash }`. Seeds this connection's per-client map (5.4) |
+| 50 | `UPSTREAM_STATUS` | DM → client | `u8 status, string offline, f64 since`: status 0 online, 1 syncing, 2 offline; the DM that can't be reached and when it last was (Unix seconds, 0 never). Sent by a DM with an upstream after `WELCOME` and on any change (15.6) |
 
 They take a new range, so they don't reuse 1.0's numbers (5.5).
 `HELLO` and `WELCOME` gain a final `u32 count`, then `count × u8[16]` DM ids:

@@ -20,6 +20,7 @@
 #include <vector>
 
 #include "store.hpp"
+#include "upstream.hpp"
 #include "wire.hpp"
 
 namespace dm {
@@ -38,6 +39,12 @@ struct HubOptions {
     size_t compress_threshold = 64 * 1024;  // bytes
     size_t compressed_cache_bytes = size_t(512) << 20;
     bool verbose = false;
+    // An upstream DM (SPEC.md 15): its address, or discovery with no host.
+    // With neither, this DM is a root.
+    std::string upstream_host;
+    uint16_t upstream_port = 9010;
+    bool upstream_discovery = false;
+    uint16_t discovery_port = 9011;
 };
 
 class Hub;
@@ -64,6 +71,7 @@ public:
 private:
     friend class Hub;
     friend class StateClock;
+    friend class Upstream;
     void attach(std::shared_ptr<StateClock> clock);
     void sender_loop();
     void send_batch();
@@ -71,6 +79,9 @@ private:
     void post_time_state();
     void post_state();
     void post_notice(double newest);
+    void post_status();
+    // STATE_LIST: this DM's own list, or one relayed from the upstream.
+    void send_state_list(const Bytes* from_upstream);
     void send_due_messages();
     std::string effective_state();                     // requested, or the DM's current
     bool references_project(const std::string& project);
@@ -115,6 +126,7 @@ private:
     bool time_due_ = false;                      // TIME_STATE to send: the latest, when it goes
     bool state_due_ = false;                     // STATE to send
     bool notice_due_ = false;                    // DATA_NOTICE to send
+    bool status_due_ = false;                    // UPSTREAM_STATUS to send
     double notice_time_ = 0;
     bool closing_ = false;
     std::thread sender_;
@@ -144,6 +156,15 @@ public:
     void set_time_if_unset(double t);
     void data_changed();   // something served may differ at the current time
 
+    // With an upstream (SPEC.md 15.2): the upstream's clock is this one's. Moves
+    // to t (unless NaN) and shows the upstream's sweep; this clock's own ticker
+    // stays idle until unfollow(). Returns whether the time moved.
+    bool follow(double t, bool sweeping);
+    void unfollow();   // the link is down: this clock runs itself again
+    // Waits until every client that paces this state has shown the current
+    // time (14.5), or `stop` is set.
+    void wait_ready(const std::atomic<bool>& stop);
+
 private:
     void set_position_locked(double t);
     void broadcast_time_state();
@@ -161,6 +182,7 @@ private:
     uint32_t intervals_ = 0, index_ = 0;
     uint8_t mode_ = kSweepStop;
     int dir_ = 1;
+    bool following_ = false;
     std::chrono::steady_clock::time_point moved_at_{};
     std::atomic<uint64_t> generation_{1};   // read without mu_ by client sender threads
     std::vector<std::weak_ptr<ClientSession>> clients_;
@@ -222,6 +244,9 @@ public:
                     double time_hint = kNoTime);
     bool set_current_state(const std::string& name, std::string& err);
     bool delete_state(const std::string& name, std::string& err);
+    // A STATE from the upstream (SPEC.md 15.2): stores it, and from the default
+    // link, makes it the current state.
+    void apply_upstream_state(const std::string& name, const std::string& json, bool current);
     // DMLink: creates the state if needed and adds "<project>/*" to its data.
     void add_project_to_state(const std::string& name, const std::string& project);
     std::shared_ptr<StateClock> clock(const std::string& name);   // "": clients with no state yet
@@ -230,12 +255,21 @@ public:
     std::shared_ptr<const Bytes> compressed_item(const std::string& key, const Hash128& h,
                                                  const std::function<Bytes()>& make);
 
+    // ---- upstream (SPEC.md 15)
+    const Hash128& id() const { return id_; }
+    std::vector<Hash128> ids_below();   // DMs linked to this one, and below them
+    Upstream* upstream() { return upstream_.get(); }
+    void cache_committed();             // the link stored a batch
+    void post_notice_to_state(const std::string& name, double newest);
+    void status_changed();              // UPSTREAM_STATUS to every client
+    std::vector<std::shared_ptr<ClientSession>> sessions();
+
     void log(const std::string& msg, bool verbose_only = false);
     void shutdown();
 
 private:
     friend class ClientSession;
-    std::vector<std::shared_ptr<ClientSession>> sessions();
+    void send_welcome(Sink& sink, const std::string& name);
     void state_changed(const std::string& name, bool current_changed);
     void write_state_file(const std::string& name, const std::string& json);
     fs::path states_dir() const { return opts_.store_root / ".states"; }
@@ -256,6 +290,8 @@ private:
     size_t cache_bytes_ = 0;
 
     std::mutex log_mu_;
+    Hash128 id_;
+    std::unique_ptr<Upstream> upstream_;   // last, so it stops first
 };
 
 }  // namespace dm

@@ -79,6 +79,12 @@ void ClientCore::handle_frame(Frame& f) {
         e->type = 15;
         e->time = r.f64();
         break;
+    case kUpstreamStatus:
+        e->type = 16;
+        e->code = r.u8();
+        e->message = r.str();
+        e->time = r.f64();
+        break;
     case kBatchBegin:
         e->type = 6;
         e->batch_id = r.u64();
@@ -235,9 +241,14 @@ private:
 };
 }  // namespace
 
-LocalClient::LocalClient(const std::string& store, const std::string& state) {
+LocalClient::LocalClient(const std::string& store, const std::string& state, const std::string& upstream_host,
+                         uint16_t upstream_port, bool upstream_discovery, uint16_t discovery_port) {
     HubOptions o;
     o.store_root = store;
+    o.upstream_host = upstream_host;
+    o.upstream_port = upstream_port;
+    o.upstream_discovery = upstream_discovery;
+    o.discovery_port = discovery_port;
     hub_ = std::make_unique<Hub>(o);
     Hello h;
     h.role = kRoleClient;

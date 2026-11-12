@@ -64,7 +64,13 @@ enum MsgType : uint16_t {
     kTimeState = 40, kProjectList = 41,
     kSaveState = 42, kSetCurrentState = 43, kListStates = 44, kStateList = 45,
     kState = 46, kDataNotice = 47, kSetState = 48, kDeleteState = 49,
+
+    // Upstream and cache (SPEC.md 15).
+    kUpstreamStatus = 50,
 };
+
+// UPSTREAM_STATUS values (SPEC.md 15.6).
+enum UpstreamState : uint8_t { kUpstreamOnline = 0, kUpstreamSyncing = 1, kUpstreamOffline = 2 };
 
 enum SweepMode : uint8_t { kSweepStop = 0, kSweepLoop = 1, kSweepBounce = 2 };
 
@@ -153,6 +159,9 @@ struct Hello {
     // Client/control: the state to follow ("" = the DM's current state).
     // Source: a state to create or add this project to ("" = none).
     std::string state;
+    // A DM linking to its upstream: its own id and those of the DMs below it
+    // (SPEC.md 15.2a). Empty for peers that aren't DMs.
+    std::vector<Hash128> dm_ids;
 };
 Bytes encode_hello(const Hello& h);
 Hello decode_hello(const Bytes& payload);

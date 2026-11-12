@@ -63,6 +63,8 @@ public:
     std::vector<double> times() const;       // sorted, unique
     // Entry times of one key (empty if none), sorted.
     std::vector<double> item_times(const std::string& key) const;
+    // An entry of `key` with hash `h`, timed or untimed. False if none.
+    bool find_entry(const std::string& key, const Hash128& h, Entry& out) const;
     // Timed and untimed keys.
     std::vector<std::string> keys() const;
     bool empty() const;

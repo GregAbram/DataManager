@@ -78,6 +78,22 @@ DM_API dm_client* dm_open_store(const char* store_path, const char* state, char*
     }
 }
 
+DM_API dm_client* dm_open_store_upstream(const char* store_path, const char* state,
+                                         const char* upstream_host, uint16_t upstream_port,
+                                         uint16_t discovery_port, char* err, size_t err_len) {
+    try {
+        std::string host = upstream_host ? upstream_host : "";
+        auto* c = new dm_client;
+        c->core = std::make_unique<LocalClient>(store_path ? store_path : ".", state ? state : "", host,
+                                                upstream_port, host.empty(),
+                                                discovery_port ? discovery_port : 9011);
+        return c;
+    } catch (const std::exception& e) {
+        copy_err(err, err_len, e.what());
+        return nullptr;
+    }
+}
+
 DM_API int dm_poll(dm_client* c, dm_event* ev) {
     if (!c || !c->core || !ev) return 0;
     auto e = c->core->pop();

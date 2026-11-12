@@ -47,6 +47,7 @@ set(DM_SOURCES
   src/net.cpp
   src/store.cpp
   src/hub.cpp
+  src/upstream.cpp
   src/server.cpp
   src/client.cpp
   src/capi.cpp)
@@ -64,6 +65,9 @@ target_compile_definitions(dmcore PRIVATE DM_BUILDING_LIBRARY)
 target_link_libraries(dmcore PRIVATE libzstd_static Threads::Threads)
 if(WIN32)
   target_link_libraries(dmcore PRIVATE ws2_32 iphlpapi)
+endif()
+if(ANDROID)
+  target_link_libraries(dmcore PRIVATE log)
 endif()
 if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
   target_compile_options(dmcore PRIVATE -Wall -Wextra -Wno-unused-parameter)
@@ -131,5 +135,7 @@ if(DM_BUILD_TESTS)
   if(Python3_Interpreter_FOUND)
     add_test(NAME abr_states COMMAND Python3::Interpreter
       ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_abr_states.py $<TARGET_FILE:dm>)
+    add_test(NAME upstream COMMAND Python3::Interpreter
+      ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_upstream.py $<TARGET_FILE:dm>)
   endif()
 endif()
