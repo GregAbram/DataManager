@@ -83,6 +83,20 @@ namespace ParaViewLink
         public double CurrentTime { get; private set; }
         public DMClient Client => _client;
 
+        /// <summary>Names of the DataManager's states, from the last ListStates
+        /// (asked for on connecting; empty until they arrive).</summary>
+        public string[] StateNames { get; private set; } = new string[0];
+        /// <summary>Asks the DataManager for its states again; StateNames updates
+        /// when they arrive.</summary>
+        public void ListStates() => _client?.ListStates();
+        /// <summary>Follows another state, "" for the DataManager's current one.
+        /// Only this app switches; other apps stay on the state they follow.</summary>
+        public void SetState(string state)
+        {
+            State = state ?? "";
+            _client?.SetState(State);
+        }
+
         /// <summary>
         /// Whether the meshes shown have colliders, so they can be picked with
         /// a ray. Can be changed at any time: turning it on bakes colliders for
@@ -275,7 +289,12 @@ namespace ParaViewLink
         {
             _client = c;
             _startedPlaying = false;
-            c.Connected += st => Debug.Log($"[ParaViewLink] connected to DataManager, state '{st}'");
+            c.Connected += st =>
+            {
+                Debug.Log($"[ParaViewLink] connected to DataManager, state '{st}'");
+                c.ListStates();
+            };
+            c.StateListReceived += (current, names) => StateNames = names;
             c.Disconnected += r => Debug.Log($"[ParaViewLink] DataManager connection lost ({r}); reconnecting");
             c.Rejected += (code, m) => Debug.LogWarning($"[ParaViewLink] DataManager refused the connection: {m}");
             c.Error += (code, m) => Debug.LogWarning($"[ParaViewLink] DataManager: {m}");

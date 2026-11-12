@@ -61,6 +61,20 @@ namespace IVLab.ABREngine
         /// <summary>The DataManager state followed, and its `data` list.</summary>
         public DMState State => Client?.State;
 
+        /// <summary>Names of the DataManager's states, from the last ListStates
+        /// (asked for on connecting; empty until they arrive).</summary>
+        public string[] StateNames { get; private set; } = new string[0];
+        /// <summary>Asks the DataManager for its states again; StateNames updates
+        /// when they arrive.</summary>
+        public void ListStates() => Client?.ListStates();
+        /// <summary>Follows another state, "" for the DataManager's current one.
+        /// Only this app switches; other apps stay on the state they follow.</summary>
+        public void SetState(string state)
+        {
+            _opts.state = state ?? "";
+            Client?.SetState(_opts.state);
+        }
+
         private readonly ABRConfig.DataManagerOptions _opts;
         private Task<List<DMAnnouncement>> _discovery;
         private float _nextDiscovery;
@@ -129,7 +143,12 @@ namespace IVLab.ABREngine
         private void Attach(DMClient c)
         {
             Client = c;
-            c.Connected += s => Debug.Log($"[ABR DataManager] connected, state '{s}'");
+            c.Connected += s =>
+            {
+                Debug.Log($"[ABR DataManager] connected, state '{s}'");
+                c.ListStates();
+            };
+            c.StateListReceived += (current, names) => StateNames = names;
             c.Disconnected += r => Debug.Log($"[ABR DataManager] connection lost ({r}); reconnecting");
             c.Rejected += (code, m) => Debug.LogWarning($"[ABR DataManager] refused: {m}");
             c.Error += (code, m) => Debug.LogWarning($"[ABR DataManager] {m}");

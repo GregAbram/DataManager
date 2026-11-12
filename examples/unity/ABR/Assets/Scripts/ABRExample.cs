@@ -35,6 +35,12 @@ public class ABRExample : MonoBehaviour
             followLive = true,
         });
 
+        // States: the thumbstick's up and down on Quest, < and > elsewhere.
+        view.StateNames = () => engine.DataSource?.StateNames ?? new string[0];
+        view.StateName = () => engine.DataSource?.State?.Name ?? "";
+        view.SwitchState = s => engine.DataSource?.SetState(s);
+        view.ListStates = () => engine.DataSource?.ListStates();
+
         // The time bar: Play sweeps every app following the state through its timesteps.
         // The data source is read each time, since a new address replaces it.
         view.Timesteps = () => engine.DataSource?.Timesteps;

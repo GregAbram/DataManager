@@ -33,6 +33,12 @@ public class PVLinkExample : MonoBehaviour
             : receiver.IsConnected ? "Connected" : "Looking for a DataManager") + picked;
         view.AddressEntered += receiver.ConnectToDataManager;
 
+        // States: the thumbstick's up and down on Quest, < and > elsewhere.
+        view.StateNames = () => receiver.StateNames;
+        view.StateName = () => receiver.CurrentState?.Name ?? "";
+        view.SwitchState = receiver.SetState;
+        view.ListStates = receiver.ListStates;
+
         // The time bar: Play sweeps every app following the state through its timesteps.
         view.Timesteps = () => receiver.Timesteps;
         view.CurrentTime = () => receiver.CurrentTime;

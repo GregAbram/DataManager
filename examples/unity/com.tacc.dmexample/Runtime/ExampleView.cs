@@ -10,7 +10,8 @@ using UnityEngine.InputSystem.XR;
 //     you when the app starts. The DataManager is the one named in
 //     /sdcard/DataManager/address.txt, else found by discovery. The right
 //     thumbstick steps through time: right for the next timestep, left for the
-//     previous.
+//     previous. Up and down switch this headset to the previous or next of the
+//     DataManager's states; a label in front of you names the state.
 //   Everywhere: with a folder named store in the app's own folder, or on Quest
 //     the shared /sdcard/DataManager/store (LocalStore), the data comes from it,
 //     with no DataManager needed.
@@ -36,6 +37,13 @@ public class ExampleView : MonoBehaviour
     public Action<double> MoveTo;
     public Action<bool> SetPlaying;
 
+    // A renderer that can switch states sets these. Switching moves only this
+    // app; other apps stay on the state they follow.
+    public Func<string[]> StateNames;    // the DataManager's states, as last listed
+    public Func<string> StateName;       // the state followed, "" until known
+    public Action<string> SwitchState;
+    public Action ListStates;            // asks for the list again
+
     private static bool IsQuest => Application.platform == RuntimePlatform.Android;
 
     private Camera view;
@@ -46,9 +54,12 @@ public class ExampleView : MonoBehaviour
     private string address;
     private int sliderIndex;
     private float heldUntil;   // the slider shows the user's choice until then
-    private InputAction stick;  // Quest: the right thumbstick steps through time
-    private int stickDirection;
+    private InputAction stick;  // Quest: the right thumbstick: time and states
+    private int stickDirection; // ±1 time, ±2 state, 0 centred
     private float stickRepeatAt;
+    private string shownState = "";
+    private TextMesh label;     // Quest: names the state for a few seconds
+    private float labelUntil;
 
     // On Quest, a store every example app can use. Reading it needs All files
     // access, granted with adb (see the README).
@@ -210,7 +221,8 @@ public class ExampleView : MonoBehaviour
         if (IsQuest)
         {
             PlaceInFrontOnce();
-            StepWithStick();
+            UseStick();
+            ShowStateChanges();
             Measure();
         }
         else
@@ -233,28 +245,112 @@ public class ExampleView : MonoBehaviour
         placed = true;
     }
 
-    // Right thumbstick: right steps to the next timestep, left to the previous.
-    // A flick moves one step; holding repeats. Stepping stops Play.
-    private void StepWithStick()
+    // Right thumbstick: right steps to the next timestep, left to the previous;
+    // a flick moves one step, holding repeats, and stepping stops Play. Up
+    // switches to the previous state, down to the next, once per push.
+    private void UseStick()
     {
-        var x = stick?.ReadValue<Vector2>().x ?? 0f;
-        var direction = x > 0.6f ? 1 : x < -0.6f ? -1 : 0;
+        var v = stick?.ReadValue<Vector2>() ?? Vector2.zero;
+        var horizontal = Mathf.Abs(v.x) >= Mathf.Abs(v.y);
+        var a = horizontal ? v.x : v.y;
+        var direction = a > 0.6f ? 1 : a < -0.6f ? -1 : 0;
         if (direction == 0)
         {
-            if (Mathf.Abs(x) < 0.3f)
+            if (v.magnitude < 0.3f)
             {
                 stickDirection = 0;
             }
             return;
         }
+        var code = horizontal ? direction : 2 * direction;
         var now = Time.unscaledTime;
-        if (direction == stickDirection && now < stickRepeatAt)
+        if (code == stickDirection && (!horizontal || now < stickRepeatAt))
         {
             return;
         }
-        stickRepeatAt = now + (direction == stickDirection ? 0.15f : 0.4f);
-        stickDirection = direction;
-        Step(direction);
+        stickRepeatAt = now + (code == stickDirection ? 0.15f : 0.4f);
+        stickDirection = code;
+        if (horizontal)
+        {
+            Step(direction);
+        }
+        else
+        {
+            NextState(-direction);
+        }
+    }
+
+    // The DataManager's states, sorted by name.
+    private string[] SortedStates()
+    {
+        var names = (string[])(StateNames?.Invoke() ?? new string[0]).Clone();
+        Array.Sort(names, StringComparer.OrdinalIgnoreCase);
+        return names;
+    }
+
+    // Switches this app to the next (+1) or previous (-1) state, wrapping.
+    private void NextState(int delta)
+    {
+        ListStates?.Invoke();   // so a state made since is there next time
+        var names = SortedStates();
+        var current = StateName?.Invoke() ?? "";
+        if (names.Length == 0 || SwitchState == null)
+        {
+            ShowLabel("No states yet");
+            return;
+        }
+        var i = Array.IndexOf(names, current);
+        if (names.Length == 1 && i == 0)
+        {
+            ShowLabel($"{current}\n(the only state)");
+            return;
+        }
+        var next = i < 0 ? 0 : (i + delta + names.Length) % names.Length;
+        SwitchState(names[next]);
+        ShowLabel($"{names[next]}\n{next + 1} of {names.Length}, loading");
+    }
+
+    // Names the state whenever it changes: on connecting, after a switch, or
+    // when the DataManager's current state changes for an app following it.
+    private void ShowStateChanges()
+    {
+        var name = StateName?.Invoke() ?? "";
+        if (name != shownState && name.Length > 0)
+        {
+            shownState = name;
+            var names = SortedStates();
+            var i = Array.IndexOf(names, name);
+            ShowLabel(i >= 0 && names.Length > 1 ? $"{name}\n{i + 1} of {names.Length}" : name);
+        }
+        if (label != null && label.gameObject.activeSelf && Time.unscaledTime > labelUntil)
+        {
+            label.gameObject.SetActive(false);
+        }
+    }
+
+    // A label below the line of sight, following the head, for 3 s.
+    private void ShowLabel(string text)
+    {
+        if (!IsQuest)
+        {
+            return;   // the state bar shows it
+        }
+        if (label == null)
+        {
+            var go = new GameObject("State label");
+            go.transform.SetParent(view.transform, false);
+            go.transform.localPosition = new Vector3(0f, -0.12f, 0.6f);
+            label = go.AddComponent<TextMesh>();
+            label.font = Resources.GetBuiltinResource<Font>("LegacyRuntime.ttf");
+            go.GetComponent<MeshRenderer>().sharedMaterial = label.font.material;
+            label.fontSize = 64;
+            label.characterSize = 0.004f;
+            label.anchor = TextAnchor.MiddleCenter;
+            label.alignment = TextAlignment.Center;
+        }
+        label.text = text;
+        label.gameObject.SetActive(true);
+        labelUntil = Time.unscaledTime + 3f;
     }
 
     // Moves every app following the state one timestep forward or back.
@@ -422,8 +518,31 @@ public class ExampleView : MonoBehaviour
             AddressEntered?.Invoke(host, port);
         }
         GUILayout.EndHorizontal();
+        StateBar();
         TimeBar();
         GUILayout.EndArea();
+    }
+
+    // The state followed, with buttons for the previous and next state.
+    private void StateBar()
+    {
+        var name = StateName?.Invoke() ?? "";
+        if (SwitchState == null || name.Length == 0)
+        {
+            return;
+        }
+        GUILayout.BeginHorizontal();
+        GUILayout.Label("State", GUILayout.ExpandWidth(false));
+        if (GUILayout.Button("<", GUILayout.Width(30)))
+        {
+            NextState(-1);
+        }
+        GUILayout.Label(name, GUILayout.ExpandWidth(false));
+        if (GUILayout.Button(">", GUILayout.Width(30)))
+        {
+            NextState(1);
+        }
+        GUILayout.EndHorizontal();
     }
 
     // Play/Pause, and a slider that moves every app following the state to a
