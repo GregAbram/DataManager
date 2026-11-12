@@ -19,6 +19,17 @@ namespace DataManager
 
     public enum DMSweepMode { Stop = 0, Loop = 1, BackAndForth = 2 }
 
+    /// <summary>From a store with an upstream (SPEC.md 15.6): whether what is
+    /// shown is current.</summary>
+    public struct DMUpstreamStatus
+    {
+        public enum Kind { Online = 0, Syncing = 1, Offline = 2 }
+        public Kind State;
+        public string Offline;    // the DataManager that can't be reached ("host:port")
+        public double LastOnline; // Unix seconds it was last reached; 0 never
+        public bool IsOnline => State == Kind.Online;
+    }
+
     /// <summary>Reply to <see cref="DMClient.GetTimeRange"/>.</summary>
     public struct DMTimeRange
     {
@@ -111,6 +122,10 @@ namespace DataManager
         /// <summary>Newest time written to a project this client wants. To follow
         /// live data, move to it.</summary>
         public event Action<double> DataNotice;
+        /// <summary>Only from a store opened with an upstream: on opening and on
+        /// any change. While offline, the cached data is shown.</summary>
+        public event Action<DMUpstreamStatus> UpstreamStatusChanged;
+        public DMUpstreamStatus? UpstreamStatus { get; private set; }
         /// <summary>Result of Put, RemoveUntimed, SaveState, SetCurrentState or
         /// DeleteState: request id, done, reason if refused.</summary>
         public event Action<ulong, bool, string> PutStored;
@@ -163,6 +178,27 @@ namespace DataManager
             var h = DMNative.dm_open_store(storePath, state ?? "", err, (UIntPtr)err.Length);
             if (h == IntPtr.Zero)
                 throw new InvalidOperationException("dm_open_store: " + Encoding.UTF8.GetString(err).TrimEnd('\0'));
+            return new DMClient(h, decodeKeyData, nativeKeyData);
+        }
+
+        /// <summary>
+        /// Serves a local store in-process that caches an upstream DataManager
+        /// (SPEC.md 15): what the upstream sends is kept in the store, and shown
+        /// from it while the upstream can't be reached. upstreamHost "" finds
+        /// one by discovery. Time commands and state changes go to the upstream.
+        /// </summary>
+        public static DMClient OpenStore(string storePath, string upstreamHost, int upstreamPort,
+                                         string state = "", bool decodeKeyData = true,
+                                         bool nativeKeyData = false, int discoveryPort = 9011)
+        {
+            CheckLayout();
+            var err = new byte[512];
+            var h = DMNative.dm_open_store_upstream(storePath, state ?? "", upstreamHost ?? "",
+                                                    (ushort)upstreamPort, (ushort)discoveryPort,
+                                                    err, (UIntPtr)err.Length);
+            if (h == IntPtr.Zero)
+                throw new InvalidOperationException("dm_open_store_upstream: " +
+                                                    Encoding.UTF8.GetString(err).TrimEnd('\0'));
             return new DMClient(h, decodeKeyData, nativeKeyData);
         }
 
@@ -455,6 +491,17 @@ namespace DataManager
                 {
                     double t = ev.time;
                     Post(() => DataNotice?.Invoke(t));
+                    break;
+                }
+                case DMNative.EvUpstreamStatus:
+                {
+                    var s = new DMUpstreamStatus
+                    {
+                        State = (DMUpstreamStatus.Kind)ev.code,
+                        Offline = DMNative.Str(ev.message),
+                        LastOnline = ev.time,
+                    };
+                    Post(() => { UpstreamStatus = s; UpstreamStatusChanged?.Invoke(s); });
                     break;
                 }
                 case DMNative.EvBatchBegin:

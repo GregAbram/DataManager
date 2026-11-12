@@ -72,6 +72,21 @@ same, but only this app follows it. Remove the store to go back to using `dm`.
 
 - **Editor:** the folder is `store` in Unity's `Application.persistentDataPath`.
 
+### Caching a DataManager
+
+With a store **and** an address (on Quest, `address.txt`), the store caches
+the DataManager at that address: everything it sends is kept in the store, and
+shown from it when that DataManager can't be reached, such as away from the lab
+network. A label then says the data shown is cached. Time, states and Play still
+go through the DataManager while it's reachable, so the headset stays in step
+with everyone else. An empty store is fine; it fills as you look at the data:
+
+```bat
+adb shell mkdir -p /sdcard/DataManager/store
+```
+
+Only timesteps you have looked at are cached so far (SPEC.md 15.9, step 2).
+
 ## Test
 
 With a DataManager running, this checks that data appears, and saves what the

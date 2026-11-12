@@ -15,7 +15,7 @@ namespace DataManager
         public const int EvNone = 0, EvConnected = 1, EvDisconnected = 2, EvRejected = 3, EvError = 4,
                          EvTimeState = 5, EvBatchBegin = 6, EvManifest = 7, EvItem = 8,
                          EvBatchEnd = 9, EvProjectList = 10, EvPutStored = 11, EvState = 12,
-                         EvStateList = 13, EvTimeRange = 14, EvDataNotice = 15;
+                         EvStateList = 13, EvTimeRange = 14, EvDataNotice = 15, EvUpstreamStatus = 16;
 
         public const uint WantCompression = 1, ControlOnly = 2;
 
@@ -55,6 +55,13 @@ namespace DataManager
         public static extern IntPtr dm_open_store([MarshalAs(UnmanagedType.LPUTF8Str)] string storePath,
                                                   [MarshalAs(UnmanagedType.LPUTF8Str)] string state,
                                                   byte[] err, UIntPtr errLen);
+
+        [DllImport(Lib)]
+        public static extern IntPtr dm_open_store_upstream([MarshalAs(UnmanagedType.LPUTF8Str)] string storePath,
+                                                           [MarshalAs(UnmanagedType.LPUTF8Str)] string state,
+                                                           [MarshalAs(UnmanagedType.LPUTF8Str)] string upstreamHost,
+                                                           ushort upstreamPort, ushort discoveryPort,
+                                                           byte[] err, UIntPtr errLen);
 
         [DllImport(Lib)] public static extern int dm_poll(IntPtr c, ref Event ev);
         [DllImport(Lib)] public static extern void dm_release(IntPtr c, ref Event ev);

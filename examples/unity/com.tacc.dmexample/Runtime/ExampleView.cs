@@ -14,7 +14,9 @@ using UnityEngine.InputSystem.XR;
 //     DataManager's states; a label in front of you names the state.
 //   Everywhere: with a folder named store in the app's own folder, or on Quest
 //     the shared /sdcard/DataManager/store (LocalStore), the data comes from it,
-//     with no DataManager needed.
+//     with no DataManager needed. With an address as well, that store caches
+//     the DataManager at the address: what it sends is kept, and shown while it
+//     can't be reached (SPEC.md 15).
 public class ExampleView : MonoBehaviour
 {
     private const string AddressKey = "dm_address";
@@ -25,6 +27,9 @@ public class ExampleView : MonoBehaviour
 
     // A renderer reports what it is doing here, for the address box.
     public Func<string> Status;
+    // Something the user should know, such as cached data shown offline; on
+    // Quest a label shows it whenever it changes. "" for nothing.
+    public Func<string> Note;
 
     // The user entered an address, while running.
     public event Action<string, int> AddressEntered;
@@ -58,6 +63,7 @@ public class ExampleView : MonoBehaviour
     private int stickDirection; // ±1 time, ±2 state, 0 centred
     private float stickRepeatAt;
     private string shownState = "";
+    private string shownNote = "";
     private TextMesh label;     // Quest: names the state for a few seconds
     private float labelUntil;
 
@@ -107,8 +113,24 @@ public class ExampleView : MonoBehaviour
         }
         catch (Exception)
         {
+            return false;
         }
-        return false;
+        // Empty, or only looks it: an empty store is fine, to be filled as a cache.
+        return HasAllFilesAccess() == true;
+    }
+
+    // Android's All files access; null if it can't be told.
+    private static bool? HasAllFilesAccess()
+    {
+        try
+        {
+            using (var env = new AndroidJavaClass("android.os.Environment"))
+                return env.CallStatic<bool>("isExternalStorageManager");
+        }
+        catch (Exception)
+        {
+            return null;
+        }
     }
 
     // On Quest, a DataManager address for every example app, so a lab can point
@@ -164,17 +186,7 @@ public class ExampleView : MonoBehaviour
     private static void WarnIfNoAllFilesAccess()
     {
         if (warnedAccess || !System.IO.Directory.Exists("/sdcard/DataManager")) return;
-        bool granted;
-        try
-        {
-            using (var env = new AndroidJavaClass("android.os.Environment"))
-                granted = env.CallStatic<bool>("isExternalStorageManager");
-        }
-        catch (Exception)
-        {
-            return;
-        }
-        if (granted) return;
+        if (HasAllFilesAccess() != false) return;
         warnedAccess = true;
         Debug.LogWarning($"[Example] /sdcard/DataManager is there but this app can't read its files " +
             $"(address.txt, store). Grant All files access: adb shell appops set {Application.identifier} " +
@@ -322,14 +334,23 @@ public class ExampleView : MonoBehaviour
             var i = Array.IndexOf(names, name);
             ShowLabel(i >= 0 && names.Length > 1 ? $"{name}\n{i + 1} of {names.Length}" : name);
         }
+        var note = Note?.Invoke() ?? "";
+        if (note != shownNote)
+        {
+            shownNote = note;
+            if (note.Length > 0)
+            {
+                ShowLabel(note, 6f);
+            }
+        }
         if (label != null && label.gameObject.activeSelf && Time.unscaledTime > labelUntil)
         {
             label.gameObject.SetActive(false);
         }
     }
 
-    // A label below the line of sight, following the head, for 3 s.
-    private void ShowLabel(string text)
+    // A label below the line of sight, following the head, for a few seconds.
+    private void ShowLabel(string text, float seconds = 3f)
     {
         if (!IsQuest)
         {
@@ -350,7 +371,7 @@ public class ExampleView : MonoBehaviour
         }
         label.text = text;
         label.gameObject.SetActive(true);
-        labelUntil = Time.unscaledTime + 3f;
+        labelUntil = Time.unscaledTime + seconds;
     }
 
     // Moves every app following the state one timestep forward or back.
@@ -506,7 +527,8 @@ public class ExampleView : MonoBehaviour
         var scale = Mathf.Max(1f, Screen.dpi / 160f);
         GUI.matrix = Matrix4x4.Scale(Vector3.one * scale);
         GUILayout.BeginArea(new Rect(10, 40, Screen.width / scale - 20, 120));
-        GUILayout.Label(Status?.Invoke() ?? "");
+        var note = Note?.Invoke() ?? "";
+        GUILayout.Label((Status?.Invoke() ?? "") + (note.Length > 0 ? "; " + note.Replace("\n", " ") : ""));
         GUILayout.BeginHorizontal();
         GUILayout.Label("DataManager", GUILayout.ExpandWidth(false));
         address = GUILayout.TextField(address);

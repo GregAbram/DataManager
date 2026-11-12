@@ -1,3 +1,4 @@
+using DataManager;
 using ParaViewLink;
 using UnityEngine;
 using UnityEngine.InputSystem;
@@ -26,11 +27,15 @@ public class PVLinkExample : MonoBehaviour
         }
         var store = ExampleView.LocalStore;
         receiver.LocalStorePath = store ?? "";
+        // A store and an address: the store caches that DataManager.
+        receiver.CacheFromDataManager = store != null && ExampleView.SavedHost.Length > 0;
         receiver.Picking = Application.platform != RuntimePlatform.Android;
 
         var view = FindAnyObjectByType<ExampleView>();
-        view.Status = () => (store != null ? "Local store " + store
+        view.Status = () => (store != null ? (receiver.CacheFromDataManager ? "Caching in " : "Local store ") + store
             : receiver.IsConnected ? "Connected" : "Looking for a DataManager") + picked;
+        view.Note = () => receiver.Client?.UpstreamStatus is DMUpstreamStatus s && !s.IsOnline
+            ? $"Offline: showing cached data\n{s.Offline} can't be reached" : "";
         view.AddressEntered += receiver.ConnectToDataManager;
 
         // States: the thumbstick's up and down on Quest, < and > elsewhere.

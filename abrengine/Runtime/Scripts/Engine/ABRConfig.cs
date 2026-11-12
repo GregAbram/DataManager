@@ -91,6 +91,8 @@ namespace IVLab.ABREngine
             public string state = "";
             [Tooltip("Serve this local store in-process instead of connecting (relative paths are relative to ABR_ROOT).")]
             public string store = "";
+            [Tooltip("With a store: it caches the DataManager at host (or found by discovery), and is shown from while that can't be reached.")]
+            public bool cache = false;
             [Tooltip("Ask for compressed data (worth it on Wi-Fi; not for a DataManager on this machine).")]
             public bool compress = false;
             [Tooltip("With no host or store: connect to the one DataManager announcing on the LAN.")]

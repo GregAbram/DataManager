@@ -119,8 +119,17 @@ namespace IVLab.ABREngine
             if (!string.IsNullOrEmpty(o.store))
             {
                 string store = Path.IsPathRooted(o.store) || abrRoot == null ? o.store : Path.Combine(abrRoot, o.store);
-                Debug.Log($"[ABR DataManager] serving store {store}, state '{o.state}'");
-                Attach(DMClient.OpenStore(store, o.state ?? "", nativeKeyData: true));
+                if (o.cache)
+                {
+                    Debug.Log($"[ABR DataManager] store {store} caching {(string.IsNullOrEmpty(o.host) ? "a discovered DataManager" : o.host + ":" + o.port)}, state '{o.state}'");
+                    Attach(DMClient.OpenStore(store, o.host ?? "", o.port, o.state ?? "", nativeKeyData: true,
+                                              discoveryPort: o.discoveryPort));
+                }
+                else
+                {
+                    Debug.Log($"[ABR DataManager] serving store {store}, state '{o.state}'");
+                    Attach(DMClient.OpenStore(store, o.state ?? "", nativeKeyData: true));
+                }
             }
             else if (!string.IsNullOrEmpty(o.host))
             {
@@ -149,6 +158,9 @@ namespace IVLab.ABREngine
                 c.ListStates();
             };
             c.StateListReceived += (current, names) => StateNames = names;
+            c.UpstreamStatusChanged += s => Debug.Log(s.IsOnline
+                ? "[ABR DataManager] online; caching what it sends"
+                : $"[ABR DataManager] {s.Offline} can't be reached; showing cached data");
             c.Disconnected += r => Debug.Log($"[ABR DataManager] connection lost ({r}); reconnecting");
             c.Rejected += (code, m) => Debug.LogWarning($"[ABR DataManager] refused: {m}");
             c.Error += (code, m) => Debug.LogWarning($"[ABR DataManager] {m}");

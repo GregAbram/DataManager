@@ -1,3 +1,4 @@
+using DataManager;
 using IVLab.ABREngine;
 using UnityEngine;
 
@@ -21,6 +22,8 @@ public class ABRExample : MonoBehaviour
         }
         // A store in the app's folder is served in-process, with no DataManager.
         engine.Config.dataManager.store = ExampleView.LocalStore ?? "";
+        // A store and an address: the store caches that DataManager.
+        engine.Config.dataManager.cache = engine.Config.dataManager.store.Length > 0 && ExampleView.SavedHost.Length > 0;
         // Nothing here picks, and colliders take most of an update for large
         // data. An app that picks sets ABREngine.Instance.Picking while it does.
         engine.Config.picking = false;
@@ -34,6 +37,9 @@ public class ABRExample : MonoBehaviour
             fitToBounds = true,
             followLive = true,
         });
+
+        view.Note = () => engine.DataSource?.Client?.UpstreamStatus is DMUpstreamStatus s && !s.IsOnline
+            ? $"Offline: showing cached data\n{s.Offline} can't be reached" : "";
 
         // States: the thumbstick's up and down on Quest, < and > elsewhere.
         view.StateNames = () => engine.DataSource?.StateNames ?? new string[0];

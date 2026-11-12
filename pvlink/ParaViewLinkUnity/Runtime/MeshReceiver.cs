@@ -16,7 +16,9 @@ namespace ParaViewLink
     ///
     /// Data comes from a DataManager over the network (DataManagerHost, or
     /// discovery when empty) or, with LocalStorePath set, straight from a
-    /// store on this device with no network.
+    /// store on this device with no network. With CacheFromDataManager too,
+    /// that store caches the DataManager: what it sends is kept, and shown
+    /// while it can't be reached (SPEC.md 15).
     ///
     /// Each batch is applied whole: meshes are built on a worker thread,
     /// uploaded into hidden back buffers, revealed together in one frame, and
@@ -38,6 +40,8 @@ namespace ParaViewLink
         public bool Compress = true;
         [Tooltip("Serve a store on this device instead of connecting (in-process DataManager).")]
         public string LocalStorePath = "";
+        [Tooltip("With LocalStorePath: the store caches the DataManager above (DataManagerHost, or discovery when empty), and is shown from while it can't be reached.")]
+        public bool CacheFromDataManager = false;
         [Tooltip("Sweep through the data's timesteps, looping, once connected (otherwise it shows the state's current time).")]
         public bool PlayOnStart = false;
         [Tooltip("Timesteps per second for Play; 0 = as fast as every client of the state can go.")]
@@ -226,7 +230,10 @@ namespace ParaViewLink
 
         private void OnEnable()
         {
-            if (!string.IsNullOrEmpty(LocalStorePath))
+            if (!string.IsNullOrEmpty(LocalStorePath) && CacheFromDataManager)
+                Attach(DMClient.OpenStore(LocalStorePath, DataManagerHost, DataManagerPort, State,
+                                          nativeKeyData: true, discoveryPort: DiscoveryPort));
+            else if (!string.IsNullOrEmpty(LocalStorePath))
                 Attach(DMClient.OpenStore(LocalStorePath, State, nativeKeyData: true));
             else if (!string.IsNullOrEmpty(DataManagerHost))
                 ConnectToDataManager(DataManagerHost, DataManagerPort);
@@ -295,6 +302,9 @@ namespace ParaViewLink
                 c.ListStates();
             };
             c.StateListReceived += (current, names) => StateNames = names;
+            c.UpstreamStatusChanged += s => Debug.Log(s.IsOnline
+                ? "[ParaViewLink] DataManager online; caching what it sends"
+                : $"[ParaViewLink] DataManager {s.Offline} can't be reached; showing cached data");
             c.Disconnected += r => Debug.Log($"[ParaViewLink] DataManager connection lost ({r}); reconnecting");
             c.Rejected += (code, m) => Debug.LogWarning($"[ParaViewLink] DataManager refused the connection: {m}");
             c.Error += (code, m) => Debug.LogWarning($"[ParaViewLink] DataManager: {m}");
