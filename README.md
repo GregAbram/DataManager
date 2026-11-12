@@ -106,6 +106,19 @@ to the native library.
 
 ## Build
 
+The DataManager is C++ (`src/`), and builds into:
+
+| What | File | Used by |
+|---|---|---|
+| **`dmcore`**, the DataManager library | `dmcore.dll` (Windows), `libdmcore.so` (Android), `libdmcore.dylib` (macOS), `libdmcore.a` (iOS, static) | The engine plugins. It exports the plain C API in `include/dm/dm.h`. Unity reaches it through C# wrappers in `unity/com.tacc.datamanager` (`DMNative.cs` declares the C functions, `DMClient.cs` turns them into C# events); Unreal calls the C API directly. In an app it is either a client of a `dm`, or a whole DataManager running in-process (a store on the device, possibly caching a `dm`) |
+| **`dm`**, the server | `dm.exe` (Windows), `dm` (macOS, Linux) | Run on a desktop or server: stores what ParaView sends and serves it to apps. Built from the same core as `dmcore` |
+| `dm_probe`, `dm_tests` | | A test client using only the C API, and the unit tests |
+
+Nothing else needs building: `DMLink.py` and `abr_server` are Python, and the
+Unity packages are C#, compiled by Unity. The Unity package and the Unreal
+plugin carry prebuilt copies of `dmcore` for each platform (see [Prebuilt libraries](#prebuilt-libraries)), so
+you only build `dmcore` after changing `src/`. You build `dm` to run a server.
+
 ```bash
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo
 cmake --build build
