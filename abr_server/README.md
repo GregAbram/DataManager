@@ -4,17 +4,32 @@ The ABR Server manages the ABR user interface.  It presents a web service (at **
 
 ## Installation - Docker
 
-The Dockerfile in the root directory shows the minimal host system.   The requirements.txt file indicates the python components that will be requires.
+The image supplies Ubuntu, Python and the packages in `requirements.txt`
+(see the `Dockerfile`). The code that runs is this folder, mounted into the
+container, so changes to it need no rebuild; restart the container to pick
+them up (`docker restart abr`). Rebuild the image only when `requirements.txt`
+or the `Dockerfile` changes.
 
-The simplest way to run this is to build and run a Docker container:
+Use the published image, which Docker downloads on first use, or build it:
 
-    docker build -t {name} .
+    docker build -t abr_server .
 
-And then use the included run script (after changing the hard-coded name):
+Then start it from this folder, giving the media folder, the store the
+DataManager serves (`../media` by default) and the image (`gregabram/abr_server`
+by default):
 
-    ./run.sh {media path}
+    ./run.sh ../media abr_server
 
-Need a run.bat for Windows.
+On Windows, from the repository's root in PowerShell:
+
+    docker run -d --name abr -p 8000:8000 -v "$PWD\abr_server:/usr/local/abr_server" -v "$PWD\media:/media" abr_server
+
+Open <http://localhost:8000>. `abr_server.cfg` says where the DataManager is;
+from inside Docker, the computer it runs on is `host.docker.internal`. To stop
+it, `docker rm -f abr`. `build.sh` builds and pushes the published image
+(`gregabram/abr_server`), for its maintainer.
+
+The full walk-through is in the repository's `USER_GUIDE.md`, under Part 3: ABR.
 
 ## Installation - Not Docker
 

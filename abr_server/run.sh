@@ -1,24 +1,17 @@
 #! /bin/bash
+# Starts abr_server in Docker, running the code in this folder (see README.md).
+# Run from this folder:
+#
+#   ./run.sh [media folder] [image]
+#
+# The media folder is the store the DataManager serves (default ../media); the
+# image defaults to the published one, gregabram/abr_server. Stop it with
+# docker rm -f abr.
 
-if test $# -gt 0 ; then
-  MEDIA=`realpath $1`
-  shift
-else
-  MEDIA=`realpath ${HOME}/Projects/ABR/Media`
-fi
+MEDIA=$(cd "${1:-../media}" && pwd) || exit 1
+IMAGE=${2:-gregabram/abr_server}
 
-if test $# -gt 0 ; then
-  action=$*
-else
-  action="bash /usr/local/abr/start.sh"
-fi
-
-docker run -p 8000:8000 -p 8001:8001 \
-  -v $MEDIA:/media \
-  -v `pwd`:/usr/local/abr \
-  -it gui $action
-
-
-
-
-
+docker run -d --name abr -p 8000:8000 \
+  -v "$(pwd):/usr/local/abr_server" \
+  -v "$MEDIA:/media" \
+  "$IMAGE"

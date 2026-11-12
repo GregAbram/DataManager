@@ -269,6 +269,19 @@ ABR shows nothing until its state has ABR styling. You add it in the browser wit
    docker run -d --name abr -p 8000:8000 -v "$PWD\abr_server:/usr/local/abr_server" -v "$PWD\media:/media" gregabram/abr_server
    ```
 
+   This runs the code in your clone's `abr_server` folder: the image,
+   `gregabram/abr_server` from Docker Hub, only supplies Ubuntu, Python and the
+   Python packages, and Docker downloads it on first use. To build the image
+   yourself instead, for example after `abr_server\requirements.txt` changes:
+
+   ```powershell
+   docker build -t abr_server abr_server
+   ```
+
+   Then run the same `docker run` command with `abr_server` in place of
+   `gregabram/abr_server` at the end. To switch images, first remove the old
+   container with `docker rm -f abr`.
+
 3. Open <http://localhost:8000>. The name of the current state, `Demo-wavelet`, is at
    the top. Style your data: each change is saved to that state as you make it, and
    reaches every ABR app following it.
