@@ -2,8 +2,9 @@
 
 A data library and playback server shared by PVLink and ABR. ParaView
 writes timesteps into a store; Unity and Unreal clients watch them live or
-play them back later, over the network or in-process. The design is in
-[SPEC.md](SPEC.md).
+play them back later, over the network or in-process. A DataManager can
+cache another, so a lab or a headset keeps a copy that it goes on showing
+offline. The design is in [SPEC.md](SPEC.md).
 
 To get started, see the [user guide](USER_GUIDE.md).
 
@@ -15,7 +16,8 @@ To get started, see the [user guide](USER_GUIDE.md).
 | `src/wire.*` | Message framing and encoding (SPEC 5) |
 | `src/codec.*` | XXH3-128 hashing, 4-byte shuffle + zstd (SPEC 5.0.1, 8) |
 | `src/store.*` | ABR-compatible store, timeline index, locking, ABR import (SPEC 7) |
-| `src/hub.*` | Projects, shared playback, per-client tracking, flow control, ingest |
+| `src/hub.*` | Projects, states and their clocks, per-client tracking, flow control, ingest |
+| `src/upstream.*` | Links to an upstream DataManager, cached in this one's store (SPEC 15) |
 | `src/server.*` | TCP listener and UDP discovery |
 | `src/client.*`, `src/capi.cpp` | Networked and in-process clients behind the C API |
 | `tools/dm_main.cpp` | The `dm` executable |
@@ -23,6 +25,7 @@ To get started, see the [user guide](USER_GUIDE.md).
 | `paraview/DMLink.py` | The ParaView plugin (replaces PVLink.py and SendToABR.py); also a plain-Python source library and a command-line tool that streams an ABR project into a DataManager |
 | `tests/unit_tests.cpp` | Unit tests |
 | `tests/test_dmlink.py` | End-to-end test of the ParaView plugin (run with pvpython) |
+| `tests/test_upstream.py` | End-to-end test of a chain of three DataManagers |
 | `third_party/` | xxHash 0.8.3, nlohmann/json 3.12.0 (zstd 1.5.7 is fetched by CMake) |
 | `unity/com.tacc.datamanager` | Unity package that connects to a DataManager; ABREngine and PVLink both use it |
 | `abrengine/` | ABR rendering in Unity (URP) |
@@ -140,7 +143,15 @@ cmake -S . -B build -DDM_CODESIGN_IDENTITY="Apple Development: you@example.com (
 ./build/dm --store ~/dm-store            # port 9010, announces on UDP 9011
 ./build/dm ls --store ~/dm-store         # list projects and states
 ./build/dm ls --store ~/dm-store Org/P   # timesteps and items of one project
+./build/dm --store ~/dm-cache --port 9020 --upstream otherhost   # cache otherhost's dm
 ```
+
+A `dm` with `--upstream` serves the upstream's states and data, keeps what it
+receives in its own store, and serves that while the upstream can't be reached.
+Time and state changes go to the upstream; data from ParaView is refused (send
+it to the upstream). Apps get the same from `dm_open_store_upstream` (Unity:
+`DMClient.OpenStore(store, host, port)`). See SPEC.md 15 and the user guide's
+"Chains and caching".
 
 An existing ABR media directory works as a store as-is: point `--store` at
 its `datasets` directory.
@@ -189,18 +200,33 @@ is back. Deleting a sender removes its item from that time on.
 DM_ABR_SAMPLE=path/to/datasets/GDA/series ./build/dm_tests   # plus ABR import
 pvpython --force-offscreen-rendering tests/test_dmlink.py     # ParaView plugin, end to end
 python3 tests/test_abr_states.py                              # abr_server's state link, end to end
+python3 tests/test_upstream.py                                # a chain of three dm, end to end
 ```
+
+`ctest` in the build directory runs all but the ParaView test.
 
 ## Status
 
-Step 2 of the plan: core, `dm` and the C API build and pass the unit and
-end-to-end tests on macOS, Windows (MSVC) and Android arm64 (Quest 3:
-unit tests pass, `dm` serves over Wi-Fi, discovery works both ways). Not yet
-built on Linux or iOS.
+As of November 2026 (protocol 2.0: states and time, SPEC 14):
 
-Step 3: the ParaView plugin works headless in pvpython 6.1.1 (all checks in
-`tests/test_dmlink.py` pass); not yet tried in the ParaView GUI or against a
-remote pvserver.
+- **Core, `dm` and the C API** build and pass their tests on macOS and Windows
+  (MSVC), and run on Android arm64 (Quest 3). The iOS library builds, but
+hasn't been tried on a device with protocol 2.0. Not built on Linux.
+- **ParaView:** DMLink sends from the ParaView GUI and from pvserver on a
+  remote compute node (LS6, through an SSH tunnel), and its end-to-end test
+  passes in pvpython.
+- **Unity:** PVLink and ABR run in the Editor and on Quest 3, from a `dm`, from
+  a store on the headset, or caching a `dm` and showing the cache offline.
+  Large data is read without copies and split into meshes under Quest's
+  buffer limit; the Quest draws about 2-3 million triangles per timestep at
+  full frame rate.
+- **Upstream and cache (SPEC 15):** step 2 of 15.9 is done. The cache holds
+  only what has been looked at; validation, background fetching and a size
+  cap are designed but not built.
+- **Unreal:** PVLink for Unreal is updated for protocol 2.0 but not yet built
+  or run against it.
+
+The protocol 1.0 version is tagged `protocol-1.0`.
 
 ## License
 

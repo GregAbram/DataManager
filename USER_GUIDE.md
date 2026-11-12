@@ -67,8 +67,8 @@ PVLink or ABREngine; Unreal apps use PVLink. The library works in one of two way
   |   dmcore, as a client   |       |   dmcore, as a dm       |
   +------------|------------+       +-----|-------------.-----+
                |                          |             .
-               | network                  |             . optional:
-               v                          v             . not built yet
+               | network                  |             . optional: an
+               v                          v             . upstream it caches
         +-------------+            +-------------+      v
         |     dm      |            | local store |  +-------------+
         | (dm.exe)    |            | (files)     |  | external dm |
@@ -79,7 +79,7 @@ PVLink or ABREngine; Unreal apps use PVLink. The library works in one of two way
 |---|---|---|
 | **External** | Live data, and apps moving through time together. This guide uses this mode | Available |
 | **Internal** | Showing stored data with no network and no `dm.exe` | Available |
-| **Internal, connected to an external `dm`** | An app with its own copy of the data that also stays connected, and stays current | Designed (SPEC.md section 15), not built yet |
+| **Internal, caching an external `dm`** | An app with its own copy of the data that stays in step with the `dm` while it can reach it, and shows the copy when it can't. See [Chains and caching](#chains-and-caching) | Available; the copy holds only what has been looked at |
 
 ### States
 
@@ -171,11 +171,7 @@ In its own window, and leave it running:
 build-win\dm.exe --store media\datasets
 ```
 
-A `dm` can also cache another one, its upstream: `dm.exe --store cache
---upstream 10.0.0.49` serves the upstream's data and states to its own apps,
-keeps what it sends in `cache`, and goes on serving that when the upstream can't
-be reached. Such a `dm` takes no data from ParaView; send it to the upstream.
-Chains work too: a `dm` caching one that caches another (SPEC.md 15).
+A `dm` can also cache another `dm`; see [Chains and caching](#chains-and-caching).
 
 ### Send data from ParaView
 
@@ -325,6 +321,22 @@ Then [install it](#install-on-a-quest) from
 The Quest must be on the same network as `dm`, which it finds by itself. The data
 appears 1 m in front of you when the app starts, so face where you want it first.
 
+To name the `dm` instead of finding it, on a network that blocks discovery or
+in a lab with several, put its address in a file on the headset; both example
+apps read it, so no rebuild is needed:
+
+```powershell
+& $adb shell "mkdir -p /sdcard/DataManager; echo 10.0.0.49 > /sdcard/DataManager/address.txt"
+```
+
+Reading `/sdcard/DataManager` (the address file, and a store there) needs **All
+files access**, granted once per app, and again after installing it afresh:
+
+```powershell
+& $adb shell appops set edu.utexas.tacc.pvlinkexample MANAGE_EXTERNAL_STORAGE allow
+& $adb shell appops set edu.utexas.tacc.abrexample MANAGE_EXTERNAL_STORAGE allow
+```
+
 ## Moving through time
 
 Every app following a state shows the same time, and any of them can move it. A state
@@ -344,6 +356,85 @@ off, isn't waited for after a couple of seconds, and catches up when it's back. 
 to one time, use `--move 0.5`. `dm_probe` acts on the current state, or the one given
 with `--state`.
 
+## Chains and caching
+
+A `dm` or an app can have an **upstream**: another `dm` whose data it keeps a
+copy of, its **cache**, in its own store. It serves the cache to its own apps
+and stays in step with the upstream while it can reach it. When it can't, it
+goes on serving the cache. The `dm` at the top of a chain, with no upstream, is
+the **root**, and it holds the real data. For example:
+
+```
+  remote site            your lab                        headsets
+
+  +----------+           +-----------------------+       +------------------+
+  | dm       | <-------- | dm --upstream remote  | <---- | app with a store |
+  | (root)   |  network  | cache in its store    |       | and address.txt  |
+  +----------+           +-----------------------+       +------------------+
+       ^                          ^
+       |                          |
+    ParaView                desktop apps
+```
+
+Each arrow points up the chain. Data, states and time come down it.
+
+### What goes where
+
+- **Data and states come down.** Each `dm` stores what it receives before
+  passing it on, and it gets only the states its own apps follow.
+- **Time goes up to the root.** Moves and Play from any app go to the root,
+  and the time comes back down, so every app on a state moves together,
+  wherever it is in the chain. The root waits for the slowest app anywhere in
+  the chain, as on one `dm`.
+- **Changes go up to the root.** ParaView and `abr_server` write to the root
+  only: a `dm` with an upstream refuses data sent to it. State edits made
+  through a cache, such as making a state current, are passed up to the root,
+  and are refused while it can't be reached.
+- **Lists come from the root.** An app sees every state the root has, and can
+  switch to any of them; the cache fetches that state's data as it's shown.
+
+### Set one up
+
+**A `dm`:** start it with its own store and the upstream's address:
+
+```powershell
+build-win\dm.exe --store cache --upstream 10.0.0.49
+```
+
+Use `host:port` if the upstream isn't on port 9010. An empty folder is fine as
+a store. A `dm` with an upstream only connects out to it, so it needs no new
+firewall rule for that; its own apps reach it as they reach any `dm`.
+
+**An app on Quest:** give it a store and an address. Both example apps use
+`/sdcard/DataManager/store` and `/sdcard/DataManager/address.txt` (see
+[Install on a Quest](#install-on-a-quest)):
+
+```powershell
+adb shell mkdir -p /sdcard/DataManager/store
+adb shell "echo 10.0.0.49 > /sdcard/DataManager/address.txt"
+```
+
+**An app of your own:** in Unity, `DMClient.OpenStore(store, host, port)`; in
+PVLink, set the Mesh Receiver's **Local Store Path** and tick **Cache From Data
+Manager**; in ABR, set `dataManager.store` and `dataManager.cache`.
+
+### Offline
+
+When the upstream, or any `dm` above it, can't be reached:
+
+- The app shows the cached data, and says so. The example apps show a label,
+  "Offline: showing cached data", naming the `dm` that can't be reached. Apps of
+  your own get `DMClient.UpstreamStatusChanged`.
+- Time works, but only for the apps on this `dm`.
+- **Only what has been looked at is cached:** the timesteps shown while the
+  upstream could be reached, for the states shown. Step through a state before
+  taking a headset away from the network. Fetching whole states in the
+  background is planned (SPEC.md 15.9).
+- State edits are refused until the upstream is back.
+
+When the upstream is back, the cache catches up by itself, and the root's time
+wins.
+
 ## If something goes wrong
 
 | What you see | What to try |
@@ -357,3 +448,7 @@ with `--state`.
 | `docker: ... name "/abr" is already in use` | It's already created. Run `docker start abr` |
 | ABR uses a state or settings you didn't choose, and its log says `Using external configuration file` | The `ABR_ROOT` environment variable points to an `abr.json`, which overrides the project's settings. Clear the variable, quit Unity Hub fully, including from the system tray, and reopen it |
 | Wrong data shown | Apps follow the current state. Open the one you want in `abr_server`'s state list, which makes it current |
+| ParaView or `abr_server` is refused with "this DataManager caches ..." | That `dm` has an upstream. Send to the upstream, the root of the chain, instead |
+| A cache shows old timesteps, or "Offline: showing cached data" | It can't reach its upstream, or a `dm` above it can't. The `dm` log, or `adb logcat -s DataManager` on Quest, says which and why. Check that `dm` is running and its firewall rule |
+| A Quest's cache stays empty | The app needs All files access to write `/sdcard/DataManager/store` (see [Install on a Quest](#install-on-a-quest)). `adb logcat -s DataManager` shows the internal `dm`'s errors |
+| A `dm` log says a link "would make a loop" | Its upstream is below it in the chain. Point it at a `dm` above it |
