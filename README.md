@@ -1,12 +1,67 @@
 # DataManager
 
-A data library and playback server shared by PVLink and ABR. ParaView
-writes timesteps into a store; Unity and Unreal clients watch them live or
-play them back later, over the network or in-process. A DataManager can
-cache another, so a lab or a headset keeps a copy that it goes on showing
-offline. The design is in [SPEC.md](SPEC.md).
+This project brings data from scientific visualization tools into VR and AR
+applications built in Unity and, soon, Unreal Engine. Its center is the
+**DataManager**: a data store that receives data from visualization tools such
+as ParaView, and serves it to collaborative VR and AR applications through
+plugins for those engines.
 
-To get started, see the [user guide](USER_GUIDE.md).
+```
+  Upstream: data sources                 Styling
+
+  +-----------------------+              +-----------------------+
+  | ParaView              |              | abr_server            |
+  | DMLink.py filters     |              | colormaps, glyphs,    |
+  | (GUI or pvserver)     |              | textures, in a browser|
+  +-----------------------+              +-----------------------+
+             |                                       |
+             | timesteps                             | states
+             v                                       v
+  +---------------------------------------------------------------+
+  |                     DataManager (dm)                          |
+  |  stores data by project and time, keeps named states, and     |
+  |  keeps every app on a state at the same time                  |
+  +---------------------------------------------------------------+
+             |                                       |
+             | data, states and time                 |
+             v                                       v
+  +-----------------------+              +-----------------------+
+  | PVLink                |              | ABREngine             |
+  | ParaView's look       |              | ABR's styled look     |
+  | Unity, Unreal (soon)  |              | Unity                 |
+  +-----------------------+              +-----------------------+
+
+  Downstream: VR, AR and desktop apps, on Quest, phones and PCs
+```
+
+### The parts
+
+- **Upstream, ParaView.** `DMLink.py` adds filters to ParaView that send a
+  pipeline's data to a DataManager as you step through time: from the
+  ParaView GUI, or from pvserver on a remote compute node. It also streams
+  existing ABR datasets in from the command line.
+- **The DataManager.** `dm` stores each project's timesteps on disk and serves
+  them over the network. Apps follow a **state**, a named list of the data to
+  show with its ABR styling, and every app on a state moves through time
+  together: one person steps or plays, and every headset and screen follows.
+  The same library also runs inside an app, with no server and no network, and
+  a DataManager can cache another one, so a lab or a headset keeps a copy that
+  it goes on showing offline.
+- **Downstream, the engine plugins.** A Unity package connects an app to a
+  DataManager. On top of it, **PVLink** shows the data as ParaView colored it,
+  and **ABREngine** shows it styled with colormaps, glyphs and textures chosen
+  in `abr_server`. PVLink for Unreal is on its way.
+- **Styling, `abr_server`.** A browser tool that styles data for ABR and saves
+  the result as a state in the DataManager, which every ABR app on that state
+  picks up.
+
+### Where to start
+
+- To set it up and see your data on a Quest: the [user guide](USER_GUIDE.md)
+  (Windows).
+- To try it in Unity: the [example projects](examples/unity/README.md).
+- For how it works, its protocol and its store: [SPEC.md](SPEC.md).
+- To build from source: [Build](#build), below.
 
 ## Layout
 
