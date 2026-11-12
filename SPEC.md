@@ -1101,9 +1101,11 @@ so there is nothing to reconcile.
 
 ### 15.2 The link
 
-The cached DM connects to its upstream as a **client**, following the same state
-name as its own clients follow (or the upstream's current state). This
-connection is its **link**. Over the link it:
+The cached DM connects to its upstream as a **client** for each state its own
+clients follow, following the same state name (or, for clients on the default,
+the upstream's current state). Each such connection is a **link**; a DM with
+clients of two states has two links, and closes one when the last client of
+its state leaves or switches away (15.2a). Over a link it:
 
 1. validates its cache (15.3),
 2. receives live changes, as any client does (5.3), and stores them,
@@ -1147,6 +1149,17 @@ applies at each link, with these rules so that a chain behaves like one DM:
   and receives the result back down like any other change. It refuses sources,
   with a `REJECT` naming its upstream, so data never exists below the root
   without existing at the root.
+- **Listing goes to the root.** While its link is up, a DM answers
+  `LIST_STATES` by asking its upstream and relaying the answer, so an app at the
+  bottom of a chain sees every state the root has. With its link down, it
+  answers from its own `.states/`, and marks each state with how much of it the
+  cache holds (15.7), so an app can show which states work offline.
+- **Switching pulls a state down.** When a client sends `SET_STATE` for a state
+  the DM has no link for, the DM opens one, which does the same at the DM above
+  if it has none, up to the root. The client gets the state and its current time
+  once they arrive, and the cache fills as in 15.4. With the link down, a DM
+  switches to a state only if it holds it; otherwise it answers with a `STATE`
+  whose JSON is empty, as for an unknown state.
 - **Status covers the chain** (15.6). A DM is current only if every DM above it
   is: each link reports its own status down, and a DM reports the worst of its
   own and its upstream's, with the name of the DM that is offline and since when.
@@ -1243,6 +1256,9 @@ They take a new range, so they don't reuse 1.0's numbers (5.5).
 `HELLO` and `WELCOME` gain a final `u32 count`, then `count × u8[16]` DM ids:
 in `HELLO`, the linking DM and those below it; in `WELCOME`, the upstream and
 those above it (15.2a). Peers that aren't DMs send none.
+`STATE_LIST` gains a final `count × u8`, one per name: 0 not held, 1 partly
+held, 2 fully held, 3 pinned (15.5). A DM without an upstream sends 2 for every
+state; one whose link is up relays its upstream's list with its own values.
 `HELLO` capability bit 2 marks a client that can use these, so an upstream
 without them is still usable: the link then receives batches only, and
 validation and fetching fall back to whatever batches carry.
@@ -1261,7 +1277,8 @@ discovery, and a size cap. The upstream is optional; with none, it behaves as
    may need reading items without copying them, or lighter versions of
    KeyData for headsets, before caching matters.
 2. **The link with write-through**: store what arrives, follow the upstream's
-   state and time, fall back to the cache when offline, report status.
+   state and time, fall back to the cache when offline, report status. A link
+   per followed state; `LIST_STATES` and `SET_STATE` forwarded as in 15.2a.
 3. **Validation and `HAVE`**: index, digests, removing stale entries, skipping
    what's held.
 4. **Background fetching** in time order.
