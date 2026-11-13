@@ -86,6 +86,9 @@ namespace ParaViewLink
         public double[] Timesteps { get; private set; } = new double[0];
         public double CurrentTime { get; private set; }
         public DMClient Client => _client;
+        /// <summary>With a store caching a DataManager: whether it can be
+        /// reached (null otherwise, or until known).</summary>
+        public DMUpstreamStatus? UpstreamStatus => _client?.UpstreamStatus;
 
         /// <summary>Names of the DataManager's states, from the last ListStates
         /// (asked for on connecting; empty until they arrive).</summary>
@@ -282,6 +285,25 @@ namespace ParaViewLink
         /// <summary>Lists DataManagers announcing on the LAN (blocks for timeoutMs).</summary>
         public List<DMAnnouncement> DiscoverDataManagers(int timeoutMs = 2500) =>
             DMClient.Discover(DiscoveryPort, timeoutMs);
+
+        /// <summary>
+        /// Serves a store on this device as a cache of the DataManager at
+        /// host:port (host "": found by discovery), replacing the current
+        /// connection: what the DataManager sends is kept in the store, and
+        /// shown from it while it can't be reached (SPEC.md 15). Before the
+        /// receiver is enabled this only records the settings, which
+        /// OnEnable uses.
+        /// </summary>
+        public void CacheDataManager(string storePath, string host, int port)
+        {
+            LocalStorePath = storePath ?? "";
+            DataManagerHost = host ?? "";
+            DataManagerPort = port;
+            CacheFromDataManager = true;
+            if (!isActiveAndEnabled) return;
+            OnDisable();
+            OnEnable();
+        }
 
         /// <summary>Connects (or re-connects) to a specific DataManager.</summary>
         public void ConnectToDataManager(string host, int port)
