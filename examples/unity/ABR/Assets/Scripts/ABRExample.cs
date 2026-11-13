@@ -39,7 +39,7 @@ public class ABRExample : MonoBehaviour
         });
 
         view.Note = () => engine.DataSource?.Client?.UpstreamStatus is DMUpstreamStatus s && !s.IsOnline
-            ? $"Offline: showing cached data\n{s.Offline} can't be reached" : "";
+            ? ExampleView.OfflineNote(s.Offline) : "";
 
         // States: the thumbstick's up and down on Quest, < and > elsewhere.
         view.StateNames = () => engine.DataSource?.StateNames ?? new string[0];

@@ -31,6 +31,14 @@ public class ExampleView : MonoBehaviour
     // Quest a label shows it whenever it changes. "" for nothing.
     public Func<string> Note;
 
+    // The note for a store whose DataManager can't be reached, given the name
+    // it reports: "host:port", or "discovery" when it was found by discovery
+    // (a DataManager restarted on another machine is found again by itself).
+    public static string OfflineNote(string offline) =>
+        "Offline: showing cached data\n" + (offline == "discovery"
+            ? "the DataManager can't be found"
+            : offline + " can't be reached");
+
     // The user entered an address, while running.
     public event Action<string, int> AddressEntered;
 

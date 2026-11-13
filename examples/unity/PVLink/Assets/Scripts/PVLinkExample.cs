@@ -35,7 +35,7 @@ public class PVLinkExample : MonoBehaviour
         view.Status = () => (store != null ? (receiver.CacheFromDataManager ? "Caching in " : "Local store ") + store
             : receiver.IsConnected ? "Connected" : "Looking for a DataManager") + picked;
         view.Note = () => receiver.Client?.UpstreamStatus is DMUpstreamStatus s && !s.IsOnline
-            ? $"Offline: showing cached data\n{s.Offline} can't be reached" : "";
+            ? ExampleView.OfflineNote(s.Offline) : "";
         view.AddressEntered += receiver.ConnectToDataManager;
 
         // States: the thumbstick's up and down on Quest, < and > elsewhere.

@@ -1300,6 +1300,16 @@ discovery, and a size cap. The upstream is optional; with none, it behaves as
 - **Discovery for the link.** An app with a cache can show data at once, so it
   can look for an upstream for longer, and keep looking, without delaying
   anything.
+- **Naming a discovered upstream.** With discovery, `UPSTREAM_STATUS` names
+  the upstream "discovery", so apps can only say "the DataManager can't be
+  found". It should name the last DataManager found (`host:port`, marked as
+  found by discovery), which tells a lab which machine went away. Discovery
+  stays the right default: a DataManager restarted on another machine is
+  found again by itself. Due with the next change to the core, since it
+  means rebuilding the prebuilt libraries.
+- **More than one DataManager on a network.** Discovery takes the first one
+  heard, so a headset could link to the wrong one; a room code naming the
+  address avoids it.
 - **Projects without a state.** A cache filled through a state holds only that
   state's items. Copying whole projects, as a store export does, could be a
   separate request.
