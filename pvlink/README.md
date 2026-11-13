@@ -166,6 +166,11 @@ into. Nothing here needs the `Demos/` projects at all.
    `DataManagerHost`/`DataManagerPort`/`DiscoveryPort` directly on the
    component in the Inspector.
 
+For steps 2 and 3 in one go, **Tools > ParaViewLink > Create SimContainer
+Prefab** makes `Assets/ParaViewLink/SimContainer.prefab`, a cube with both
+components and `M_ScalarField`, to drag into a scene. It's made only when you
+ask, so projects that build their own container don't get it.
+
 ## Ports
 
 | Port | Direction | Purpose |

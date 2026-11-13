@@ -5,35 +5,39 @@ using System.IO;
 namespace ParaViewLink.Editor
 {
     /// <summary>
-    /// Runs once when the package is first imported (and on every subsequent
-    /// editor startup, but exits immediately if the prefab already exists).
-    ///
-    /// Creates:
+    /// Tools > ParaViewLink > Create SimContainer Prefab makes
     ///   Assets/ParaViewLink/SimContainer.prefab  — ready-to-use container cube
+    /// on request (it used to be made in every project on Editor start, so
+    /// projects that build their own container kept getting it back).
     ///
     /// The material (M_ScalarField) is shipped inside the package itself at
     ///   Packages/com.paraviewlink.unity/Materials/M_ScalarField.mat
     /// and is pre-wired to the bundled CoolToWarm colormap texture, so no
     /// per-project material copy is needed.
     /// </summary>
-    [InitializeOnLoad]
     public static class ParaViewLinkSetup
     {
         private const string OutputDir  = "Assets/ParaViewLink";
         private const string PrefabPath = "Assets/ParaViewLink/SimContainer.prefab";
         private const string PackageMat = "Packages/com.paraviewlink.unity/Materials/M_ScalarField.mat";
 
-        static ParaViewLinkSetup()
-        {
-            EditorApplication.delayCall += CreateAssets;
-        }
-
+        [MenuItem("Tools/ParaViewLink/Create SimContainer Prefab")]
         private static void CreateAssets()
         {
             if (TryCreatePrefab())
             {
                 AssetDatabase.SaveAssets();
                 AssetDatabase.Refresh();
+            }
+            else if (AssetDatabase.LoadAssetAtPath<GameObject>(PrefabPath) != null)
+            {
+                Debug.Log($"[ParaViewLink] {PrefabPath} already exists.");
+            }
+            var prefab = AssetDatabase.LoadAssetAtPath<GameObject>(PrefabPath);
+            if (prefab != null)
+            {
+                Selection.activeObject = prefab;
+                EditorGUIUtility.PingObject(prefab);
             }
         }
 
