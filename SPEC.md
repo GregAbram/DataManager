@@ -13,8 +13,10 @@ time with the other clients of that state. It replaces per-project playback
 (5.5) and per-project ABR states (5.8, 6); where sections 1–13 disagree with it,
 section 14 is what the code does.
 
-Section 15, a design not yet built, gives a DM an upstream: another DM whose
-data it caches, checks and fetches only where it differs.
+Section 15 gives a DM an upstream: another DM whose data it caches, checks and
+fetches only where it differs (its link is built; validation and fetching are
+design). Section 16, a design not yet built, shares the placement of the data
+in the room between collaborating apps.
 
 ---
 
@@ -1313,3 +1315,170 @@ discovery, and a size cap. The upstream is optional; with none, it behaves as
 - **Projects without a state.** A cache filled through a state holds only that
   state's items. Copying whole projects, as a store export does, could be a
   separate request.
+
+## 16. Shared spatial state
+
+**Status: design** (2026-11-16). Not implemented.
+
+### 16.1 Goals
+
+- Several apps viewing a state together, such as headsets running PVAR or
+  ABRAR in one room, share **where the data is**: its position, orientation and
+  scale in the room. When one person moves the data, everyone sees it move.
+- What is shared is the placement of the **computational space**, the
+  coordinate system the data is in, not individual visualizations. Moving the
+  space moves everything shown in it.
+- Nothing new is needed for the room itself: the Locator (the AprilTags
+  package) already gives every device the same room frame.
+- The DM doesn't interpret what it shares. It distributes small named values,
+  as it distributes a state's time (14.5).
+- No geometry or data is synchronized, and the data's own coordinates are
+  unchanged.
+
+### 16.2 Shared values
+
+A state holds any number of **shared values**: a name, and a value that is
+UTF-8 JSON, normally under 1 KB. The DM keeps the latest value of each in
+memory, and doesn't read inside it.
+
+- **Delivery.** A client of the state is sent every value of the state when
+  it attaches to it (after `STATE`), and each value again whenever it changes.
+  As with `TIME_STATE`, a client is sent only the latest value of each name:
+  a slow client skips intermediate values instead of queuing them, and never
+  holds up other clients.
+- **Updates.** Any client may set a value, unless another client holds its
+  lease (16.3). The latest update wins.
+- **Persistence.** The DM writes a state's values to
+  `.states/<name>.values.json` (a JSON object, name to value) when a lease is
+  released or expires, and when a value is set with no lease, at most once a
+  second. It isn't part of the state's document, so saving a state
+  (`SAVE_STATE`, from abr_server for example) never overwrites it, and a value
+  changing never resends the state. A DM loads them when it first serves the
+  state, so values survive a restart and reach clients that join later.
+- **Deleting a state** deletes its values.
+
+Values are not timed: a placement is the same at every time of the state.
+
+### 16.3 Leases
+
+Moving the data is one person at a time. A client asks the DM for a value's
+**lease** before changing it continuously, and gives it back when done.
+
+- `ACQUIRE` is granted when nobody holds the lease, or when the asker already
+  does. Otherwise it is refused with the holder's peer name, so the app can
+  say who is moving the data.
+- While a client holds the lease, `SET_VALUE` for that name from other
+  clients is refused (`ERROR`).
+- `RELEASE` ends it. So does the holder disconnecting, and **5 s** with no
+  `SET_VALUE` or `ACQUIRE` from the holder: a Quest taken off goes to sleep
+  mid-gesture, and must not keep the space locked.
+- Every `VALUE` names the current holder ("" for none), and the DM sends the
+  value again when the holder changes, so every app can show who is moving
+  the data.
+- A value set without a lease is a one-off change, such as "put it back where
+  it was", from a desktop app or a script.
+
+### 16.4 Computational spaces
+
+A **space** is a shared value named `space/<name>`. A state's main space is
+`space/default`; a state that shows several independent things (two
+simulations side by side, say) can name more.
+
+```json
+{ "position": [-2.0, 1.4, -2.0], "rotation": [0, 0, 0, 1], "scale": [0.5, 0.5, 0.5] }
+```
+
+- **Room frame.** Position, rotation (a quaternion, x y z w) and scale are in
+  the room frame of the Locator: meters, origin at the first surveyed tag's
+  center, +y up (AprilTags README). Each device's `RoomAnchor` maps that frame
+  into its own scene, so the value is the same for everyone and no app
+  converts coordinates.
+- **What it places.** The object that places the data in each renderer:
+  PVLink's `SimContainer` (the `MeshReceiver`'s object), ABR's engine object
+  (`ABR` in ABRAR). In PVAR and ABRAR these are children of the room anchor,
+  so their local transform is the room-frame transform.
+- **Same placement, same data position.** If PVLink and ABR apps share a
+  space, the same data point must land in the same place in both. PVLink fits
+  the data's longest side to its container; ABR fits the data's bounds to
+  -1..1 (with ABRAR's object at scale 0.5). Before PVAR and ABRAR share a
+  space, the two fits are checked against each other, and one convention is
+  chosen if they differ.
+- **No room.** Apps without the Locator (the DataManager examples, the Editor)
+  can ignore spaces, or treat their scene origin as the room.
+
+### 16.5 Updates while moving
+
+- The holder sends the value **continuously while moving**, at most **20 per
+  second**, and once more with `final` set when the gesture ends, just before
+  `RELEASE`.
+- Receivers **ease** toward each new value over about 0.1 s, as `RoomAnchor`
+  eases room corrections, so updates at 20 Hz look smooth at 72 fps.
+- The holder applies its own movement directly, without waiting for the DM.
+
+Time and space are kept apart because they behave differently: time is paced
+by every client (14.5) and moves in steps; a space moves smoothly and is never
+waited for.
+
+### 16.6 Chains
+
+With an upstream (15.2a), value changes go up and values come down, as time
+does:
+
+- `SET_VALUE`, `ACQUIRE` and `RELEASE` are forwarded up the link for the
+  state to the root, which holds the leases. `VALUE` comes back down, and each
+  DM keeps the latest values (and writes them to its store) as it passes them
+  on.
+- **Offline**, a cached DM keeps its own values and leases, so its apps can
+  still move the data. When the link returns, the root's values win, as the
+  root's time does.
+
+### 16.7 Messages
+
+| Type | Name | Direction | Payload |
+|---|---|---|---|
+| 51 | `SET_VALUE` | client → DM | `string name, u8 final`, UTF-8 JSON value |
+| 52 | `VALUE` | DM → client | `string name, string holder` ("" for none), UTF-8 JSON value. Sent after `STATE` for each value, and on any change of value or holder |
+| 53 | `ACQUIRE` | client → DM | `u64 request_id, string name`. Replied with `PUT_STORED` (0 granted; 1 refused, reason naming the holder) |
+| 54 | `RELEASE` | client → DM | `string name` |
+
+Clients that don't know these ignore `VALUE` (5.1), so they don't need a new
+capability bit. A DM that doesn't know them ignores the other three, and the
+app shows the data where its scene puts it.
+
+### 16.8 API
+
+- C API: `dm_set_value(c, name, json, final)`,
+  `dm_acquire(c, name)` (a request id, answered by `DM_EV_PUT_STORED`),
+  `dm_release(c, name)`, and the event `DM_EV_VALUE` (key: name, message:
+  holder, meta: JSON).
+- Unity, `DMClient`: `SetValue`, `Acquire`, `Release`, and the event
+  `ValueChanged(name, json, holder)`.
+- Unity, a reusable **`DMSharedTransform`** component in the DataManager
+  package. Put on the placement object, it keeps that object's local transform
+  and a space in step: it applies incoming values (easing), and while its
+  `Moving` flag is set it holds the lease and sends updates. It is given the
+  `DMClient` to use (PVLink: `MeshReceiver.Client`; ABR:
+  `ABREngine.DataSource.Client`), so neither renderer depends on the other.
+- **Moving the data** is the app's: PVAR and ABRAR would add controller grabs
+  (one hand moves and turns, two hands scale), setting `Moving` while a grab
+  lasts.
+
+### 16.9 Order of work
+
+1. **DM:** values per state, leases, delivery, persistence, chain forwarding;
+   tests with two clients and with a chain.
+2. **C API and `DMClient`**; the prebuilt libraries rebuilt.
+3. **`DMSharedTransform`**, tried first with a desktop app moving a space and a
+   headset following it.
+4. **Controller grabs** in PVAR and ABRAR.
+5. **PVLink and ABR fits** checked against each other (16.4), before the two
+   share a space.
+
+### 16.10 Open questions
+
+- **Who may move the data.** Anyone with the app, for now. A presenter-only
+  mode, where only some clients may acquire, could be a role in `HELLO`.
+- **Taking over.** A lease ends only by release, disconnection or the 5 s
+  timeout. A forced takeover ("let me show you") may be wanted.
+- **Undo.** Values keep only the latest; "put it back" needs the earlier value,
+  which an app could remember.
