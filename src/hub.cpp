@@ -317,7 +317,14 @@ void ClientSession::send_batch() {
     // A state with no time yet shows its untimed items alone (SPEC.md 5.8):
     // the snapshot before every time. The batch's time is NaN.
     auto snap = hub_.snapshot(items, std::isnan(t) ? -std::numeric_limits<double>::infinity() : t);
-    if (std::isnan(t) && snap.empty()) {
+    bool holds_nothing;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        holds_nothing = held_.empty();
+    }
+    // Nothing to show and nothing held: no batch. A client that still holds
+    // items gets an empty batch, so it drops them (a project emptied).
+    if (std::isnan(t) && snap.empty() && holds_nothing) {
         std::lock_guard<std::mutex> lk(mu_);
         sent_clock_ = c.get();
         sent_generation_ = gen;

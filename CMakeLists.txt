@@ -137,5 +137,7 @@ if(DM_BUILD_TESTS)
       ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_abr_states.py $<TARGET_FILE:dm>)
     add_test(NAME upstream COMMAND Python3::Interpreter
       ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_upstream.py $<TARGET_FILE:dm>)
+    add_test(NAME cache_removals COMMAND Python3::Interpreter
+      ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_cache_removals.py $<TARGET_FILE:dm>)
   endif()
 endif()

@@ -1,0 +1,307 @@
+"""End-to-end test: items removed upstream leave a cache (SPEC.md 5.8, 15.3).
+Plain Python.
+
+    python3 tests/test_cache_removals.py [path/to/dm]
+
+Starts a root DataManager and a leaf that caches it, writes untimed items to the
+root with DMLink's DMSource (as Static DMLink Senders do), and checks that what
+the root removes disappears from the leaf's client and from the leaf's store:
+
+  A. a state that has a time (a timed item exists), the leaf connected
+  B. a state with untimed items only (no time), the leaf connected
+  C. a project emptied completely ("start over"), the leaf connected
+  D. an item removed while the leaf is down; the leaf restarts with the root up
+"""
+import importlib.util
+import os
+import shutil
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(HERE)
+DM = sys.argv[1] if len(sys.argv) > 1 else os.path.join(ROOT, 'build', 'dm')
+PORTS = {'root': 19350, 'leaf': 19351}
+STORES = {n: tempfile.mkdtemp(prefix='cacherm_%s_' % n) for n in PORTS}
+failures = []
+
+spec = importlib.util.spec_from_file_location('DMLink', os.path.join(ROOT, 'paraview', 'DMLink.py'))
+dmlink = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(dmlink)
+
+MAGIC = 0x52474D44
+HELLO = 1
+BATCH_BEGIN, MANIFEST, ITEM, BATCH_END, BATCH_ACK, SET_ITEMS = 20, 21, 22, 23, 24, 25
+TIME_STATE, STATE, UPSTREAM_STATUS = 40, 46, 50
+
+
+def check(cond, msg):
+    print(('ok   ' if cond else 'FAIL ') + msg, flush=True)
+    if not cond:
+        failures.append(msg)
+
+
+def wait_until(pred, seconds=8):
+    end = time.time() + seconds
+    while time.time() < end:
+        if pred():
+            return True
+        time.sleep(0.02)
+    return False
+
+
+def s(x):
+    b = x.encode()
+    return struct.pack('<I', len(b)) + b
+
+
+class Rd:
+    def __init__(self, b):
+        self.b, self.o = b, 0
+
+    def u8(self):
+        self.o += 1
+        return self.b[self.o - 1]
+
+    def u32(self):
+        self.o += 4
+        return struct.unpack_from('<I', self.b, self.o - 4)[0]
+
+    def u64(self):
+        self.o += 8
+        return struct.unpack_from('<Q', self.b, self.o - 8)[0]
+
+    def f64(self):
+        self.o += 8
+        return struct.unpack_from('<d', self.b, self.o - 8)[0]
+
+    def str(self):
+        n = self.u32()
+        self.o += n
+        return self.b[self.o - n:self.o].decode()
+
+    def hash(self):
+        self.o += 16
+        return self.b[self.o - 16:self.o]
+
+
+class Client:
+    """A client that acknowledges every batch and keeps the last manifest."""
+
+    def __init__(self, port, state=''):
+        self.sock = socket.create_connection(('127.0.0.1', port), timeout=10)
+        self.lock = threading.Lock()
+        self.held = {}
+        self.batches = 0
+        self.status = None
+        self._send(HELLO, struct.pack('<HHBI', 2, 0, 2, 0) + s('test') + s('') + s('') + s(state))
+        threading.Thread(target=self._run, daemon=True).start()
+
+    def _send(self, t, p=b''):
+        self.sock.sendall(struct.pack('<IHHQ', MAGIC, t, 0, len(p)) + p)
+
+    def _recv(self, n):
+        b = b''
+        while len(b) < n:
+            c = self.sock.recv(n - len(b))
+            if not c:
+                raise EOFError
+            b += c
+        return b
+
+    def _run(self):
+        manifest = {}
+        try:
+            while True:
+                _, t, _, n = struct.unpack('<IHHQ', self._recv(16))
+                r = Rd(self._recv(n))
+                if t == UPSTREAM_STATUS:
+                    self.status = r.u8()
+                elif t == BATCH_BEGIN:
+                    bid, _ = r.u64(), r.f64()
+                    manifest = {}
+                elif t == MANIFEST:
+                    for _ in range(r.u32()):
+                        a = r.str()
+                        manifest[a] = r.hash()
+                elif t == BATCH_END:
+                    with self.lock:
+                        self.held = dict(manifest)
+                        self.batches += 1
+                    self._send(BATCH_ACK, struct.pack('<QI', bid, 0))
+        except (EOFError, OSError):
+            pass
+
+    def set_items(self, items):
+        self._send(SET_ITEMS, struct.pack('<I', len(items)) + b''.join(s(i) for i in items))
+
+    def has(self, addr):
+        with self.lock:
+            return addr in self.held
+
+    def close(self):
+        self.sock.close()
+
+
+procs = {}
+
+
+def start(name, upstream=None):
+    args = [DM, '--store', STORES[name], '--port', str(PORTS[name]), '--no-discovery', '-v']
+    if upstream:
+        args += ['--upstream', '127.0.0.1:%d' % PORTS[upstream]]
+    log = open(os.path.join(STORES[name] + '.log'), 'a')
+    procs[name] = subprocess.Popen(args, stderr=log, stdout=log)
+    wait_until(lambda: socket.socket().connect_ex(('127.0.0.1', PORTS[name])) == 0, 5)
+
+
+def stop(name):
+    procs[name].terminate()
+    procs[name].wait(5)
+
+
+def log_of(name):
+    return open(STORES[name] + '.log').read()
+
+
+def leaf_files(project, key):
+    """Files the leaf's store still has for a key (timed or untimed)."""
+    d = os.path.join(STORES['leaf'], *project.split('/'), *key.split('/')[:-1])
+    base = key.split('/')[-1]
+    if not os.path.isdir(d):
+        return []
+    out = []
+    for f in os.listdir(d):
+        if not (f.startswith(base + '-') or f.startswith(base + '.u.')):
+            continue   # <Name>.json is the key's header, not data
+        if f.endswith('.tstep'):     # an absent marker isn't data
+            try:
+                import json
+                if json.load(open(os.path.join(d, f))).get('dm_absent'):
+                    continue
+            except Exception:
+                pass
+        out.append(f)
+    return sorted(out)
+
+
+def leaf_shows(project, key):
+    """Whether the leaf, serving from its own store, would show the key: a
+    fresh client of the leaf, asked for the project, holds it."""
+    c = Client(PORTS['leaf'], state=STATE_OF[project])
+    c.set_items([project + '/*'])
+    wait_until(lambda: c.batches > 0, 5)
+    time.sleep(0.3)
+    held = c.has(project + '/' + key)
+    c.close()
+    return held
+
+
+STATE_OF = {}
+
+
+def source(project, state):
+    STATE_OF[project] = state
+    return dmlink.DMSource('127.0.0.1', PORTS['root'], project, peer_name='test', state=state)
+
+
+try:
+    start('root')
+    start('leaf', 'root')
+
+    # ---- A: a state with a time, untimed items, leaf connected
+    pa = 'Org/A'
+    src = source(pa, 'SA')
+    src.begin(0.0)
+    src.item('Bounds/domain', {}, struct.pack('<6f', 0, 1, 0, 1, 0, 1))   # timed, as DMLink sends it
+    src.end()
+    src.put('KeyData/keep', {'n': 1}, b'keep'.ljust(32, b'.'))
+    src.put('KeyData/gone', {'n': 1}, b'gone'.ljust(32, b'.'))
+    ca = Client(PORTS['leaf'], state='SA')
+    ca.set_items([pa + '/*'])
+    check(wait_until(lambda: ca.has(pa + '/KeyData/gone') and ca.has(pa + '/KeyData/keep')),
+          'A: untimed items reach a client of the cache')
+    src.remove_untimed('KeyData/gone')
+    check(wait_until(lambda: not ca.has(pa + '/KeyData/gone')),
+          'A: an untimed item removed upstream leaves the cache\'s client')
+    check(ca.has(pa + '/KeyData/keep'), 'A: the other item stays')
+    check(wait_until(lambda: not leaf_files(pa, 'KeyData/gone')),
+          'A: and leaves the cache\'s store (%s)' % leaf_files(pa, 'KeyData/gone'))
+
+    # ---- B: untimed items only, so the state has no time
+    pb = 'Org/B'
+    srcb = source(pb, 'SB')
+    srcb.put('KeyData/keep', {'n': 1}, b'keepB'.ljust(32, b'.'))
+    srcb.put('KeyData/gone', {'n': 1}, b'goneB'.ljust(32, b'.'))
+    cb = Client(PORTS['leaf'], state='SB')
+    cb.set_items([pb + '/*'])
+    check(wait_until(lambda: cb.has(pb + '/KeyData/gone') and cb.has(pb + '/KeyData/keep')),
+          'B: untimed items of a state with no time reach a client of the cache')
+    srcb.remove_untimed('KeyData/gone')
+    check(wait_until(lambda: not cb.has(pb + '/KeyData/gone')),
+          'B: an untimed item removed upstream leaves the cache\'s client')
+    check(cb.has(pb + '/KeyData/keep'), 'B: the other item stays')
+    check(wait_until(lambda: not leaf_files(pb, 'KeyData/gone')),
+          'B: and leaves the cache\'s store (%s)' % leaf_files(pb, 'KeyData/gone'))
+
+    # ---- C: the project emptied completely, as "start over" does
+    srcb.remove_untimed('KeyData/keep')
+    check(wait_until(lambda: not cb.has(pb + '/KeyData/keep')),
+          'C: a project emptied upstream is empty for the cache\'s client (holds %s)' % sorted(cb.held))
+    check(wait_until(lambda: not leaf_files(pb, 'KeyData/keep')),
+          'C: and in the cache\'s store (%s)' % leaf_files(pb, 'KeyData/keep'))
+    cb.close()
+    # Project A too, with its client still connected (a headset during "start over"):
+    # its timed bounds are dropped by rewriting them untimed, then removed, as
+    # pvl_clear_project does.
+    src.put('Bounds/domain', {}, struct.pack('<6f', 0, 0, 0, 0, 0, 0))
+    src.remove_untimed('Bounds/domain')
+    src.remove_untimed('KeyData/keep')
+    check(wait_until(lambda: not ca.held, 10),
+          'C: emptying a project that had a timed item empties it for a connected client of the cache (holds %s)'
+          % sorted(ca.held))
+    check(wait_until(lambda: not leaf_files(pa, 'KeyData/keep') and not leaf_files(pa, 'Bounds/domain')),
+          'C: and in the cache\'s store (%s, %s)' % (leaf_files(pa, 'KeyData/keep'), leaf_files(pa, 'Bounds/domain')))
+    ca.close()
+
+    # ---- D: removed while the leaf is down
+    pd = 'Org/D'
+    srcd = source(pd, 'SD')
+    srcd.put('KeyData/keep', {'n': 1}, b'keepD'.ljust(32, b'.'))
+    srcd.put('KeyData/gone', {'n': 1}, b'goneD'.ljust(32, b'.'))
+    check(wait_until(lambda: leaf_shows(pd, 'KeyData/gone')), 'D: the cache has the item')
+    stop('leaf')
+    srcd.remove_untimed('KeyData/gone')
+    start('leaf', 'root')
+    cd = Client(PORTS['leaf'], state='SD')
+    cd.set_items([pd + '/*'])
+    check(wait_until(lambda: cd.status == 0, 10), 'D: the restarted cache is online')
+    check(wait_until(lambda: cd.has(pd + '/KeyData/keep')), 'D: it shows the remaining item')
+    check(wait_until(lambda: not cd.has(pd + '/KeyData/gone')),
+          'D: an item removed while the cache was down is gone after it reconnects')
+    cd.close()
+    for x in (src, srcb, srcd):
+        x.close()
+finally:
+    for p in procs.values():
+        if p.poll() is None:
+            p.terminate()
+            p.wait(5)
+    if failures:
+        for n in PORTS:
+            print('---- %s log' % n)
+            print(log_of(n)[-2500:])
+    for d in STORES.values():
+        shutil.rmtree(d, ignore_errors=True)
+        try:
+            os.remove(d + '.log')
+        except OSError:
+            pass
+
+print('%d failure(s)' % len(failures))
+sys.exit(1 if failures else 0)

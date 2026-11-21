@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <limits>
 #include <ctime>
 
 #include "codec.hpp"
@@ -376,15 +377,20 @@ void Link::on_batch_end(Reader& r) {
             dropped.push_back(addr);
         }
     }
-    // Items here that the upstream no longer has at t.
-    if (timed) {
-        for (auto& s : hub.snapshot(batch_items_, t)) {
-            if (in_manifest.count(s.addr) || s.addr.rfind("VisAsset/", 0) == 0) continue;
-            try {
-                batch_store(s.store->name())->stage_remove(s.key);
-            } catch (const std::exception& e) {
-                hub.log("upstream: cannot remove " + s.addr + " from the cache: " + e.what());
-            }
+    // Items here that the upstream no longer has: at t, and untimed ones, which
+    // every batch lists (SPEC.md 5.8). A batch with no time lists only untimed
+    // items, so it removes only untimed ones.
+    for (auto& s : hub.snapshot(batch_items_, timed ? t : -std::numeric_limits<double>::infinity())) {
+        if (in_manifest.count(s.addr) || s.addr.rfind("VisAsset/", 0) == 0) continue;
+        try {
+            ProjectStore* st = batch_store(s.store->name());
+            bool changed = false;
+            std::string err;
+            if (!st->remove_untimed(s.key, &changed, &err))
+                hub.log("upstream: cannot remove " + s.addr + " from the cache: " + err);
+            if (timed) st->stage_remove(s.key);
+        } catch (const std::exception& e) {
+            hub.log("upstream: cannot remove " + s.addr + " from the cache: " + e.what());
         }
     }
     size_t n = 0;
