@@ -317,14 +317,19 @@ void ClientSession::send_batch() {
     // A state with no time yet shows its untimed items alone (SPEC.md 5.8):
     // the snapshot before every time. The batch's time is NaN.
     auto snap = hub_.snapshot(items, std::isnan(t) ? -std::numeric_limits<double>::infinity() : t);
-    bool holds_nothing;
+    bool holds_nothing, first;
     {
         std::lock_guard<std::mutex> lk(mu_);
         holds_nothing = held_.empty();
+        // Only a DM caching this one (it sends its id, SPEC.md 15.2a) arrives
+        // holding items this DM doesn't know about.
+        first = sent_clock_ != c.get() && !hello_.dm_ids.empty();
     }
     // Nothing to show and nothing held: no batch. A client that still holds
-    // items gets an empty batch, so it drops them (a project emptied).
-    if (std::isnan(t) && snap.empty() && holds_nothing) {
+    // items gets an empty batch, so it drops them (a project emptied). So does
+    // a cache's first batch, since the DM doesn't know what it holds: a cache
+    // that reconnects to a project emptied while it was away learns it is empty.
+    if (std::isnan(t) && snap.empty() && holds_nothing && !first) {
         std::lock_guard<std::mutex> lk(mu_);
         sent_clock_ = c.get();
         sent_generation_ = gen;
@@ -339,7 +344,7 @@ void ClientSession::send_batch() {
     {
         std::lock_guard<std::mutex> lk(mu_);
         bool same_time = t == last_time_ || (std::isnan(t) && std::isnan(last_time_));
-        if (manifest == held_ && same_time) {
+        if (manifest == held_ && same_time && !first) {
             // Nothing to show: count as delivered.
             sent_clock_ = c.get();
             sent_generation_ = acked_generation_ = gen;

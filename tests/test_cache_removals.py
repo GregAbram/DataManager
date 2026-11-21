@@ -11,6 +11,7 @@ the root removes disappears from the leaf's client and from the leaf's store:
   B. a state with untimed items only (no time), the leaf connected
   C. a project emptied completely ("start over"), the leaf connected
   D. an item removed while the leaf is down; the leaf restarts with the root up
+  E. a project emptied while the leaf is down; the leaf restarts with the root up
 """
 import importlib.util
 import os
@@ -285,7 +286,26 @@ try:
     check(wait_until(lambda: not cd.has(pd + '/KeyData/gone')),
           'D: an item removed while the cache was down is gone after it reconnects')
     cd.close()
-    for x in (src, srcb, srcd):
+
+    # ---- E: a project emptied while the leaf is down (start over with the headset off)
+    pe = 'Org/E'
+    srce = source(pe, 'SE')
+    srce.put('KeyData/one', {'n': 1}, b'oneE'.ljust(32, b'.'))
+    srce.put('KeyData/two', {'n': 1}, b'twoE'.ljust(32, b'.'))
+    check(wait_until(lambda: leaf_shows(pe, 'KeyData/one')), 'E: the cache has the items')
+    stop('leaf')
+    srce.remove_untimed('KeyData/one')
+    srce.remove_untimed('KeyData/two')
+    start('leaf', 'root')
+    ce = Client(PORTS['leaf'], state='SE')
+    ce.set_items([pe + '/*'])
+    check(wait_until(lambda: ce.status == 0, 10), 'E: the restarted cache is online')
+    check(wait_until(lambda: ce.batches > 0 and not ce.held, 10),
+          'E: a project emptied while the cache was down is empty after it reconnects (holds %s)' % sorted(ce.held))
+    check(wait_until(lambda: not leaf_files(pe, 'KeyData/one') and not leaf_files(pe, 'KeyData/two')),
+          'E: and in the cache\'s store (%s)' % (leaf_files(pe, 'KeyData/one') + leaf_files(pe, 'KeyData/two')))
+    ce.close()
+    for x in (src, srcb, srcd, srce):
         x.close()
 finally:
     for p in procs.values():
