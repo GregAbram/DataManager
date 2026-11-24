@@ -1295,6 +1295,55 @@ void Hub::apply_upstream_state(const std::string& name, const std::string& text,
 
 void Hub::cache_committed() { untimed_changed(); }
 
+bool Hub::drop_cached_project(const std::string& name, std::string& err) {
+    if (!valid_project_name(name)) {
+        err = "not a project name";
+        return false;
+    }
+    std::shared_ptr<ProjectStore> open;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        auto it = stores_.find(name);
+        if (it != stores_.end()) {
+            open = it->second;
+            stores_.erase(it);
+        }
+    }
+    if (open) open->unlock_writer();
+    open.reset();
+    std::error_code ec;
+    fs::path dir = opts_.store_root / name;
+    fs::remove_all(dir, ec);
+    if (ec) {
+        err = ec.message();
+        return false;
+    }
+    // "Org/Project": remove "Org" too once it holds nothing else.
+    for (fs::path p = dir.parent_path(); p != opts_.store_root && p.has_relative_path(); p = p.parent_path()) {
+        if (!fs::is_directory(p, ec) || !fs::is_empty(p, ec)) break;
+        fs::remove(p, ec);
+    }
+    log("cached project " + name + " removed: the upstream no longer has it");
+    return true;
+}
+
+void Hub::drop_cached_state(const std::string& name) {
+    bool was_current = false;
+    {
+        std::lock_guard<std::mutex> lk(states_mu_);
+        if (!valid_state_name(name)) return;
+        std::error_code ec;
+        fs::remove(states_dir() / (name + ".json"), ec);
+        if (name == current_) {
+            fs::remove(states_dir() / "current", ec);
+            current_.clear();
+            was_current = true;
+        }
+    }
+    log("cached state " + name + " removed: the upstream no longer has it");
+    state_changed(name, was_current);
+}
+
 void Hub::post_notice_to_state(const std::string& name, double newest) {
     for (auto& s : sessions()) {
         std::shared_ptr<StateClock> c;

@@ -1180,6 +1180,28 @@ applies at each link, with these rules so that a chain behaves like one DM:
   carries the ids of the DMs below it, and the upstream's `WELCOME` the ids above
   it. A DM refuses a link that would put its own id on both sides.
 
+### 15.2b Deleted projects and states
+
+Removals inside a project reach a cache through batches (15.3, 5.8). A project
+or state deleted outright (its directory and `.states` file removed while the
+DM was stopped, to start a store afresh) is never mentioned again, so the
+cache has to notice on its own:
+
+- A cache records, in `<store>/.dm-cache.json`, each project it writes and
+  each state it stores, with the id of the root they came from.
+- When its default link comes up, it asks for the upstream's `LIST_PROJECTS`
+  and `LIST_STATES`, and every `STATE_LIST` it relays is checked the same way.
+  Projects and states recorded from this root that the root no longer lists
+  are removed from the cache: the project's directory, the state's file, and
+  `current` if it named that state. Clients then get a batch without those
+  items, and clients of the removed state an empty `STATE`.
+- Only a root's lists are complete, so a link whose upstream has an upstream
+  of its own prunes nothing.
+- Anything not recorded is never removed: data cached from another root (one
+  store can serve several apps, each caching a different DataManager), data
+  cached before this rule, and data from a root whose id changed (its
+  `.dm-id` was deleted). Clearing those is done by hand.
+
 ### 15.3 Validation
 
 The cached DM validates the items it **cares about**: every item its clients

@@ -260,6 +260,11 @@ public:
     std::vector<Hash128> ids_below();   // DMs linked to this one, and below them
     Upstream* upstream() { return upstream_.get(); }
     void cache_committed();             // the link stored a batch
+    // A cached project or state its root no longer has (SPEC.md 15.2b): the
+    // project's directory is removed; the state's file too, and "current" if
+    // it named it.
+    bool drop_cached_project(const std::string& name, std::string& err);
+    void drop_cached_state(const std::string& name);
     void post_notice_to_state(const std::string& name, double newest);
     void status_changed();              // UPSTREAM_STATUS to every client
     std::vector<std::shared_ptr<ClientSession>> sessions();

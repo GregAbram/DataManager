@@ -12,6 +12,9 @@ the root removes disappears from the leaf's client and from the leaf's store:
   C. a project emptied completely ("start over"), the leaf connected
   D. an item removed while the leaf is down; the leaf restarts with the root up
   E. a project emptied while the leaf is down; the leaf restarts with the root up
+  F. the root's store wiped (projects and states deleted, its .dm-id kept) while
+     the leaf is down: the leaf drops those projects and states when it
+     reconnects (15.2b), but keeps data it didn't get from this root
 """
 import importlib.util
 import os
@@ -305,8 +308,38 @@ try:
     check(wait_until(lambda: not leaf_files(pe, 'KeyData/one') and not leaf_files(pe, 'KeyData/two')),
           'E: and in the cache\'s store (%s)' % (leaf_files(pe, 'KeyData/one') + leaf_files(pe, 'KeyData/two')))
     ce.close()
-    for x in (src, srcb, srcd, srce):
+
+    # ---- F: the root's store wiped while the leaf is down
+    pf = 'Org/F'
+    srcf = source(pf, 'SF')
+    srcf.put('KeyData/one', {'n': 1}, b'oneF'.ljust(32, b'.'))
+    check(wait_until(lambda: leaf_shows(pf, 'KeyData/one')), 'F: the cache has the item')
+    for x in (src, srcb, srcd, srce, srcf):
         x.close()
+    stop('leaf')
+    leaf = STORES['leaf']
+    import json
+    sources = json.load(open(os.path.join(leaf, '.dm-cache.json')))
+    check(pf in sources.get('projects', {}) and 'SF' in sources.get('states', {}),
+          'F: the cache recorded where the project and state came from (%s)' % sources)
+    # Data the cache didn't get from this root: another project and state.
+    shutil.copytree(os.path.join(leaf, 'Org', 'F'), os.path.join(leaf, 'Other', 'X'))
+    shutil.copy(os.path.join(leaf, '.states', 'SF.json'), os.path.join(leaf, '.states', 'SX.json'))
+    stop('root')
+    shutil.rmtree(os.path.join(STORES['root'], 'Org'))
+    shutil.rmtree(os.path.join(STORES['root'], '.states'), ignore_errors=True)
+    start('root')
+    start('leaf', 'root')
+    cf = Client(PORTS['leaf'])
+    check(wait_until(lambda: cf.status == 0, 10), 'F: the restarted cache is online')
+    gone = lambda: not os.path.exists(os.path.join(leaf, 'Org'))
+    check(wait_until(gone, 10), 'F: the projects the root no longer has leave the cache (%s)'
+          % (os.listdir(os.path.join(leaf, 'Org')) if not gone() else ''))
+    states_left = lambda: sorted(f for f in os.listdir(os.path.join(leaf, '.states')) if f.endswith('.json'))
+    check(wait_until(lambda: states_left() == ['SX.json'], 10),
+          'F: so do its states, and only those (%s)' % states_left())
+    check(os.path.isdir(os.path.join(leaf, 'Other', 'X')), 'F: a project from elsewhere stays')
+    cf.close()
 finally:
     for p in procs.values():
         if p.poll() is None:

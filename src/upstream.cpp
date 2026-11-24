@@ -6,8 +6,12 @@
 #include <limits>
 #include <ctime>
 
+#include <fstream>
+#include <sstream>
+
 #include "codec.hpp"
 #include "hub.hpp"
+#include "nlohmann/json.hpp"
 
 namespace dm {
 
@@ -200,7 +204,11 @@ void Link::connected(std::shared_ptr<Socket> s) {
                  (requested_.empty() ? " (current state)" : " for state " + requested_));
     // Always ask, even for nothing: batches then keep this DM's clock in step.
     send(kSetItems, string_list(items));
-    if (is_default()) send(kListProjects, {});
+    // The root's complete lists, so the cache can drop what it no longer has (15.2b).
+    if (is_default()) {
+        send(kListProjects, {});
+        send(kListStates, {});
+    }
     up_.link_state_changed();
 }
 
@@ -217,6 +225,7 @@ void Link::handle(Frame& f) {
             fed_ = name;
         }
         hub.apply_upstream_state(name, text, is_default());
+        if (!text.empty()) up_.record_state(name);
         if (changed) up_.reconcile();
         break;
     }
@@ -256,8 +265,16 @@ void Link::handle(Frame& f) {
     case kStateList: up_.route_state_list(f.payload); break;
     case kProjectList: {
         auto list = read_strings(r);
-        std::lock_guard<std::mutex> lk(up_.mu_);
-        up_.projects_.insert(list.begin(), list.end());
+        {
+            std::lock_guard<std::mutex> lk(up_.mu_);
+            up_.projects_.insert(list.begin(), list.end());
+        }
+        if (in_batch_) {
+            pending_projects_ = list;
+            prune_pending_ = true;
+        } else {
+            up_.prune_projects(list);
+        }
         break;
     }
     case kUpstreamStatus: {
@@ -405,6 +422,10 @@ void Link::on_batch_end(Reader& r) {
     staging_.clear();
     in_batch_ = false;
     write_lock_ = std::unique_lock<std::mutex>();
+    if (prune_pending_) {
+        prune_pending_ = false;
+        up_.prune_projects(pending_projects_);
+    }
 
     // The state's clock moves to the batch's time now that its data is here.
     std::string name = fed();
@@ -617,6 +638,15 @@ bool Upstream::forward_list_states(const std::shared_ptr<ClientSession>& s) {
 }
 
 void Upstream::route_state_list(const Bytes& payload) {
+    try {
+        Reader r(payload);
+        r.str();   // current
+        uint32_t n = r.u32();
+        std::vector<std::string> names;
+        for (uint32_t i = 0; i < n; ++i) names.push_back(r.str());
+        prune_states(names);
+    } catch (const std::exception&) {
+    }
     std::shared_ptr<ClientSession> s;
     {
         std::lock_guard<std::mutex> lk(pending_mu_);
@@ -695,7 +725,126 @@ ProjectStore* Upstream::writable(const std::string& project) {
     if (!st->writer_locked() && !st->try_lock_writer("upstream cache"))
         throw StoreError("project " + project + " is locked by another writer");
     writable_[project] = st;
+    record_project(project);
     return st.get();
+}
+
+// ---------------------------------------------------------------- pruning (15.2b)
+
+std::string Upstream::root_id() {
+    std::lock_guard<std::mutex> lk(mu_);
+    // Only a root's lists are complete: a cache above this one lists only what
+    // it holds, so a chain prunes nothing below its first link.
+    return above_.size() == 1 ? above_[0].hex() : std::string();
+}
+
+void Upstream::load_sources() {
+    if (sources_loaded_) return;
+    sources_loaded_ = true;
+    std::ifstream in(hub_.options().store_root / ".dm-cache.json");
+    if (!in) return;
+    std::stringstream ss;
+    ss << in.rdbuf();
+    auto j = nlohmann::json::parse(ss.str(), nullptr, false);
+    if (j.is_discarded() || !j.is_object()) return;
+    auto read = [&](const char* k, std::map<std::string, std::string>& m) {
+        if (!j.contains(k) || !j[k].is_object()) return;
+        for (auto& [name, v] : j[k].items())
+            if (v.is_string()) m[name] = v.get<std::string>();
+    };
+    read("projects", source_projects_);
+    read("states", source_states_);
+}
+
+void Upstream::save_sources() {
+    nlohmann::json j = {{"comment", "what this cache holds, and the id of the root DataManager it came from"},
+                        {"projects", source_projects_},
+                        {"states", source_states_}};
+    fs::path p = hub_.options().store_root / ".dm-cache.json", tmp = p;
+    tmp += ".tmp";
+    try {
+        {
+            std::ofstream out(tmp, std::ios::trunc);
+            out << j.dump(2) << "\n";
+        }
+        fs::rename(tmp, p);
+    } catch (const std::exception& e) {
+        hub_.log(std::string("upstream: cannot write .dm-cache.json: ") + e.what());
+    }
+}
+
+void Upstream::record_project(const std::string& project) {
+    std::string root = root_id();
+    if (root.empty()) return;
+    std::lock_guard<std::mutex> lk(sources_mu_);
+    load_sources();
+    auto& v = source_projects_[project];
+    if (v == root) return;
+    v = root;
+    save_sources();
+}
+
+void Upstream::record_state(const std::string& name) {
+    std::string root = root_id();
+    if (root.empty()) return;
+    std::lock_guard<std::mutex> lk(sources_mu_);
+    load_sources();
+    auto& v = source_states_[name];
+    if (v == root) return;
+    v = root;
+    save_sources();
+}
+
+void Upstream::prune_projects(const std::vector<std::string>& upstream_has) {
+    std::string root = root_id();
+    if (root.empty()) return;
+    std::set<std::string> has(upstream_has.begin(), upstream_has.end());
+    std::vector<std::string> gone;
+    {
+        std::lock_guard<std::mutex> lk(sources_mu_);
+        load_sources();
+        for (auto& [p, src] : source_projects_)
+            if (src == root && !has.count(p)) gone.push_back(p);
+    }
+    if (gone.empty()) return;
+    std::vector<std::string> dropped;
+    {
+        std::lock_guard<std::mutex> lk(write_mu_);
+        for (auto& p : gone) {
+            writable_.erase(p);
+            std::string err;
+            if (hub_.drop_cached_project(p, err)) dropped.push_back(p);
+            else hub_.log("upstream: cannot remove cached project " + p + ": " + err);
+        }
+    }
+    {
+        std::lock_guard<std::mutex> lk(sources_mu_);
+        for (auto& p : dropped) source_projects_.erase(p);
+        save_sources();
+    }
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        for (auto& p : dropped) projects_.erase(p);
+    }
+    // Clients holding its items get a batch without them.
+    if (!dropped.empty()) hub_.cache_committed();
+}
+
+void Upstream::prune_states(const std::vector<std::string>& upstream_has) {
+    std::string root = root_id();
+    if (root.empty()) return;
+    std::set<std::string> has(upstream_has.begin(), upstream_has.end());
+    std::vector<std::string> gone;
+    {
+        std::lock_guard<std::mutex> lk(sources_mu_);
+        load_sources();
+        for (auto& [name, src] : source_states_)
+            if (src == root && !has.count(name)) gone.push_back(name);
+        for (auto& name : gone) source_states_.erase(name);
+        if (!gone.empty()) save_sources();
+    }
+    for (auto& name : gone) hub_.drop_cached_state(name);
+    if (!gone.empty()) reconcile();
 }
 
 }  // namespace dm

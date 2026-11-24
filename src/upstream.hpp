@@ -88,6 +88,8 @@ private:
     std::set<std::string> received_;
     std::map<std::string, std::shared_ptr<ProjectStore>> staging_;   // project → store in a batch
     std::unique_lock<std::mutex> write_lock_;
+    std::vector<std::string> pending_projects_;   // a PROJECT_LIST that came mid-batch
+    bool prune_pending_ = false;
 };
 
 class Upstream {
@@ -108,6 +110,13 @@ public:
     // its reply relayed back with the client's id. False if offline.
     bool forward_request(const std::shared_ptr<ClientSession>& s, uint16_t type, const Bytes& payload);
     bool forward_list_states(const std::shared_ptr<ClientSession>& s);
+
+    // Pruning (SPEC.md 15.2b): what this cache holds from its root, and the
+    // root's complete lists of projects and states.
+    void record_project(const std::string& project);   // write_mu_ held
+    void record_state(const std::string& name);
+    void prune_projects(const std::vector<std::string>& upstream_has);
+    void prune_states(const std::vector<std::string>& upstream_has);
 
     bool online();
     UpstreamStatus status();
@@ -153,6 +162,15 @@ private:
 
     std::mutex write_mu_;   // one batch written at a time
     std::map<std::string, std::shared_ptr<ProjectStore>> writable_;
+
+    // <store>/.dm-cache.json: project or state -> the id of the root it came
+    // from. Only what is recorded here is ever pruned.
+    std::string root_id();   // the upstream's id when it is the root, else ""
+    void load_sources();     // sources_mu_ held
+    void save_sources();     // sources_mu_ held
+    std::mutex sources_mu_;
+    bool sources_loaded_ = false;
+    std::map<std::string, std::string> source_projects_, source_states_;
 };
 
 }  // namespace dm
