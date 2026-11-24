@@ -17,6 +17,8 @@ the root removes disappears from the leaf's client and from the leaf's store:
      reconnects (15.2b), but keeps data it didn't get from this root
   G. a state with a time emptied while the leaf is down; when the leaf comes
      back, its client asks for items only after the link is up (as PVAR does)
+  H. the same, with the root restarted too, so the state has no time and the
+     root's batch has none (timed copies in the cache must still go)
 """
 import importlib.util
 import os
@@ -367,6 +369,32 @@ try:
           'G: and in the cache\'s store (%s)' % (leaf_files(pg, 'KeyData/one') + leaf_files(pg, 'KeyData/two')))
     cg.close()
     srcg.close()
+
+    # ---- H: as G, but the root restarts too, so its batch has no time
+    ph = 'Org/H'
+    srch = source(ph, 'SH')
+    srch.begin(0.0)
+    srch.item('Bounds/domain', {}, struct.pack('<6f', 0, 1, 0, 1, 0, 1))
+    srch.end()
+    srch.put('KeyData/one', {'n': 1}, b'oneH'.ljust(32, b'.'))
+    check(wait_until(lambda: leaf_shows(ph, 'KeyData/one')), 'H: the cache has the items')
+    stop('leaf')
+    for k in ('Bounds/domain', 'KeyData/one'):
+        srch.put(k, {}, struct.pack('<6f', 0, 0, 0, 0, 0, 0) if k.startswith('Bounds/') else b'')
+        srch.remove_untimed(k)
+    srch.close()
+    stop('root')
+    start('root')
+    start('leaf', 'root')
+    ch = Client(PORTS['leaf'], state='SH')
+    time.sleep(1.0)
+    ch.set_items([ph + '/*'])
+    check(wait_until(lambda: ch.status == 0, 10), 'H: the restarted cache is online')
+    check(wait_until(lambda: ch.batches > 0 and not ch.held, 10),
+          'H: a project emptied before the root restarted is empty for the cache\'s client (holds %s)' % sorted(ch.held))
+    check(wait_until(lambda: not leaf_files(ph, 'KeyData/one') and not leaf_files(ph, 'Bounds/domain')),
+          'H: and in the cache\'s store (%s)' % (leaf_files(ph, 'KeyData/one') + leaf_files(ph, 'Bounds/domain')))
+    ch.close()
 finally:
     for p in procs.values():
         if p.poll() is None:

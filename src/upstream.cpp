@@ -395,14 +395,19 @@ void Link::on_batch_end(Reader& r) {
         }
     }
     // Items here that the upstream no longer has: at t, and untimed ones, which
-    // every batch lists (SPEC.md 5.8). A batch with no time lists only untimed
-    // items, so it removes only untimed ones.
-    for (auto& s : hub.snapshot(batch_items_, timed ? t : -std::numeric_limits<double>::infinity())) {
+    // every batch lists (SPEC.md 5.8). A batch with no time means the upstream
+    // has no timed data for these items at all, so timed copies here (a link
+    // records what arrives at the time of its batch) are stale too: each is
+    // rewritten untimed, which drops its timeline (5.8), then removed.
+    for (auto& s : hub.snapshot(batch_items_, timed ? t : std::numeric_limits<double>::infinity())) {
         if (in_manifest.count(s.addr) || s.addr.rfind("VisAsset/", 0) == 0) continue;
         try {
             ProjectStore* st = batch_store(s.store->name());
             bool changed = false;
             std::string err;
+            if (!timed && !st->item_times(s.key).empty() &&
+                !st->put_untimed(s.key, "{}", nullptr, 0, &changed, &err))
+                hub.log("upstream: cannot drop the timeline of " + s.addr + " from the cache: " + err);
             if (!st->remove_untimed(s.key, &changed, &err))
                 hub.log("upstream: cannot remove " + s.addr + " from the cache: " + err);
             if (timed) st->stage_remove(s.key);
