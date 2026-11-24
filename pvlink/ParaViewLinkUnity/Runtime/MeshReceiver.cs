@@ -52,13 +52,29 @@ namespace ParaViewLink
         [Header("Coordinates")]
         [Tooltip("Fit the domain bounds into this SimContainer: its longest side spans the container, keeping its proportions.")]
         public bool AutoComputeTransform = true;
+        [Tooltip("Which ParaView axis is up in the data. Z (the convention, SPEC.md 4): ParaView +Z " +
+                 "(height) becomes Unity +Y (up) and ParaView +Y becomes Unity +Z (forward). Y: for data " +
+                 "made Y-up, shown without the turn.")]
+        public DataUpAxis UpAxis = DataUpAxis.Z;
+
+        public enum DataUpAxis { Y, Z }
+
+        // Turns the data so its up axis is Unity's +Y. Vertices are already in Unity's
+        // frame (z negated, SPEC.md 4): ParaView +Z is Unity -Z, and +90 degrees about
+        // x takes -Z to +Y and +Y to +Z.
+        private Quaternion UpRotation => UpAxis == DataUpAxis.Z ? Quaternion.Euler(90f, 0f, 0f) : Quaternion.identity;
+        private DataUpAxis _appliedUpAxis = DataUpAxis.Z;
 
         [Header("Appearance")]
         [Tooltip("Base material using the ScalarField shader. One copy is made per variable.")]
         public Material BaseScalarMaterial;
         [Tooltip("Colour of items with no colour-by array.")]
         public Color SolidColor = new Color(0.8f, 0.8f, 0.8f);
-        [Tooltip("Half-size of drawn points, as a fraction of the domain diagonal.")]
+        [Tooltip("Base material using the ScalarPoints shader, for points (drawn as spheres). " +
+                 "Empty: the package's PVLink_ScalarPoints material. One copy is made per variable.")]
+        public Material BasePointMaterial;
+        [Tooltip("Typical radius of drawn points, as a fraction of the domain diagonal. Each item's " +
+                 "points are sized from their spacing, within 1/4 to 4 times this.")]
         public float PointSize = 0.004f;
         [Tooltip("Radius of drawn lines, as a fraction of the domain diagonal.")]
         public float LineWidth = 0.0015f;
@@ -167,6 +183,7 @@ namespace ParaViewLink
             public GameObject Go;
             public MeshRenderer Renderer;
             public Mesh Mesh;
+            public bool Sprites;       // points: never pickable
             public Task Bake;          // baking Mesh for a collider, on a worker thread
         }
 
@@ -203,11 +220,13 @@ namespace ParaViewLink
         private readonly Dictionary<string, DMColormap> _colormaps = new Dictionary<string, DMColormap>();
         private readonly Dictionary<string, Texture2D> _textures = new Dictionary<string, Texture2D>();
         private readonly Dictionary<string, Material> _materials = new Dictionary<string, Material>();
+        private readonly Dictionary<string, Material> _pointMaterials = new Dictionary<string, Material>();
         private readonly Dictionary<string, bool> _visible = new Dictionary<string, bool>();
         private readonly Dictionary<GameObject, string> _itemByObject = new Dictionary<GameObject, string>();
         // Meshes replaced while a bake still read them; destroyed when it ends.
         private readonly List<(Task bake, Mesh mesh)> _orphans = new List<(Task, Mesh)>();
-        private Material _solidMaterial;
+        private Material _solidMaterial, _solidPointMaterial;
+        private Texture2D _solidTexture;
         private Bounds _pvBounds;          // Unity frame
         private bool _haveBounds;
         private Vector3 _coordPos = Vector3.zero, _coordScale = Vector3.one;
@@ -388,6 +407,7 @@ namespace ParaViewLink
 
         private void Update()
         {
+            ApplyUpAxisIfChanged();
             FinishBakes();
             if (_client == null) return;
             if (_pendingBuild != null)
@@ -555,20 +575,23 @@ namespace ParaViewLink
                     {
                         if (!_pairs.TryGetValue(m.Name, out var pair)) _pairs[m.Name] = pair = CreatePair(m.Name);
                         SetChunkCount(pair.Back, m.Chunks.Count, m.Name);
-                        var material = m.ColorBy != null ? VarMaterial(m.ColorBy) : SolidMaterial();
+                        var material = m.ColorBy != null ? VarMaterial(m.ColorBy, m.Sprites) : SolidMaterial(m.Sprites);
                         for (int i = 0; i < m.Chunks.Count; i++)
                         {
                             var chunk = pair.Back.Chunks[i];
                             FreshMesh(chunk);
-                            Upload(chunk.Mesh, m.Chunks[i], keepReadable: picking);
+                            chunk.Sprites = m.Sprites;
+                            Upload(chunk.Mesh, m.Chunks[i], keepReadable: picking && !m.Sprites);
                             chunk.Renderer.sharedMaterial = material;
+                            chunk.Renderer.shadowCastingMode = m.Sprites ? ShadowCastingMode.Off : ShadowCastingMode.On;
                         }
                         pair.Back.Origin = m.Origin;
                         pair.Back.Unit = m.Unit;
                         ApplyCoordTransform(pair.Back);
                         // Only what later batches need: the vertex arrays and the
                         // KeyData are dropped once uploaded.
-                        pair.Shown = new BuiltMesh { Name = m.Name, ColorBy = m.ColorBy, ColorLo = m.ColorLo, ColorHi = m.ColorHi };
+                        pair.Shown = new BuiltMesh { Name = m.Name, ColorBy = m.ColorBy, ColorLo = m.ColorLo, ColorHi = m.ColorHi,
+                                                     Sprites = m.Sprites, PointRadius = m.PointRadius };
                         swapped.Add(pair);
                     }
                     catch (Exception e)
@@ -617,10 +640,19 @@ namespace ParaViewLink
             mesh.Clear();
             var array = Mesh.AllocateWritableMeshData(1);
             var md = array[0];
-            bool u16 = m.Vertices.Length <= 65535;
-            md.SetVertexBufferParams(m.Vertices.Length, ScalarVertex.Layout);
+            int nv = m.VertexCount;
+            bool u16 = nv <= 65535;
+            if (m.Sprites.IsCreated)
+            {
+                md.SetVertexBufferParams(nv, SpriteVertex.Layout);
+                md.GetVertexData<SpriteVertex>().CopyFrom(m.Sprites);
+            }
+            else
+            {
+                md.SetVertexBufferParams(nv, ScalarVertex.Layout);
+                md.GetVertexData<ScalarVertex>().CopyFrom(m.Vertices);
+            }
             md.SetIndexBufferParams(m.Indices.Length, u16 ? IndexFormat.UInt16 : IndexFormat.UInt32);
-            md.GetVertexData<ScalarVertex>().CopyFrom(m.Vertices);
             if (u16)
             {
                 var ix = md.GetIndexData<ushort>();
@@ -631,7 +663,7 @@ namespace ParaViewLink
                 md.GetIndexData<int>().CopyFrom(m.Indices);
             }
             md.subMeshCount = 1;
-            md.SetSubMesh(0, new SubMeshDescriptor(0, m.Indices.Length) { bounds = m.LocalBounds, vertexCount = m.Vertices.Length }, ApplyFlags);
+            md.SetSubMesh(0, new SubMeshDescriptor(0, m.Indices.Length) { bounds = m.LocalBounds, vertexCount = nv }, ApplyFlags);
             Mesh.ApplyAndDisposeWritableMeshData(array, mesh, ApplyFlags);
             mesh.bounds = m.LocalBounds;
             if (!keepReadable) mesh.UploadMeshData(true);
@@ -655,12 +687,14 @@ namespace ParaViewLink
                 _block.Clear();
                 _block.SetFloat(ColorScaleId, scale);
                 _block.SetFloat(ColorOffsetId, offset);
+                if (s != null && s.Sprites) _block.SetFloat(PointRadiusId, s.PointRadius);
                 foreach (var c in p.Front.Chunks) c.Renderer.SetPropertyBlock(_block);
             }
         }
 
         private static readonly int ColorScaleId = Shader.PropertyToID("_ColorScale");
         private static readonly int ColorOffsetId = Shader.PropertyToID("_ColorOffset");
+        private static readonly int PointRadiusId = Shader.PropertyToID("_PointRadius");
         private MaterialPropertyBlock _block;   // made on first use: not allowed in a field initializer
 
         private MeshPair CreatePair(string name)
@@ -815,33 +849,50 @@ namespace ParaViewLink
             tex.SetPixels(cm.Samples);
             tex.Apply();
             _textures[variable] = tex;
-            VarMaterial(variable)?.SetTexture("_Colormap", tex);
+            // Only materials already made: VarMaterial gives a new one the texture.
+            if (_materials.TryGetValue(variable, out var m) && m != null) m.SetTexture("_Colormap", tex);
+            if (_pointMaterials.TryGetValue(variable, out var pm) && pm != null) pm.SetTexture("_Colormap", tex);
         }
 
-        private Material VarMaterial(string variable)
+        // One material per variable, and per kind: surfaces and lines, or points.
+        private Material VarMaterial(string variable, bool points = false)
         {
-            if (_materials.TryGetValue(variable, out var m) && m != null) return m;
-            m = NewMaterial("M_" + variable.Replace('/', '_'));
+            var cache = points ? _pointMaterials : _materials;
+            if (cache.TryGetValue(variable, out var m) && m != null) return m;
+            m = NewMaterial((points ? "M_Points_" : "M_") + variable.Replace('/', '_'), points);
             if (m == null) return null;
             if (_textures.TryGetValue(variable, out var tex) && tex != null) m.SetTexture("_Colormap", tex);
-            _materials[variable] = m;
+            cache[variable] = m;
             return m;
         }
 
-        private Material SolidMaterial()
+        private Material SolidMaterial(bool points = false)
         {
-            if (_solidMaterial != null) return _solidMaterial;
-            _solidMaterial = NewMaterial("M_Solid");
-            if (_solidMaterial == null) return null;
-            var tex = new Texture2D(1, 1, TextureFormat.RGBA32, false) { name = "PVSolid" };
-            tex.SetPixel(0, 0, SolidColor);
-            tex.Apply();
-            _solidMaterial.SetTexture("_Colormap", tex);
-            return _solidMaterial;
+            var m = points ? _solidPointMaterial : _solidMaterial;
+            if (m != null) return m;
+            m = NewMaterial(points ? "M_Points_Solid" : "M_Solid", points);
+            if (m == null) return null;
+            if (_solidTexture == null)
+            {
+                _solidTexture = new Texture2D(1, 1, TextureFormat.RGBA32, false) { name = "PVSolid" };
+                _solidTexture.SetPixel(0, 0, SolidColor);
+                _solidTexture.Apply();
+            }
+            m.SetTexture("_Colormap", _solidTexture);
+            if (points) _solidPointMaterial = m; else _solidMaterial = m;
+            return m;
         }
 
-        private Material NewMaterial(string name)
+        private Material NewMaterial(string name, bool points = false)
         {
+            if (points)
+            {
+                // In Resources, so it (and its shader) is in every build.
+                var basePoints = BasePointMaterial != null ? BasePointMaterial : Resources.Load<Material>(PointMaterialResource);
+                if (basePoints != null) return new Material(basePoints) { name = name };
+                Debug.LogError($"[ParaViewLink] no point material: BasePointMaterial not set and Resources/{PointMaterialResource} missing");
+                return null;
+            }
             if (BaseScalarMaterial != null) return new Material(BaseScalarMaterial) { name = name };
             var shader = Shader.Find("ParaViewLink/ScalarField") ?? Shader.Find("Unlit/Texture");
             if (shader == null)
@@ -851,6 +902,9 @@ namespace ParaViewLink
             }
             return new Material(shader) { name = name };
         }
+
+        /// <summary>The package's point material (Runtime/Resources).</summary>
+        public const string PointMaterialResource = "PVLink_ScalarPoints";
 
         // ──────────────────────────────── Coordinates ───────────────────
 
@@ -877,9 +931,22 @@ namespace ParaViewLink
         private void ApplyCoordTransform(MeshInstance inst)
         {
             var t = inst.Go.transform;
-            t.localPosition = _coordPos + Vector3.Scale(_coordScale, inst.Origin);
-            t.localRotation = Quaternion.identity;
+            var up = UpRotation;
+            t.localPosition = up * (_coordPos + Vector3.Scale(_coordScale, inst.Origin));
+            t.localRotation = up;
             t.localScale = _coordScale * inst.Unit;
+        }
+
+        // Up Axis changed in the Inspector (also while playing): re-place every mesh.
+        private void ApplyUpAxisIfChanged()
+        {
+            if (_appliedUpAxis == UpAxis) return;
+            _appliedUpAxis = UpAxis;
+            foreach (var p in _pairs.Values)
+            {
+                ApplyCoordTransform(p.Front);
+                ApplyCoordTransform(p.Back);
+            }
         }
     }
 }

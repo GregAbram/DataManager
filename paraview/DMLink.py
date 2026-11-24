@@ -375,13 +375,13 @@ def build_keydata(data, array_enabled=None, color_by='', compute_normals=True):
     elif n_verts == 0:
         return None   # points with no cells draw nothing, e.g. a contour at the data's maximum
     else:
+        # Every point is drawn once, so no cells are sent (SPEC.md 6.2).
         topology = TOPO_POINTS
-        n = poly.GetNumberOfPoints()
-        cells = np.column_stack((np.ones(n, np.int32), np.arange(n, dtype=np.int32))).ravel()
-        n_cells = n
+        cells = np.zeros(0, np.int32)
+        n_cells = 0
 
     n_points = poly.GetNumberOfPoints()
-    if n_points == 0 or n_cells == 0:
+    if n_points == 0 or (n_cells == 0 and topology != TOPO_POINTS):
         return None
 
     points = np.nan_to_num(vtk_to_numpy(poly.GetPoints().GetData())).astype('<f4')

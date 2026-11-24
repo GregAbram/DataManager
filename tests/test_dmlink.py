@@ -142,7 +142,8 @@ try:
     check(m['meshTopology'] == 4 and cells_ok(m, cells), 'slice contour stored as line strips')
     check(read_item('T/main', 'isolines', 1) == 'absent', 'deleted sender removed')
     m, _, cells, _, _ = read_item('T/main', 'MaskPoints1', 0)
-    check(m['meshTopology'] == 5 and cells_ok(m, cells), 'masked points stored as points')
+    check(m['meshTopology'] == 5 and m['num_cells'] == 0 and cells.size == 0,
+          'masked points stored as points, with no cells')
     vis = glob.glob(os.path.join(STORE, 'T/main/Visibility/MaskPoints1-1.bin'))
     check(vis and open(vis[0], 'rb').read() == b'\x00', 'hiding recorded as Visibility 0')
     check(not glob.glob(os.path.join(STORE, 'T/main/Colormap/RTData-*.bin'))

@@ -47,7 +47,12 @@ public static class PVLinkReceiverTest
         var c = Front("Contour1").sharedMesh;
         Check(c.vertexCount == 1654 && c.GetIndexCount(0) == 3 * 2516, $"contour: {c.vertexCount} vertices, {c.GetIndexCount(0) / 3} triangles");
         var p = Front("MaskPoints1").sharedMesh;
-        Check(p.vertexCount == 186 * 6, $"points drawn as octahedra: {p.vertexCount} vertices");
+        Check(p.vertexCount == 186 * 4 && p.GetIndexCount(0) == 186 * 6, $"points drawn as sprites: {p.vertexCount} vertices");
+        var pm = Front("MaskPoints1").GetComponent<MeshRenderer>().sharedMaterial;
+        Check(pm != null && pm.shader.name == "ParaViewLink/ScalarPoints" && pm.shader.isSupported, $"points use the ScalarPoints shader ({pm?.shader.name})");
+        var pb = new MaterialPropertyBlock();
+        Front("MaskPoints1").GetComponent<MeshRenderer>().GetPropertyBlock(pb);
+        Check(pb.GetFloat("_PointRadius") > 0, $"point radius set per renderer: {pb.GetFloat("_PointRadius")}");
         var l = Front("isolines").sharedMesh;
         Check(l.vertexCount == 152 * KeyDataGeometry.TubeSides, $"lines drawn as tubes (7 polylines, 152 points): {l.vertexCount} vertices");
         var mat = Front("Contour1").GetComponent<MeshRenderer>().sharedMaterial;

@@ -104,7 +104,7 @@ change winding order.
 
 Each receiver converts to its engine's frame:
 
-- Unity (left-handed, Y-up): negate z; reverse triangle winding.
+- Unity (left-handed, Y-up): negate z; reverse triangle winding. ParaView data is taken to be Z-up: the receiver turns it so ParaView +Z is Unity +Y (up) and ParaView +Y is Unity +Z (a +90 degree turn about x after negating z). A receiver setting shows Y-up data without the turn.
 - Unreal (left-handed, Z-up, centimetres): engine-specific mapping, defined
   in the Unreal client.
 
@@ -503,10 +503,15 @@ In order, all little-endian:
 f32[num_points × 3]          vertex positions        (omitted for Voxels)
 i32[num_cell_indices]        cells, VTK legacy format: for each cell, its
                              point count followed by that many point indices
-                             (Points: each cell is [1, i])
+                             (none for Points; see below)
 f32[num_points]              one block per scalar array, in scalarArrayNames order
 f32[num_points × 3]          one block per vector array, in vectorArrayNames order
 ```
+
+For `Points`, every point is drawn once and there are no cells: senders write
+`num_cells` and `num_cell_indices` as 0. A source that means to show only some
+of its points sends only those. Receivers ignore cells on `Points` items, which
+recordings made before this rule carry as `[1, i]` for every point.
 
 For `Voxels`, `num_points` is the voxel count (product of `dimensions`),
 there are no positions or cells, and arrays are in x-fastest order; the

@@ -28,17 +28,41 @@ namespace ParaViewLink
         };
     }
 
+    /// <summary>Vertex of a point sprite (ScalarPoints shader): four per
+    /// point, all at its centre; the shader makes the corners. Radius is the
+    /// point's own radius in the mesh's units, from a "radius" array; 0 means
+    /// the item's radius (_PointRadius).</summary>
+    [StructLayout(LayoutKind.Sequential)]
+    public struct SpriteVertex
+    {
+        public Vector3 Position;
+        public float Value;
+        public float Radius;
+
+        public static readonly VertexAttributeDescriptor[] Layout =
+        {
+            new VertexAttributeDescriptor(VertexAttribute.Position,  VertexAttributeFormat.Float32, 3),
+            new VertexAttributeDescriptor(VertexAttribute.TexCoord0, VertexAttributeFormat.Float32, 1),
+            new VertexAttributeDescriptor(VertexAttribute.TexCoord1, VertexAttributeFormat.Float32, 1),
+        };
+    }
+
     /// <summary>Part of a mesh small enough for one GPU vertex buffer (Quest:
-    /// 128 MB). Native memory: Dispose once uploaded.</summary>
+    /// 128 MB). Holds either Vertices (triangles) or Sprites (points). Native
+    /// memory: Dispose once uploaded.</summary>
     public class MeshChunk : IDisposable
     {
         public NativeArray<ScalarVertex> Vertices;
+        public NativeArray<SpriteVertex> Sprites;
         public NativeArray<int> Indices;
-        public Bounds LocalBounds;   // of the stored vertices
+        public Bounds LocalBounds;   // of what is drawn (sprites: grown by their radius)
+
+        public int VertexCount => Sprites.IsCreated ? Sprites.Length : Vertices.Length;
 
         public void Dispose()
         {
             if (Vertices.IsCreated) Vertices.Dispose();
+            if (Sprites.IsCreated) Sprites.Dispose();
             if (Indices.IsCreated) Indices.Dispose();
         }
     }
@@ -57,6 +81,10 @@ namespace ParaViewLink
         public float Unit = 1f;
         public string ColorBy;     // variable whose colormap/material to use, or null
         public float ColorLo, ColorHi;   // the range ScalarVertex.Value is normalised to
+        /// <summary>Points drawn as sprites (ScalarPoints shader), of radius
+        /// PointRadius in the stored vertices' units.</summary>
+        public bool Sprites;
+        public float PointRadius;
 
         public void Dispose()
         {
@@ -65,10 +93,10 @@ namespace ParaViewLink
     }
 
     /// <summary>
-    /// Turns KeyData into triangle meshes in Unity's frame (SPEC.md 4: z negated,
-    /// winding reversed). Points become small octahedra and line strips thin
-    /// tubes: Unity's point and line topologies draw 1-pixel primitives, which
-    /// are close to invisible in a headset. Reads the KeyData in place
+    /// Turns KeyData into meshes in Unity's frame (SPEC.md 4: z negated,
+    /// winding reversed). Points become sphere sprites (ScalarPoints shader) and
+    /// line strips thin tubes: Unity's point and line topologies draw 1-pixel
+    /// primitives, which are close to invisible in a headset. Reads the KeyData in place
     /// (DMKeyDataView) and writes native arrays, so nothing the size of the
     /// data lands on the C# heap. A mesh too big for one GPU buffer is split
     /// into chunks (vertices shared across a seam are repeated). Uses no Unity
@@ -77,13 +105,17 @@ namespace ParaViewLink
     public static class KeyDataGeometry
     {
         public const int TubeSides = 6;
+        /// <summary>A point scalar array with this name (any case) gives each point
+        /// its radius, in ParaView units (the same units as the positions).</summary>
+        public const string RadiusArray = "radius";
         /// <summary>Indices per chunk: 120 MB, under Quest's 128 MB buffer limit.</summary>
         public const int MaxChunkIndices = 30_000_000;
         /// <summary>Limits for a mesh that gets a collider: PhysX's fast midphase
         /// handles up to 2^21 triangles, and cooking a bigger mesh can crash.</summary>
         public const int PickingMaxIndices = 6_000_000, PickingMaxVertices = 1_000_000, PickingMaxTriangles = 2_000_000;
 
-        /// <param name="radius">point half-size / tube radius, in ParaView units</param>
+        /// <param name="radius">tube radius, or the typical point radius (see
+        /// PointRadius), in ParaView units</param>
         /// <param name="colorRange">range for normalising the colour-by array,
         /// or null to use the array's own range</param>
         /// <param name="maxChunkVertices">vertices per chunk; 4,000,000 is 112 MB,
@@ -130,11 +162,20 @@ namespace ParaViewLink
                 return null;   // Voxels: volume rendering is deferred
 
             // The item's frame, from its points (grown by the radius of the
-            // octahedra or tubes drawn around them).
+            // spheres or tubes drawn around them).
             var pos = kd.Positions;
             var b = PointBounds(pos, kd.PointCount);
             bool surface = topology == DMTopology.Triangles || topology == DMTopology.Quads;
-            if (!surface) b.Expand(2 * radius);
+            // Points with a "radius" array: each point's own radius, in ParaView units.
+            ReadOnlySpan<float> radii = ReadOnlySpan<float>.Empty;
+            if (topology == DMTopology.Points)
+                foreach (var n in kd.Meta.scalarArrayNames)   // "radius", "Radius", ...: any case
+                    if (string.Equals(n, RadiusArray, StringComparison.OrdinalIgnoreCase)) { radii = kd.Scalar(n); break; }
+            if (radii.Length < kd.PointCount) radii = ReadOnlySpan<float>.Empty;
+            float maxRadius = 0f;
+            foreach (var x in radii) if (x > maxRadius) maxRadius = x;   // NaN and negatives are skipped
+            if (topology == DMTopology.Points) radius = PointRadius(b, kd.PointCount, radius);
+            if (!surface) b.Expand(2 * (radii.IsEmpty ? radius : maxRadius));
             float extent = Mathf.Max(b.size.x, b.size.y, b.size.z);
             var m = new BuiltMesh
             {
@@ -150,6 +191,7 @@ namespace ParaViewLink
             {
                 Pos = pos,
                 Values = values,
+                Radii = radii,
                 Lo = lo,
                 Span = hi - lo,
                 Origin = m.Origin,
@@ -160,7 +202,7 @@ namespace ParaViewLink
             try
             {
                 if (surface) Surface(kd, ref src, m, maxV, maxI);
-                else if (topology == DMTopology.Points) Octahedra(kd, ref src, m, radius, maxV, maxI);
+                else if (topology == DMTopology.Points) Sprites(kd, ref src, m, radius, maxV, maxI);
                 else Tubes(kd, ref src, m, radius, maxV, maxI);
             }
             catch
@@ -174,7 +216,7 @@ namespace ParaViewLink
         // What a builder reads, and how it writes a vertex.
         ref struct Source
         {
-            public ReadOnlySpan<float> Pos, Values, Normals;
+            public ReadOnlySpan<float> Pos, Values, Normals, Radii;
             public NativeArray<Vector3> Acc;     // accumulated normals when the data has none
             public float Lo, Span;
             public Vector3 Origin;
@@ -296,46 +338,60 @@ namespace ParaViewLink
             }
         }
 
-        static readonly Vector3[] OctDirs =
-            { Vector3.right, Vector3.left, Vector3.up, Vector3.down, Vector3.forward, Vector3.back };
-        static readonly int[] OctTris =
-            { 0, 2, 4,  2, 1, 4,  1, 3, 4,  3, 0, 4,  2, 0, 5,  1, 2, 5,  3, 1, 5,  0, 3, 5 };
-
-        static void Octahedra(DMKeyDataView kd, ref Source src, BuiltMesh m, float r, int maxV, int maxI)
+        /// <summary>
+        /// Radius of an item's points: half their typical spacing, taken as if
+        /// the points filled their bounding box evenly, and kept within 1/4 to
+        /// 4 times <paramref name="typical"/> (MeshReceiver.PointSize). So dense
+        /// clouds get small points and sparse ones bigger, with no hint needed.
+        /// </summary>
+        public static float PointRadius(Bounds b, int count, float typical)
         {
-            // Points are listed as cells [1, i]; draw each referenced point once.
-            var cells = kd.Cells;
-            int count = 0;
-            for (int i = 0; i < cells.Length; i += cells[i] + 1) count += cells[i];
-            int perChunk = Math.Max(1, Math.Min(maxV / 6, maxI / 24));
-            int first = Math.Min(count, perChunk);
-            var cv = Native<ScalarVertex>(first * 6);
-            var ci = Native<int>(first * 24);
+            float diag = b.size.magnitude;
+            if (count < 2 || diag <= 0f || typical <= 0f) return typical;
+            // n points evenly through a cube of diagonal d are d / (sqrt 3 * cbrt n) apart.
+            float spacing = diag / (1.7320508f * Mathf.Pow(count, 1f / 3f));
+            return Mathf.Clamp(0.5f * spacing, 0.25f * typical, 4f * typical);
+        }
+
+        // Quad corners per sprite are 4p + 0..3; the shader takes the corner
+        // from the vertex index.
+        static readonly int[] QuadTris = { 0, 1, 2, 2, 1, 3 };
+
+        static void Sprites(DMKeyDataView kd, ref Source src, BuiltMesh m, float r, int maxV, int maxI)
+        {
+            // Every point is drawn once (SPEC.md 6.2); cells, which older
+            // recordings carry as [1, i], are ignored.
+            int count = kd.PointCount;
             float lr = r * src.Inv;
-            try
+            m.Sprites = true;
+            m.PointRadius = lr;
+            bool own = !src.Radii.IsEmpty;   // per-point radii from a "radius" array
+            int perChunk = Math.Max(1, Math.Min(maxV / 4, maxI / 6));
+            for (int first = 0; first < count; first += perChunk)
             {
-                int p = 0;   // points in the current chunk
-                for (int i = 0; i < cells.Length; i += cells[i] + 1)
-                    for (int j = 1; j <= cells[i]; j++)
+                int n = Math.Min(perChunk, count - first);
+                var chunk = new MeshChunk { Sprites = Native<SpriteVertex>(4 * n), Indices = Native<int>(6 * n) };
+                m.Chunks.Add(chunk);
+                Vector3 min = new Vector3(float.MaxValue, float.MaxValue, float.MaxValue), max = -min;
+                float chunkMax = own ? 0f : lr;
+                for (int p = 0; p < n; p++)
+                {
+                    int id = first + p;
+                    float pr = 0f;   // 0: the item's radius
+                    if (own)
                     {
-                        if (p == perChunk)
-                        {
-                            Flush(m, cv, p * 6, ci, p * 24);
-                            p = 0;
-                        }
-                        int id = cells[i + j];
-                        var c = src.Local(src.Point(id));
-                        float col = src.Color(id);
-                        for (int k = 0; k < 6; k++)
-                            cv[p * 6 + k] = new ScalarVertex { Position = c + lr * OctDirs[k], Normal = OctDirs[k], Value = col };
-                        for (int k = 0; k < 24; k++) ci[p * 24 + k] = p * 6 + OctTris[k];
-                        p++;
+                        float x = src.Radii[id];
+                        // A zero, negative or NaN radius draws nothing visible (not the default size).
+                        pr = x > 0f ? x * src.Inv : 1e-12f;
+                        if (pr > chunkMax) chunkMax = pr;
                     }
-                Flush(m, cv, p * 6, ci, p * 24);
-            }
-            finally
-            {
-                cv.Dispose(); ci.Dispose();
+                    var v = new SpriteVertex { Position = src.Local(src.Point(id)), Value = src.Color(id), Radius = pr };
+                    min = Vector3.Min(min, v.Position); max = Vector3.Max(max, v.Position);
+                    for (int k = 0; k < 4; k++) chunk.Sprites[4 * p + k] = v;
+                    for (int k = 0; k < 6; k++) chunk.Indices[6 * p + k] = 4 * p + QuadTris[k];
+                }
+                chunk.LocalBounds.SetMinMax(min, max);
+                chunk.LocalBounds.Expand(2 * chunkMax);
             }
         }
 

@@ -193,23 +193,19 @@ bool Build(const FString& Name, const char* Meta, uint32 MetaLen, const uint8* D
     }
     else if (H.Topology == Points)
     {
-        for (int64 i = 0; i < H.NumCellIndices;)
+        // Every point is drawn once (SPEC.md 6.2); cells, which older
+        // recordings carry as [1, i], are ignored.
+        for (int32 Id = 0; Id < N; ++Id)
         {
-            const int32 K = Cells[i];
-            for (int32 j = 1; j <= K; ++j)
+            const FVector C = P(Id);
+            const int32 Base = V.Num();
+            for (int32 k = 0; k < 6; ++k)
             {
-                const int32 Id = Cells[i + j];
-                const FVector C = P(Id);
-                const int32 Base = V.Num();
-                for (int32 k = 0; k < 6; ++k)
-                {
-                    V.Add(C + PointRadius * OctDirs[k]);
-                    Nrm.Add(OctDirs[k]);
-                    if (bColor) Col.Add(Value(Id));
-                }
-                for (int32 k = 0; k < 24; ++k) Tri.Add(Base + OctTris[k]);
+                V.Add(C + PointRadius * OctDirs[k]);
+                Nrm.Add(OctDirs[k]);
+                if (bColor) Col.Add(Value(Id));
             }
-            i += K + 1;
+            for (int32 k = 0; k < 24; ++k) Tri.Add(Base + OctTris[k]);
         }
     }
     else if (H.Topology == LineStrip || H.Topology == Lines)
