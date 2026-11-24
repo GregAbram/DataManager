@@ -322,8 +322,10 @@ void ClientSession::send_batch() {
         std::lock_guard<std::mutex> lk(mu_);
         holds_nothing = held_.empty();
         // Only a DM caching this one (it sends its id, SPEC.md 15.2a) arrives
-        // holding items this DM doesn't know about.
-        first = sent_clock_ != c.get() && !hello_.dm_ids.empty();
+        // holding items this DM doesn't know about: on its first batch, and
+        // whenever it asks for other items, since it may hold old copies of
+        // them (its clients ask only after it has linked).
+        first = !hello_.dm_ids.empty() && (sent_clock_ != c.get() || sent_items_gen_ != items_gen);
     }
     // Nothing to show and nothing held: no batch. A client that still holds
     // items gets an empty batch, so it drops them (a project emptied). So does

@@ -15,6 +15,8 @@ the root removes disappears from the leaf's client and from the leaf's store:
   F. the root's store wiped (projects and states deleted, its .dm-id kept) while
      the leaf is down: the leaf drops those projects and states when it
      reconnects (15.2b), but keeps data it didn't get from this root
+  G. a state with a time emptied while the leaf is down; when the leaf comes
+     back, its client asks for items only after the link is up (as PVAR does)
 """
 import importlib.util
 import os
@@ -340,6 +342,31 @@ try:
           'F: so do its states, and only those (%s)' % states_left())
     check(os.path.isdir(os.path.join(leaf, 'Other', 'X')), 'F: a project from elsewhere stays')
     cf.close()
+
+    # ---- G: a state with a time emptied while the leaf is down; the client asks late
+    pg = 'Org/G'
+    srcg = source(pg, 'SG')
+    srcg.begin(0.0)
+    srcg.item('Bounds/domain', {}, struct.pack('<6f', 0, 1, 0, 1, 0, 1))
+    srcg.end()
+    srcg.put('KeyData/one', {'n': 1}, b'oneG'.ljust(32, b'.'))
+    srcg.put('KeyData/two', {'n': 1}, b'twoG'.ljust(32, b'.'))
+    check(wait_until(lambda: leaf_shows(pg, 'KeyData/one')), 'G: the cache has the items')
+    stop('leaf')
+    for k in ('Bounds/domain', 'KeyData/one', 'KeyData/two'):   # as pvl_clear_project does
+        srcg.put(k, {}, struct.pack('<6f', 0, 0, 0, 0, 0, 0) if k.startswith('Bounds/') else b'')
+        srcg.remove_untimed(k)
+    start('leaf', 'root')
+    cg = Client(PORTS['leaf'], state='SG')
+    time.sleep(1.0)   # the link is up and has had its first batch before the client asks
+    cg.set_items([pg + '/*'])
+    check(wait_until(lambda: cg.status == 0, 10), 'G: the restarted cache is online')
+    check(wait_until(lambda: cg.batches > 0 and not cg.held, 10),
+          'G: the emptied project is empty for a client that asks late (holds %s)' % sorted(cg.held))
+    check(wait_until(lambda: not leaf_files(pg, 'KeyData/one') and not leaf_files(pg, 'KeyData/two')),
+          'G: and in the cache\'s store (%s)' % (leaf_files(pg, 'KeyData/one') + leaf_files(pg, 'KeyData/two')))
+    cg.close()
+    srcg.close()
 finally:
     for p in procs.values():
         if p.poll() is None:
