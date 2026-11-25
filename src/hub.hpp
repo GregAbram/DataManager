@@ -111,6 +111,7 @@ private:
     uint64_t items_gen_ = 0;
     std::map<std::string, Hash128> held_;        // what the client holds (after acks)
     std::map<std::string, Hash128> pending_;     // manifest of the unacknowledged batch
+    std::set<std::string> unread_;               // its items this DM couldn't read, so didn't send
     uint64_t next_batch_id_ = 1;
     uint64_t outstanding_ = 0;                   // unacknowledged batch id, 0 if none
     const StateClock* sent_clock_ = nullptr;     // clock of the last batch sent

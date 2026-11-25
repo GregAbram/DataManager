@@ -391,6 +391,7 @@ void ClientSession::send_batch() {
     sink_->send(kManifest, 0, mf.buf);
 
     std::map<std::string, Hash128> delivered = manifest;
+    std::set<std::string> unread;
     for (auto* s : to_send) {
         std::string meta;
         Bytes data;
@@ -398,7 +399,8 @@ void ClientSession::send_batch() {
             s->store->read_item(s->key, s->entry, meta, data);
         } catch (const std::exception& e) {
             hub_.log("cannot read " + s->addr + ": " + e.what());
-            delivered.erase(s->addr);   // resent next batch
+            delivered.erase(s->addr);   // tried again with the next batch
+            unread.insert(s->addr);
             continue;
         }
         size_t raw_size = meta.size() + data.size();
@@ -425,6 +427,7 @@ void ClientSession::send_batch() {
     std::lock_guard<std::mutex> lk(mu_);
     last_progress_ = std::chrono::steady_clock::now();
     pending_ = std::move(delivered);
+    unread_ = std::move(unread);
     hub_.log("client " + peer_ + ": batch " + std::to_string(id) + " t=" + time_to_name(t) + " (" +
                  std::to_string(to_send.size()) + "/" + std::to_string(snap.size()) + " items sent)",
              true);
@@ -491,8 +494,14 @@ void ClientSession::on_frame(Frame& f) {
                     ever_acked_ = true;
                 }
                 acked = true;
-                if (!dropped.empty()) {
-                    // Force a resend of what was dropped.
+                // Force a resend of what was dropped. Not for items this DM
+                // couldn't read: they're in the manifest but weren't sent, so a
+                // cache reports them dropped, and resending at once would only
+                // fail again, in a loop. They're tried again with the next batch.
+                bool resend = false;
+                for (auto& k : dropped)
+                    if (!unread_.count(k)) resend = true;
+                if (resend) {
                     last_time_ = kNoTime;
                     sent_clock_ = nullptr;
                 }

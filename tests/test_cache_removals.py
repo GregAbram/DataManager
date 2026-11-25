@@ -19,6 +19,8 @@ the root removes disappears from the leaf's client and from the leaf's store:
      back, its client asks for items only after the link is up (as PVAR does)
   H. the same, with the root restarted too, so the state has no time and the
      root's batch has none (timed copies in the cache must still go)
+  I. an item the root lists but can't read: the cache reports it dropped, and
+     the root doesn't resend at once in a loop
 """
 import importlib.util
 import os
@@ -395,6 +397,27 @@ try:
     check(wait_until(lambda: not leaf_files(ph, 'KeyData/one') and not leaf_files(ph, 'Bounds/domain')),
           'H: and in the cache\'s store (%s)' % (leaf_files(ph, 'KeyData/one') + leaf_files(ph, 'Bounds/domain')))
     ch.close()
+
+    # ---- I: an item the root lists but can't read (its file gone) is reported
+    # dropped by the cache; the root must not resend at once, in a loop
+    pi = 'Org/I'
+    srci = source(pi, 'SI')
+    srci.put('KeyData/keep', {'n': 1}, b'keepI'.ljust(32, b'.'))
+    srci.put('KeyData/broken', {'n': 1}, b'brokenI'.ljust(32, b'.'))
+    kd = os.path.join(STORES['root'], *pi.split('/'), 'KeyData')
+    for f in os.listdir(kd):
+        if f.startswith('broken.u.'):
+            os.remove(os.path.join(kd, f))
+    before = log_of('root').count('dropped')
+    ci = Client(PORTS['leaf'], state='SI')
+    ci.set_items([pi + '/*'])
+    check(wait_until(lambda: leaf_shows(pi, 'KeyData/keep')), 'I: the readable item reaches the cache')
+    check('cannot read ' + pi + '/KeyData/broken' in log_of('root'), 'I: the root can\'t read the broken item')
+    time.sleep(2.0)
+    drops = log_of('root').count('dropped') - before
+    check(drops <= 2, 'I: the root doesn\'t resend it in a loop (%d drops in ~2 s)' % drops)
+    ci.close()
+    srci.close()
 finally:
     for p in procs.values():
         if p.poll() is None:
