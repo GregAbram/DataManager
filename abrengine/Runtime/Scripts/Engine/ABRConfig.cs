@@ -194,6 +194,12 @@ namespace IVLab.ABREngine
         public Vector3 center;
         public Vector3 rotation;
 
+        /// <summary>Which ParaView axis is up in the data.</summary>
+        public enum DataUpAxis { Y, Z }
+
+        [Tooltip("Which ParaView axis is up in the data. Z (the convention, DataManager SPEC.md 4, and PVLink's default): ParaView +Z (height) becomes Unity +Y (up) and ParaView +Y becomes Unity +Z (forward). Y: for data made Y-up, shown without the turn.")]
+        public DataUpAxis upAxis = DataUpAxis.Z;
+
         [Header("Glyph level of detail")]
         [Tooltip("Most glyph triangles to draw per frame, all glyph impressions together; coarser glyph LODs keep them under it (see GlyphLod). 0: 1.2 million on mobile platforms such as Quest, no limit elsewhere. -1: no limit.")]
         public int glyphTriangleBudget = 0;

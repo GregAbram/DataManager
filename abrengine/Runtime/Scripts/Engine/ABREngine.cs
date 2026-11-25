@@ -480,7 +480,37 @@ namespace IVLab.ABREngine
         {
             DataSource?.Update();
             GlyphLod.Update(this);
+            if (_dataRoot != null)
+                _dataRoot.localRotation = UpRotation;   // Up Axis may change in the Inspector
         }
+
+        private Transform _dataRoot;
+
+        /// <summary>
+        /// Parent of every data impression group: a child of the engine turned
+        /// so the data's up axis (<see cref="ABRConfig.upAxis"/>) is Unity's +Y,
+        /// as PVLink does. Positions are already in Unity's frame (z negated,
+        /// DataManager SPEC.md 4), so ParaView +Z is Unity -Z, and +90 degrees
+        /// about x takes -Z to +Y and +Y to +Z. Groups keep their own position
+        /// and rotation (saved in states) under it.
+        /// </summary>
+        public Transform DataRoot
+        {
+            get
+            {
+                if (_dataRoot == null)
+                {
+                    var go = new GameObject("Data");
+                    go.transform.SetParent(transform, false);
+                    _dataRoot = go.transform;
+                }
+                _dataRoot.localRotation = UpRotation;
+                return _dataRoot;
+            }
+        }
+
+        private Quaternion UpRotation =>
+            Config != null && Config.upAxis == ABRConfig.DataUpAxis.Y ? Quaternion.identity : Quaternion.Euler(90f, 0f, 0f);
 
         // A hidden engine is disconnected (OnDisable); reconnect when it is shown
         // again, e.g. an AR room re-anchoring. At startup Awake has done this.
@@ -777,7 +807,7 @@ namespace IVLab.ABREngine
         /// </returns>
         public DataImpressionGroup CreateDataImpressionGroup(string name, Guid uuid, Vector3 position, Quaternion rotation)
         {
-            DataImpressionGroup group = new DataImpressionGroup(name, uuid, position, rotation, this.transform);
+            DataImpressionGroup group = new DataImpressionGroup(name, uuid, position, rotation, DataRoot);
             dataImpressionGroups[group.Uuid] = group;
             return group;
         }
