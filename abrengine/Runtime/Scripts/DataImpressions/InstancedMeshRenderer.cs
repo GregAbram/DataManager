@@ -57,6 +57,14 @@ namespace IVLab.ABREngine
         private ComputeBuffer transformBufferInverse;
         private ComputeBuffer perInstanceHiliteBuffer;
 
+        // Glyphs whose renderInfo.w is negative (left out by Glyph Density)
+        // aren't uploaded at all: drawing them and discarding their pixels
+        // in the shader still costs their full geometry, which a headset GPU
+        // can't afford. drawCount instances go to the GPU; drawnToOriginal
+        // maps each to its point, or is null when every point is drawn.
+        private int   drawCount;
+        private int[] drawnToOriginal;
+
         private bool invalid    = true;
         public  bool buffersDirty = false;
         public  MaterialPropertyBlock block;
@@ -75,7 +83,7 @@ namespace IVLab.ABREngine
                 UpdateBuffers();
             }
 
-            if (invalid) return;
+            if (invalid || drawCount == 0) return;
             if (instanceMesh == null || instanceMaterial == null) return;
 
             instanceMaterial.enableInstancing = true;
@@ -83,7 +91,7 @@ namespace IVLab.ABREngine
             block.SetMatrix("_ObjectTransform",        transform.localToWorldMatrix);
             block.SetMatrix("_ObjectTransformInverse", transform.worldToLocalMatrix);
             block.SetInt("_UseInstanceBuffers", 1);
-            block.SetInt("_InstanceCount",      instanceCount);
+            block.SetInt("_InstanceCount",      drawCount);
 
             var transformedBounds = new Bounds(transform.position, Vector3.one * 1000000f);
 
@@ -99,7 +107,7 @@ namespace IVLab.ABREngine
                         subMeshIndex,
                         outlineMaterial,
                         transformedBounds,
-                        instanceCount,
+                        drawCount,
                         block,
                         ShadowCastingMode.Off,
                         false,
@@ -113,7 +121,7 @@ namespace IVLab.ABREngine
                     subMeshIndex,
                     instanceMaterial,
                     transformedBounds,
-                    instanceCount,
+                    drawCount,
                     block,
                     ShadowCastingMode.On,
                     true,
@@ -127,6 +135,7 @@ namespace IVLab.ABREngine
                 // Non-instanced fallback
                 for (int i = 0; i < instanceLocalTransforms.Length; i++)
                 {
+                    if (renderInfo[i].w < 0) continue;   // left out by Glyph Density
                     block.SetVector("_RenderInfo", renderInfo[i]);
                     Graphics.DrawMesh(
                         instanceMesh,
@@ -162,28 +171,59 @@ namespace IVLab.ABREngine
             transformBufferInverse?.Release();
             perInstanceHiliteBuffer?.Release();
 
+            // Only the glyphs that are drawn (see drawCount).
+            int kept = 0;
+            for (int i = 0; i < instanceCount; i++)
+                if (renderInfo[i].w >= 0) kept++;
+            drawCount = kept;
+            drawnToOriginal = null;
+            if (drawCount == 0)
+            {
+                renderInfoBuffer = transformBuffer = transformBufferInverse = perInstanceHiliteBuffer = null;
+                cachedInstanceCount = instanceCount;
+                cachedSubMeshIndex  = subMeshIndex;
+                return;
+            }
+            Matrix4x4[] transforms = instanceLocalTransforms;
+            Vector4[]   info       = renderInfo;
+            if (drawCount < instanceCount)
+            {
+                drawnToOriginal = new int[drawCount];
+                transforms      = new Matrix4x4[drawCount];
+                info            = new Vector4[drawCount];
+                for (int i = 0, j = 0; i < instanceCount; i++)
+                {
+                    if (renderInfo[i].w < 0) continue;
+                    drawnToOriginal[j] = i;
+                    transforms[j]      = instanceLocalTransforms[i];
+                    info[j]            = renderInfo[i];
+                    j++;
+                }
+            }
+
             // Create new buffers
-            renderInfoBuffer       = new ComputeBuffer(instanceCount,     sizeof(float) * 4);
-            transformBuffer        = new ComputeBuffer(instanceCount,     sizeof(float) * 16);
-            transformBufferInverse = new ComputeBuffer(instanceCount,     sizeof(float) * 16);
+            renderInfoBuffer       = new ComputeBuffer(drawCount, sizeof(float) * 4);
+            transformBuffer        = new ComputeBuffer(drawCount, sizeof(float) * 16);
+            transformBufferInverse = new ComputeBuffer(drawCount, sizeof(float) * 16);
 
-            int hiliteInts          = (instanceCount + 31) / 32;
-            perInstanceHiliteBuffer = new ComputeBuffer(hiliteInts, sizeof(Int32));
-
+            // Highlights are kept per point (hiliteBuffer, as picking reports
+            // them) and uploaded per drawn instance.
+            int hiliteInts = (instanceCount + 31) / 32;
             if (hiliteBuffer == null || hiliteBuffer.Length != hiliteInts)
             {
                 hiliteBuffer = new int[hiliteInts];
             }
-            perInstanceHiliteBuffer.SetData(hiliteBuffer);
+            perInstanceHiliteBuffer = new ComputeBuffer((drawCount + 31) / 32, sizeof(Int32));
+            perInstanceHiliteBuffer.SetData(DrawnHilites());
 
             // Build inverse array
-            var inverses = new Matrix4x4[instanceCount];
-            for (int i = 0; i < instanceCount; i++)
-                inverses[i] = instanceLocalTransforms[i].inverse;
+            var inverses = new Matrix4x4[drawCount];
+            for (int i = 0; i < drawCount; i++)
+                inverses[i] = transforms[i].inverse;
 
-            transformBuffer.SetData(instanceLocalTransforms);
+            transformBuffer.SetData(transforms);
             transformBufferInverse.SetData(inverses);
-            renderInfoBuffer.SetData(renderInfo);
+            renderInfoBuffer.SetData(info);
 
             // Bind buffers to property block
             // Both the main material and outline material share the same block
@@ -193,7 +233,7 @@ namespace IVLab.ABREngine
             block.SetBuffer("perInstanceHiliteBuffer", perInstanceHiliteBuffer);
 
             block.SetInt("_UseInstanceBuffers", 1);
-            block.SetInt("_InstanceCount",      instanceCount);
+            block.SetInt("_InstanceCount",      drawCount);
 
             // Set sensible defaults in case UpdateStyling hasn't run yet
             block.SetColor("_Color",    Color.white);
@@ -250,14 +290,28 @@ namespace IVLab.ABREngine
         private void PushHiliteBufferToGPU()
         {
             if (perInstanceHiliteBuffer == null) return;
-            int expected = (instanceCount + 31) / 32;
-            if (hiliteBuffer == null || hiliteBuffer.Length != expected || perInstanceHiliteBuffer.count != expected)
+            if (hiliteBuffer == null || hiliteBuffer.Length != (instanceCount + 31) / 32
+                || perInstanceHiliteBuffer.count != (drawCount + 31) / 32)
             {
                 UpdateBuffers();
                 return;
             }
-            perInstanceHiliteBuffer.SetData(hiliteBuffer);
+            perInstanceHiliteBuffer.SetData(DrawnHilites());
             block?.SetBuffer("perInstanceHiliteBuffer", perInstanceHiliteBuffer);
+        }
+
+        // The per-point highlight bits, renumbered to the drawn instances.
+        private int[] DrawnHilites()
+        {
+            if (drawnToOriginal == null) return hiliteBuffer;
+            var bits = new int[(drawCount + 31) / 32];
+            for (int j = 0; j < drawCount; j++)
+            {
+                int i = drawnToOriginal[j];
+                if ((hiliteBuffer[i / 32] & (1 << (i % 32))) != 0)
+                    bits[j / 32] |= 1 << (j % 32);
+            }
+            return bits;
         }
     }
 }
