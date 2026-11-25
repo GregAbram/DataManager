@@ -120,9 +120,10 @@ namespace IVLab.ABREngine
         /// </summary>
         public int glyphLod = 1;
 
-        // From the last styling: glyphs drawn (after Glyph Density) by each
-        // glyph renderer, and how many renderers there are (GlyphLod).
-        private int keptGlyphs;
+        // From the last styling: glyphs each glyph renderer would draw at the
+        // style's Glyph Density (before GlyphLod thins them), and how many
+        // renderers there are (GlyphLod).
+        private int requestedGlyphs;
         private int glyphRendererCount;
 
         /// <summary>
@@ -160,7 +161,7 @@ namespace IVLab.ABREngine
                 long faces = 0;
                 for (int s = 0; s < m.subMeshCount; s++)
                     faces += (long)m.GetIndexCount(s) / 3;
-                total += faces * keptGlyphs;
+                total += faces * requestedGlyphs;
             }
             return total;
         }
@@ -532,6 +533,10 @@ namespace IVLab.ABREngine
                     config.GetInputValueDefault<PercentPrimitive>(plateType, "Glyph Density").Value;
                     
                 glyphDensityOut = Mathf.Clamp01(glyphDensityOut);
+                // GlyphLod thins the glyphs further when even its coarsest
+                // LOD is over the triangle budget.
+                requestedGlyphs = (int)(numPoints * glyphDensityOut);
+                glyphDensityOut *= GlyphLod.DensityScale;
                 if (imr.instanceDensity != glyphDensityOut || RenderHints.DataChanged)
                 {
                     // Sample number of glyphs based on density
@@ -606,10 +611,6 @@ namespace IVLab.ABREngine
                 // Apply scalar/density changes to the instanced mesh renderer
                 imr.instanceDensity = glyphDensityOut;
                 imr.renderInfo = glyphRenderInfo;
-                int kept = 0;
-                for (int i = 0; i < glyphRenderInfo.Length; i++)
-                    if (glyphRenderInfo[i].w >= 0) kept++;
-                keptGlyphs = kept;
           
                 // Apply changes to the mesh's shader / material
                 block.SetFloat("_ColorDataMin", colorVariableMin);

@@ -44,6 +44,14 @@ namespace IVLab.ABREngine
         /// <summary>Glyph triangles at the current level, as last computed.</summary>
         public static long Triangles { get; private set; }
 
+        /// <summary>
+        /// Factor on every glyph impression's Glyph Density (1: as styled).
+        /// Below 1 only when the coarsest LOD is over the budget.
+        /// </summary>
+        public static float DensityScale { get; private set; } = 1f;
+        private const float MinDensityScale = 0.05f;
+        private static float thickerSince = -1f;   // when a higher scale first fitted
+
         private static long baseBudget = -1;
         private static float nextChoice;
 
@@ -94,6 +102,8 @@ namespace IVLab.ABREngine
             {
                 if (Level != 0)
                     Apply(engine, 0, engine.GetDataImpressions<SimpleGlyphDataImpression>());
+                if (DensityScale != 1f)
+                    Thin(engine, 1f, engine.GetDataImpressions<SimpleGlyphDataImpression>());
                 return;
             }
 
@@ -110,7 +120,8 @@ namespace IVLab.ABREngine
                     nextSummary = now + 10f;
                     var glyphs = engine.GetDataImpressions<SimpleGlyphDataImpression>();
                     if (glyphs != null && glyphs.Count > 0)
-                        Debug.Log($"[ABR GlyphLod] {Count(Triangles)} glyph triangles at LOD {Lods(glyphs)}, budget {Count(Budget)}" +
+                        Debug.Log($"[ABR GlyphLod] {Count(Triangles)} glyph triangles at LOD {Lods(glyphs)}" +
+                                  (DensityScale < 1f ? $", density x{DensityScale:0.##}" : "") + $", budget {Count(Budget)}" +
                                   (lastAverageMs > 0 ? $", frames {lastAverageMs:F1} ms" : ""));
                 }
             }
@@ -154,14 +165,55 @@ namespace IVLab.ABREngine
                 }
                 if (now - finerSince < 3f)
                 {
-                    Triangles = totals[Math.Min(Level, coarsest)];
+                    Triangles = (long)(totals[Math.Min(Level, coarsest)] * DensityScale);
                     return;
                 }
             }
             finerLevel = -1;
-            Triangles = totals[level];
             if (level != Level)
                 Apply(engine, level, glyphs);
+
+            // Even the coarsest LOD over the budget: thin the glyphs to fit.
+            // Thinner at once; thicker only after it has fitted for 3 s, and
+            // only for a change of more than 10%, so the glyph count
+            // wobbling over time steps doesn't resample them again and again.
+            float scale = totals[level] > Budget && totals[level] > 0
+                ? Mathf.Clamp((float)Budget / totals[level], MinDensityScale, 1f)
+                : 1f;
+            if (scale < DensityScale * 0.95f)
+            {
+                thickerSince = -1f;
+                Thin(engine, scale, glyphs);
+            }
+            else if (scale > DensityScale * 1.1f || (scale == 1f && DensityScale < 1f))
+            {
+                if (thickerSince < 0f)
+                    thickerSince = now;
+                else if (now - thickerSince >= 3f)
+                {
+                    thickerSince = -1f;
+                    Thin(engine, scale, glyphs);
+                }
+            }
+            else
+            {
+                thickerSince = -1f;
+            }
+            Triangles = (long)(totals[level] * DensityScale);
+        }
+
+        private static void Thin(ABREngine engine, float scale, List<SimpleGlyphDataImpression> glyphs)
+        {
+            float was = DensityScale;
+            DensityScale = scale;
+            if (glyphs == null || glyphs.Count == 0)
+                return;
+            foreach (var gi in glyphs)
+                gi.RenderHints.StyleChanged = true;
+            Debug.Log($"[ABR GlyphLod] glyph density x{was:0.##} -> x{scale:0.##} of the style's" +
+                      (Budget > 0 ? $", budget {Count(Budget)}" : ""));
+            measureFrom = Time.unscaledTime + 2f;
+            engine.Render();
         }
 
         private static void Apply(ABREngine engine, int level, List<SimpleGlyphDataImpression> glyphs)
