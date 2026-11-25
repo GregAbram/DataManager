@@ -120,6 +120,51 @@ namespace IVLab.ABREngine
         /// </summary>
         public int glyphLod = 1;
 
+        // From the last styling: glyphs drawn (after Glyph Density) by each
+        // glyph renderer, and how many renderers there are (GlyphLod).
+        private int keptGlyphs;
+        private int glyphRendererCount;
+
+        /// <summary>
+        /// Number of LODs the glyph has (1 for the default glyph).
+        /// </summary>
+        public int LodCount
+        {
+            get
+            {
+                if (glyph == null)
+                    return 1;
+                Mesh previous = null;
+                for (int lod = 0; lod < 8; lod++)
+                {
+                    Mesh m = glyph.GetMesh(0, lod);   // the last LOD repeats past the end
+                    if (m == null || m == previous)
+                        return Math.Max(1, lod);
+                    previous = m;
+                }
+                return 8;
+            }
+        }
+
+        /// <summary>
+        /// Triangles this impression draws per frame at an LOD, as last styled.
+        /// </summary>
+        public long TrianglesAt(int lod)
+        {
+            long total = 0;
+            for (int i = 0; i < glyphRendererCount; i++)
+            {
+                Mesh m = glyph?.GetMesh(i, lod) ?? ABREngine.Instance.Config.defaultGlyph.GetComponent<MeshFilter>().sharedMesh;
+                if (m == null)
+                    continue;
+                long faces = 0;
+                for (int s = 0; s < m.subMeshCount; s++)
+                    faces += (long)m.GetIndexCount(s) / 3;
+                total += faces * keptGlyphs;
+            }
+            return total;
+        }
+
         /// <summary>
         /// Use random forward/up directions when no Vector variables are
         /// applied for forward/up.
@@ -416,6 +461,8 @@ namespace IVLab.ABREngine
             string plateType = this.GetType().GetCustomAttribute<ABRPlateType>().plateType;
             glyphMeshScale = glyphSize?.Value ?? config.GetInputValueDefault<LengthPrimitive>(plateType, "Glyph Size").Value;
             glyphMeshSizes = new float[renderers.transform.childCount];
+            glyphRendererCount = renderers.transform.childCount;
+            int lod = GlyphLod.LodFor(this);
 
             for (int glyphIndex = 0; glyphIndex < renderers.transform.childCount; glyphIndex++)
             {
@@ -458,10 +505,10 @@ namespace IVLab.ABREngine
                 }
 
                 // Update the instanced mesh renderer to use the currently selected glyph
-                if (glyph != null && glyph.GetMesh(glyphIndex, glyphLod) != null)
+                if (glyph != null && glyph.GetMesh(glyphIndex, lod) != null)
                 {
-                    imr.instanceMesh = glyph.GetMesh(glyphIndex, glyphLod);
-                    block.SetTexture("_Normal", glyph.GetNormalMap(glyphIndex, glyphLod));
+                    imr.instanceMesh = glyph.GetMesh(glyphIndex, lod);
+                    block.SetTexture("_Normal", glyph.GetNormalMap(glyphIndex, lod));
                 }
                 else
                 {
@@ -554,6 +601,10 @@ namespace IVLab.ABREngine
                 // Apply scalar/density changes to the instanced mesh renderer
                 imr.instanceDensity = glyphDensityOut;
                 imr.renderInfo = glyphRenderInfo;
+                int kept = 0;
+                for (int i = 0; i < glyphRenderInfo.Length; i++)
+                    if (glyphRenderInfo[i].w >= 0) kept++;
+                keptGlyphs = kept;
           
                 // Apply changes to the mesh's shader / material
                 block.SetFloat("_ColorDataMin", colorVariableMin);

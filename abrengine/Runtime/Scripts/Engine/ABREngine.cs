@@ -479,6 +479,7 @@ namespace IVLab.ABREngine
         void Update()
         {
             DataSource?.Update();
+            GlyphLod.Update(this);
         }
 
         // A hidden engine is disconnected (OnDisable); reconnect when it is shown

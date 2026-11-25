@@ -194,6 +194,13 @@ namespace IVLab.ABREngine
         public Vector3 center;
         public Vector3 rotation;
 
+        [Header("Glyph level of detail")]
+        [Tooltip("Most glyph triangles to draw per frame, all glyph impressions together; coarser glyph LODs keep them under it (see GlyphLod). 0: 1.2 million on mobile platforms such as Quest, no limit elsewhere. -1: no limit.")]
+        public int glyphTriangleBudget = 0;
+
+        [Tooltip("Lower the glyph triangle budget while frames take longer than the display allows, and raise it back after a while at full frame rate")]
+        public bool glyphLodFollowsFrameTime = true;
+
         /// <summary>
         ///     Default bounds for datasets when showing (in Unity world coordinates)
         /// </summary>
