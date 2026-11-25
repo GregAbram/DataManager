@@ -474,6 +474,11 @@ namespace IVLab.ABREngine
                     
 
                 imr.instanceLocalTransforms = SSrenderData.transforms;
+                // The Glyph Density sample is in the render info this
+                // renderer had; keep it for a restyle that doesn't change the
+                // density (a colormap, a glyph LOD), which would otherwise
+                // draw every glyph.
+                Vector4[] previousRenderInfo = imr.renderInfo;
                 imr.renderInfo = SSrenderData.scalars;               
                 imr.hiliteBuffer = SSrenderData.hiliteFlags;
 
@@ -536,9 +541,9 @@ namespace IVLab.ABREngine
 
                 }
                 // If the glyph density hasn't changed, use the previous sample of glyphs
-                else if (imr.renderInfo?.Length == glyphRenderInfo.Length)
+                else if (previousRenderInfo?.Length == glyphRenderInfo.Length)
                 {
-                    glyphRenderInfo = imr.renderInfo;
+                    glyphRenderInfo = previousRenderInfo;
                 }
 
                 if (colorVariable != null && colorVariable.IsPartOf(keyData))
