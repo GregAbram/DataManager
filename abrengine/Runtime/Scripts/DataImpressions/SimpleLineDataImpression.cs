@@ -21,21 +21,47 @@ using System.Reflection;
 using System;
 using System.Linq;
 using System.Collections.Generic;
+using System.Runtime.InteropServices;
+using Unity.Collections;
 using UnityEngine;
-using UnityEngine.UIElements;
+using UnityEngine.Rendering;
 
 namespace IVLab.ABREngine
 {
     public class SimpleLineRenderInfo : IDataImpressionRenderInfo
     {        
         public string dataPath {get; set;}
-        public Vector3[][] vertices;
-        public int[][] indices;
-        public Vector3[][] normals;
-        public Color[][] scalars;
-        public Vector2[][] uvs;
+        public int lineCount;
+        // Per line: whether its ribbon has any area. PhysX rejects a collider
+        // without (e.g. a two-point line's ribbon).
+        public bool[] hasArea;
+        // The ribbons, written by ComputeGeometry straight into mesh data and
+        // handed to new meshes (and disposed) by SetupGameObject. No copy of
+        // the geometry is kept once the meshes have it.
+        public Mesh.MeshDataArray meshData;
+        public bool meshDataPending;
 
         public Int32[] hiliteFlags;
+    }
+
+    // One ribbon vertex. Color holds the impression's variables at the point
+    // (x: color, y: texture), which the ribbon shader maps through
+    // _ScalarMin/_ScalarMax, so a colormap or range change needs no new mesh.
+    [StructLayout(LayoutKind.Sequential)]
+    struct RibbonVertex
+    {
+        public Vector3 position;
+        public Vector3 normal;
+        public Vector4 color;
+        public Vector2 uv;
+
+        public static readonly VertexAttributeDescriptor[] Layout =
+        {
+            new VertexAttributeDescriptor(VertexAttribute.Position, VertexAttributeFormat.Float32, 3),
+            new VertexAttributeDescriptor(VertexAttribute.Normal, VertexAttributeFormat.Float32, 3),
+            new VertexAttributeDescriptor(VertexAttribute.Color, VertexAttributeFormat.Float32, 4),
+            new VertexAttributeDescriptor(VertexAttribute.TexCoord0, VertexAttributeFormat.Float32, 2),
+        };
     }
 
     /// <summary>
@@ -171,6 +197,10 @@ namespace IVLab.ABREngine
         public int[] hiliteBuffer;
         ComputeBuffer hiliteComputeBuffer = null;
 
+        // The variables the ribbons' vertices were built with (17.7): a style
+        // change to others rebuilds them.
+        private ScalarDataVariable builtColorVariable, builtTextureVariable;
+
         protected override string[] MaterialNames { get; } = { "ABRRibbon" };
         protected override string LayerName { get; } = "ABRLine";
 
@@ -194,6 +224,13 @@ namespace IVLab.ABREngine
 
         public override void ComputeGeometry()
         {
+            // A rebuild before the last one reached SetupGameObject: drop it.
+            if (RenderInfo is SimpleLineRenderInfo previous && previous.meshDataPending)
+            {
+                previous.meshData.Dispose();
+                previous.meshDataPending = false;
+            }
+
             SimpleLineRenderInfo renderInfo = null;
 
             if (keyData == null)
@@ -201,13 +238,11 @@ namespace IVLab.ABREngine
                 renderInfo = new SimpleLineRenderInfo
                 {   
                     dataPath = "none",
-                    vertices = new Vector3[0][],
-                    indices = new int[0][],
-                    scalars = new Color[0][],
-                    normals = new Vector3[0][],
-                    uvs = new Vector2[0][],
+                    lineCount = 0,
+                    hasArea = new bool[0],
                     hiliteFlags = new Int32[0]
                 };
+                builtColorVariable = builtTextureVariable = null;
             }
             else
             {
@@ -244,18 +279,10 @@ namespace IVLab.ABREngine
                 renderInfo = new SimpleLineRenderInfo
                 {                    
                     dataPath = keyData?.Path,
-                    vertices = new Vector3[numLines][],
-                    indices = new int[numLines][],
-                    scalars = new Color[numLines][],
-                    normals = new Vector3[numLines][],
-                    uvs = new Vector2[numLines][],
+                    lineCount = numLines,
+                    hasArea = new bool[numLines],
                     hiliteFlags = new Int32[(numLines / 32) + 1]
                 };
-
-                for (int i = 0; i < (numLines / 32) + 1; i++)
-                {
-                    renderInfo.hiliteFlags[i] = 0;
-                }
 
                 int pointIndex = 0;
 
@@ -264,6 +291,13 @@ namespace IVLab.ABREngine
                 {
                     colorVariableArray = colorVariable.GetArray(keyData);
                 }
+                float[] textureVariableArray = null;
+                if (lineTextureVariable != null && lineTextureVariable.IsPartOf(keyData))
+                {
+                    textureVariableArray = lineTextureVariable.GetArray(keyData);
+                }
+                builtColorVariable = colorVariableArray != null ? colorVariable : null;
+                builtTextureVariable = textureVariableArray != null ? lineTextureVariable : null;
 
                 if (hiliteComputeBuffer != null)
                 {
@@ -272,6 +306,9 @@ namespace IVLab.ABREngine
                 }
                 hiliteComputeBuffer = new ComputeBuffer((numLines / 32) + 1, sizeof(Int32));
 
+                renderInfo.meshData = Mesh.AllocateWritableMeshData(numLines);
+                renderInfo.meshDataPending = true;
+
                 for (int i = 0; i < numLines; i++)
                 {
                     Queue<Vector3> smoothingNormals = new Queue<Vector3>(averageCountN);
@@ -279,12 +316,15 @@ namespace IVLab.ABREngine
 
                     int numPoints = dataset.cellIndexCounts[i];
                     int numVerts = numPoints * 4; // 4 vertices per line segment (2 triangles)
-                    int numIndices = (numPoints - 1) * 12; // 12 indices per line segment (4 triangles, front/back)
-                    renderInfo.vertices[i] = new Vector3[numVerts];
-                    renderInfo.normals[i] = new Vector3[numVerts];
-                    renderInfo.uvs[i] = new Vector2[numVerts];
-                    renderInfo.scalars[i] = new Color[numVerts];
-                    renderInfo.indices[i] = new int[numIndices];
+                    int numIndices = Math.Max(0, (numPoints - 1) * 12); // 12 indices per line segment (4 triangles, front/back)
+                    bool u16 = numVerts <= 65535;
+
+                    var md = renderInfo.meshData[i];
+                    md.SetVertexBufferParams(numVerts, RibbonVertex.Layout);
+                    md.SetIndexBufferParams(numIndices, u16 ? IndexFormat.UInt16 : IndexFormat.UInt32);
+                    NativeArray<RibbonVertex> verts = md.GetVertexData<RibbonVertex>();
+                    // Indices are written as ints, then stored in the buffer's format.
+                    var indices = new NativeArray<int>(numIndices, Allocator.Temp, NativeArrayOptions.ClearMemory);
 
                     int indexOffset = dataset.cellIndexOffsets[i];
 
@@ -367,10 +407,16 @@ namespace IVLab.ABREngine
                         while (smoothingTangents.Count > averageCountN) smoothingTangents.Dequeue();
 
                         // Assign scalar variables
+                        // Per-point arrays are indexed by point, not by position in the cell list
+                        // INDEX 0: Color variable
                         if (colorVariableArray != null)
                         {
-                            // Per-point arrays are indexed by point, not by position in the cell list
                             scalar[0] = colorVariableArray[pointIndex];
+                        }
+                        // INDEX 1: Texture variable
+                        if (textureVariableArray != null)
+                        {
+                            scalar[1] = textureVariableArray[pointIndex];
                         }
 
                         // Calculate a 3D basis for the point.
@@ -394,51 +440,78 @@ namespace IVLab.ABREngine
                         int nextIndexBottomFront = (j + 1) * 4 + 2;
                         int nextIndexBottomBack = (j + 1) * 4 + 3;
 
-                        renderInfo.vertices[i][indexTopFront] = (point + bitangent * ribbonWidth);
-                        renderInfo.vertices[i][indexTopBack] = (point + bitangent * ribbonWidth);
-                        renderInfo.vertices[i][indexBottomFront] = (point - bitangent * ribbonWidth);
-                        renderInfo.vertices[i][indexBottomBack] = (point - bitangent * ribbonWidth);
-
-                        renderInfo.normals[i][indexTopFront] = Quaternion.AngleAxis(curveAngle, tangent) * normal;
-                        renderInfo.normals[i][indexTopBack] = Quaternion.AngleAxis(-curveAngle, tangent) * -normal;
-                        renderInfo.normals[i][indexBottomFront] = Quaternion.AngleAxis(-curveAngle, tangent) * normal;
-                        renderInfo.normals[i][indexBottomBack] = Quaternion.AngleAxis(curveAngle, tangent) * -normal;
-
-                        renderInfo.scalars[i][indexTopFront] = scalar;
-                        renderInfo.scalars[i][indexTopBack] = scalar;
-                        renderInfo.scalars[i][indexBottomFront] = scalar;
-                        renderInfo.scalars[i][indexBottomBack] = scalar;
-
-
-
-                        renderInfo.uvs[i][indexTopFront] = new Vector2(arclength / (ribbonWidth * 2), 0);
-                        renderInfo.uvs[i][indexTopBack] = new Vector2(arclength / (ribbonWidth * 2), 0);
-                        renderInfo.uvs[i][indexBottomFront] = new Vector2(arclength / (ribbonWidth * 2), 1);
-                        renderInfo.uvs[i][indexBottomBack] = new Vector2(arclength / (ribbonWidth * 2), 1);
-
-
+                        float u = arclength / (ribbonWidth * 2);
+                        verts[indexTopFront] = new RibbonVertex
+                        {
+                            position = point + bitangent * ribbonWidth,
+                            normal = Quaternion.AngleAxis(curveAngle, tangent) * normal,
+                            color = scalar,
+                            uv = new Vector2(u, 0),
+                        };
+                        verts[indexTopBack] = new RibbonVertex
+                        {
+                            position = point + bitangent * ribbonWidth,
+                            normal = Quaternion.AngleAxis(-curveAngle, tangent) * -normal,
+                            color = scalar,
+                            uv = new Vector2(u, 0),
+                        };
+                        verts[indexBottomFront] = new RibbonVertex
+                        {
+                            position = point - bitangent * ribbonWidth,
+                            normal = Quaternion.AngleAxis(-curveAngle, tangent) * normal,
+                            color = scalar,
+                            uv = new Vector2(u, 1),
+                        };
+                        verts[indexBottomBack] = new RibbonVertex
+                        {
+                            position = point - bitangent * ribbonWidth,
+                            normal = Quaternion.AngleAxis(curveAngle, tangent) * -normal,
+                            color = scalar,
+                            uv = new Vector2(u, 1),
+                        };
 
                         // Skip the first point since there is not a valid curvature direction (need 3 points)
                         if (j < (numPoints - 1) && j > 0)
                         {
-                            renderInfo.indices[i][j * 12 + 0] = indexTopFront;
-                            renderInfo.indices[i][j * 12 + 1] = nextIndexTopFront;
-                            renderInfo.indices[i][j * 12 + 2] = indexBottomFront;
+                            indices[j * 12 + 0] = indexTopFront;
+                            indices[j * 12 + 1] = nextIndexTopFront;
+                            indices[j * 12 + 2] = indexBottomFront;
 
-                            renderInfo.indices[i][j * 12 + 3] = nextIndexTopFront;
-                            renderInfo.indices[i][j * 12 + 4] = nextIndexBottomFront;
-                            renderInfo.indices[i][j * 12 + 5] = indexBottomFront;
+                            indices[j * 12 + 3] = nextIndexTopFront;
+                            indices[j * 12 + 4] = nextIndexBottomFront;
+                            indices[j * 12 + 5] = indexBottomFront;
 
-                            renderInfo.indices[i][j * 12 + 6] = indexBottomBack;
-                            renderInfo.indices[i][j * 12 + 7] = nextIndexTopBack;
-                            renderInfo.indices[i][j * 12 + 8] = indexTopBack;
+                            indices[j * 12 + 6] = indexBottomBack;
+                            indices[j * 12 + 7] = nextIndexTopBack;
+                            indices[j * 12 + 8] = indexTopBack;
 
-                            renderInfo.indices[i][j * 12 + 9] = indexBottomBack;
-                            renderInfo.indices[i][j * 12 + 10] = nextIndexBottomBack;
-                            renderInfo.indices[i][j * 12 + 11] = nextIndexTopBack;
+                            indices[j * 12 + 9] = indexBottomBack;
+                            indices[j * 12 + 10] = nextIndexBottomBack;
+                            indices[j * 12 + 11] = nextIndexTopBack;
                         }
 
                     }
+
+                    // Whether a collider can be cooked from it.
+                    for (int t = 0; t + 2 < numIndices && !renderInfo.hasArea[i]; t += 3)
+                    {
+                        Vector3 pa = verts[indices[t]].position;
+                        renderInfo.hasArea[i] = Vector3.Cross(verts[indices[t + 1]].position - pa,
+                                                              verts[indices[t + 2]].position - pa).sqrMagnitude > 1e-20f;
+                    }
+
+                    if (u16)
+                    {
+                        var ix = md.GetIndexData<ushort>();
+                        for (int k = 0; k < numIndices; k++) ix[k] = (ushort)indices[k];
+                    }
+                    else
+                    {
+                        md.GetIndexData<int>().CopyFrom(indices);
+                    }
+                    indices.Dispose();
+                    md.subMeshCount = 1;
+                    md.SetSubMesh(0, new SubMeshDescriptor(0, numIndices, MeshTopology.Triangles));
                 }
             }
 
@@ -458,6 +531,9 @@ namespace IVLab.ABREngine
             GameObject renderers = currentGameObject.transform.Find("ABR Line Renderers")?.gameObject;
             if (renderers != null)
             {
+                // Meshes aren't destroyed with their GameObjects.
+                foreach (var filter in renderers.GetComponentsInChildren<MeshFilter>(true))
+                    if (filter.sharedMesh != null) UnityEngine.Object.Destroy(filter.sharedMesh);
                 renderers.name = "renderers being deleted";
                 UnityEngine.Object.Destroy(renderers);
             }
@@ -492,8 +568,20 @@ namespace IVLab.ABREngine
                 GameObject.Destroy(colliders.transform.GetChild(i).gameObject);
             }
 
-            // Create a new GameObject for each line in the data, and return any unused ones to the pool
-            int numLines = lineResources?.indices?.Length ?? 0;
+            // The ribbons ComputeGeometry built, into new meshes.
+            int numLines = lineResources.lineCount;
+            var meshes = new Mesh[numLines];
+            for (int i = 0; i < numLines; i++)
+                meshes[i] = new Mesh { name = "ABR Ribbon " + i };
+            if (lineResources.meshDataPending)
+            {
+                Mesh.ApplyAndDisposeWritableMeshData(lineResources.meshData, meshes);
+                lineResources.meshDataPending = false;
+            }
+            // Picking needs readable meshes for its colliders; otherwise Unity
+            // keeps only the GPU copy.
+            bool picking = ABREngine.Instance.Picking;
+
             for (int i = 0; i < numLines; i++)
             {
                 GameObject renderObject = new GameObject();
@@ -503,45 +591,24 @@ namespace IVLab.ABREngine
                 renderObject.transform.localScale = Vector3.one;
                 renderObject.transform.localRotation = Quaternion.identity;
 
-                MeshFilter meshFilter = null;
-                MeshRenderer meshRenderer = null;
-                if (!renderObject.TryGetComponent<MeshFilter>(out meshFilter))
-                {
-                    meshFilter = renderObject.AddComponent<MeshFilter>();
-                }
-
-                if (!renderObject.TryGetComponent<MeshRenderer>(out meshRenderer))
-                {
-                    meshRenderer = renderObject.AddComponent<MeshRenderer>();
-                }
+                MeshFilter meshFilter = renderObject.AddComponent<MeshFilter>();
+                MeshRenderer meshRenderer = renderObject.AddComponent<MeshRenderer>();
 
                 if (layerID >= 0)
                 {
                     renderObject.layer = layerID;
                 }
 
-                // Build line mesh from computed geometry info
-                Mesh mesh = meshFilter.mesh;
-                if (mesh == null) mesh = new Mesh();
-                mesh.name = "SL:392@" + DateTime.Now.ToString();
+                Mesh mesh = meshes[i];
+                mesh.RecalculateBounds();
+                mesh.UploadMeshData(!picking);
 
-                mesh.Clear();
-                mesh.indexFormat = UnityEngine.Rendering.IndexFormat.UInt32;
-
-                mesh.vertices = lineResources.vertices[i];
-                mesh.normals = lineResources.normals[i];
-                mesh.colors = lineResources.scalars[i];
-                mesh.uv = lineResources.uvs[i];
-
-                mesh.SetIndices(lineResources.indices[i], MeshTopology.Triangles, 0);
-                mesh.UploadMeshData(false);
-
-                meshFilter.mesh = mesh;
-                meshRenderer.material = ImpressionMaterials[0];            
+                meshFilter.sharedMesh = mesh;
+                meshRenderer.sharedMaterial = ImpressionMaterials[0];            
                 
                 // Colliders only while picking (ABREngine.Picking). PhysX rejects
                 // a collider without area (e.g. a two-point line's ribbon).
-                if (!ABREngine.Instance.Picking || !HasArea(lineResources.vertices[i], lineResources.indices[i]))
+                if (!picking || !lineResources.hasArea[i])
                     continue;
 
                 GameObject colliderObject = new GameObject();
@@ -558,17 +625,6 @@ namespace IVLab.ABREngine
                 InstanceId instanceId = colliderObject.AddComponent<InstanceId>();
                 instanceId.id = i;
             }
-        }
-
-        private static bool HasArea(Vector3[] vertices, int[] triangles)
-        {
-            for (int t = 0; t + 2 < triangles.Length; t += 3)
-            {
-                Vector3 a = vertices[triangles[t]];
-                if (Vector3.Cross(vertices[triangles[t + 1]] - a, vertices[triangles[t + 2]] - a).sqrMagnitude > 1e-20f)
-                    return true;
-            }
-            return false;
         }
 
         // Updates line styling based on scalars, color, texture and ribbon brightness,
@@ -588,32 +644,33 @@ namespace IVLab.ABREngine
                 return;
             }
 
-            GameObject renderers = currentGameObject.transform.Find("ABR Line Renderers").gameObject;
+            // The vertices hold the variables they were built with; other
+            // variables mean new vertices. A colormap or range change doesn't.
+            ScalarDataVariable wantColor = colorVariable != null && colorVariable.IsPartOf(keyData) ? colorVariable : null;
+            ScalarDataVariable wantTexture = lineTextureVariable != null && lineTextureVariable.IsPartOf(keyData) ? lineTextureVariable : null;
+            if (wantColor != builtColorVariable || wantTexture != builtTextureVariable)
+            {
+                Int32[] flags = lineResources.hiliteFlags;
+                ComputeGeometry();
+                lineResources = RenderInfo as SimpleLineRenderInfo;
+                if (lineResources == null)
+                    return;
+                if (flags != null && flags.Length == lineResources.hiliteFlags.Length)
+                    lineResources.hiliteFlags = flags;   // same lines: keep their highlights
+                SetupGameObject(currentGameObject);
+            }
+
+            GameObject renderers = currentGameObject.transform.Find("ABR Line Renderers")?.gameObject;
             if (renderers == null)
                 return;
 
-            GameObject colliders = currentGameObject.transform.Find("ABR Line Colliders").gameObject;
-            if (colliders == null)
-                return;
+            int numLines = Math.Min(lineResources.lineCount, renderers.transform.childCount);
 
-            // Load the lines' dataset in order to obtain some key information about them 
-            // (how many lines there are, how many points they are made out of, etc.)
-            RawDataset dataset;
-            if (!ABREngine.Instance.Data.TryGetRawDataset(keyData?.Path, out dataset))
-            {
-                return;
-            }
-            int numLines = dataset.cellIndexCounts.Length;
-
-            // Pack scalar min/max and get scalar data, if any
-            Color[][] scalars = new Color[numLines][];
+            // Scalar min/max for the shader
             Vector4 scalarMax = Vector4.zero;
             Vector4 scalarMin = Vector4.zero;
-            float[] colorVariableArray = null;
-            float[] ribbonVariableArray = null;
-            if (colorVariable != null && colorVariable.IsPartOf(keyData))
+            if (wantColor != null)
             {
-                colorVariableArray = colorVariable.GetArray(keyData);
                 // Get keydata-specific range, if there is one
                 if (colorVariable.SpecificRanges.ContainsKey(keyData.Path))
                 {
@@ -626,9 +683,8 @@ namespace IVLab.ABREngine
                     scalarMax[0] = colorVariable.Range.max;
                 }
             }
-            if (lineTextureVariable != null && lineTextureVariable.IsPartOf(keyData))
+            if (wantTexture != null)
             {
-                ribbonVariableArray = lineTextureVariable.GetArray(keyData);
                 // Get keydata-specific range, if there is one
                 if (lineTextureVariable.SpecificRanges.ContainsKey(keyData.Path))
                 {
@@ -641,6 +697,16 @@ namespace IVLab.ABREngine
                     scalarMax[1] = lineTextureVariable.Range.max;
                 }
             }
+
+            // The same for every line: load defaults from configuration / schema once.
+            ABRConfig config = ABREngine.Instance.Config;
+            string plateType = this.GetType().GetCustomAttribute<ABRPlateType>().plateType;
+
+            float ribbonBrightnessOut = ribbonBrightness?.Value ??
+                config.GetInputValueDefault<PercentPrimitive>(plateType, "Ribbon Brightness").Value;
+
+            float textureCutoffOut = textureCutoff?.Value ??
+                config.GetInputValueDefault<PercentPrimitive>(plateType, "Texture Cutoff").Value;
 
             // Iterate through all line renderers and update their stylings
             for (int i = 0; i < numLines; i++)
@@ -661,68 +727,7 @@ namespace IVLab.ABREngine
                 if (RenderHints.HasPerIndexVisibility() && i < RenderHints.PerIndexVisibility.Count)
                     meshRenderer.enabled = RenderHints.PerIndexVisibility[i];
 
-                // We should be able to access the mesh now
-                Mesh mesh = meshFilter.mesh;
-
-                // Using the info provided by the dataset, determine the total number of points and vertices
-                int numPoints = dataset.cellIndexCounts[i];
-                int numVerts = numPoints * 4;
-
-                // Initialize and update the scalar data container for the current mesh / line
-                // with whatever "styling" changes have occured to scalars
-                scalars[i] = new Color[numVerts];
-                int indexOffset = dataset.cellIndexOffsets[i];
-                int indexEnd = indexOffset + numPoints;
-                for (int index = indexOffset, j = 0; index < indexEnd; index++, j++)
-                {
-                    Vector4 scalar = Vector4.zero;
-                    // Per-point arrays are indexed by point, not by position in the cell list
-                    int pointIndex = dataset.indexArray[index];
-
-                    // Pack scalars
-                    // INDEX 0: Color variable
-                    if (colorVariableArray != null)
-                    {
-                        scalar[0] = colorVariableArray[pointIndex];
-                    }
-                    // INDEX 1: Ribbon variable
-                    if (ribbonVariableArray != null)
-                    {
-                        scalar[1] = ribbonVariableArray[pointIndex];
-                    }
-
-                    int indexTopFront = j * 4 + 0;
-                    int indexTopBack = j * 4 + 1;
-                    int indexBottomFront = j * 4 + 2;
-                    int indexBottomBack = j * 4 + 3;
-
-                    scalars[i][indexTopFront] = scalar;
-                    scalars[i][indexTopBack] = scalar;
-                    scalars[i][indexBottomFront] = scalar;
-                    scalars[i][indexBottomBack] = scalar;
-                }
-
-                // Apply the "styling" changes to the mesh itself
-                mesh.name = "LRS:368@" + DateTime.Now.ToString();
-                mesh.colors = scalars[i];
-                mesh.UploadMeshData(false);
-                meshFilter.mesh = mesh;
-
                 // Apply changes to the mesh's shader / material
-
-                // Load defaults from configuration / schema
-                ABRConfig config = ABREngine.Instance.Config;
-
-                // Width appears double what it should be, so decrease to
-                // maintain the actual real world distance
-                string plateType = this.GetType().GetCustomAttribute<ABRPlateType>().plateType;
-
-                float ribbonBrightnessOut = ribbonBrightness?.Value ??
-                    config.GetInputValueDefault<PercentPrimitive>(plateType, "Ribbon Brightness").Value;
-
-                float textureCutoffOut = textureCutoff?.Value ??
-                    config.GetInputValueDefault<PercentPrimitive>(plateType, "Texture Cutoff").Value;
-
                 meshRenderer.GetPropertyBlock(MatPropBlock);
                 MatPropBlock.SetColor("_Color", ABREngine.Instance.Config.defaultColor);
                 MatPropBlock.SetFloat("_TextureCutoff", textureCutoffOut);
