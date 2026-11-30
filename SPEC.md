@@ -1572,9 +1572,10 @@ Three requests, from the cheapest:
    app discovers an item's topology, counts, bounds, and its array names and
    ranges, without transferring data.
 2. **Values**: given arrays and points, their values. Points are given as a
-   list of point indices, or as a list of cells, which selects every point of
-   those cells in order: all the points of one streamline, say. The reply lists
-   the point indices it used. The pseudo-array `@position` gives positions, in
+   list of point indices, as a list of cells, which selects every point of
+   those cells in order (all the points of one streamline, say), or as all
+   points (whole arrays, as 17.7 needs). The reply lists the point indices it
+   used, except for all points. The pseudo-array `@position` gives positions, in
    the ParaView frame (section 4).
 3. **Fetch**: the whole item, decoded as a batch's `ITEM` is. This is 15.7's
    `FETCH`, which caches use too.
@@ -1624,8 +1625,8 @@ can read every project.
 |---|---|---|---|
 | 106 | `GET_INFO` | client → DM | `u64 request_id, u32 count`, then `count × { string key, f64 time, u8[16] hash }` |
 | 107 | `INFO` | DM → client | `u64 request_id, u32 count`, then `count × { string key, f64 time, u8 status, u8[16] hash, u64 data_length, u32 meta_length, meta }`. `hash` and `meta` are the version found; empty unless status is 0 |
-| 108 | `GET_VALUES` | client → DM | `u64 request_id, string key, f64 time, u8[16] hash, u32 n_arrays`, then `n_arrays × string` array name, then `u8 select` (0 points, 1 cells), `u32 n`, then `n × u32` point or cell indices |
-| 109 | `VALUES` | DM → client | `u64 request_id, u8 status, u8[16] hash, u32 n_points`, then `n_points × u32` point indices, then `u32 n_arrays`, then for each array as asked: `string name, u8 components` (1 or 3), `f32[n_points × components]` |
+| 108 | `GET_VALUES` | client → DM | `u64 request_id, string key, f64 time, u8[16] hash, u32 n_arrays`, then `n_arrays × string` array name, then `u8 select` (0 points, 1 cells, 2 all points), `u32 n`, then `n × u32` point or cell indices (none for 2) |
+| 109 | `VALUES` | DM → client | `u64 request_id, u8 status, u8[16] hash, u32 n_points`, then `n_points × u32` point indices (none when all points were asked for), then `u32 n_arrays`, then for each array as asked: `string name, u8 components` (1 or 3), `f32[n_points × components]` |
 | 102–104 | `FETCH`, `FETCHED`, `FETCH_DONE` | as 15.7 | An all-zero hash in `FETCH` means the version in effect at `time` |
 
 A DM that answers these sets `WELCOME` capability bit 3. Clients send them only
@@ -1778,7 +1779,41 @@ stored indices:
   `ABRPicker`'s ray casting, and highlights through `toggleHilite` and its
   kin.
 
-### 17.7 Order of work
+### 17.7 ABR keeps only what its state uses
+
+PVLink keeps nothing but its GPU meshes, because its styling is decided in
+ParaView: each `KeyData` arrives with its one colour-by array chosen, and its
+geometry fixed. ABR's styling is decided in the app, and can change at any time
+(abr_server edits the state live): which arrays drive colour, glyph choice,
+size, ribbon width, pattern and glyph orientation, and geometry that depends on
+them. So today ABR keeps every array of every item between time steps, in case
+a style change needs it. With 17.3 it doesn't have to.
+
+- **What ABR keeps**, per `KeyData`: positions, cells, `Normals` if present,
+  and the arrays the current state's data impressions name (their `Variable`
+  inputs). The rest is dropped when the item is decoded, with the item's native
+  bytes. Arrays named by no impression are never kept.
+- **A style change naming an array not kept** reads it with `GET_VALUES` (all
+  points, at the version shown), and the impression renders when it arrives,
+  as an impression waiting for its data does today (section 9). With an
+  internal DM or a cache on the device, as in PVAR and ABRAR, that is a local
+  read. Arrays too large for one `VALUES` reply (17.3) are read with `FETCH`.
+- **GlyphLod's** automatic thinning restyles glyphs, but reads only what the
+  glyph renderers and the kept arrays hold, so it never waits on the DM.
+- **Ribbons** keep no geometry. Each line's mesh is written straight into
+  Unity's mesh data, as surfaces are, and the arrays it was built from aren't
+  kept. Meshes are non-readable unless picking is on. A style change that only
+  changes a colormap or a range sets material properties, since the ribbon
+  shader maps the packed values itself; one that changes a variable rebuilds
+  the lines. (In the fire-plume bake, 353,728 streamline points held about
+  195 MB on the CPU for a 27 MB item: the dataset, the ribbon arrays and
+  Unity's readable copy of each mesh.)
+- **Surfaces** already keep no geometry; their unused render-info fields go.
+- Batches still carry whole items: the arrays ABR doesn't keep still cross the
+  network once per version. A per-client choice of arrays (section 11) would
+  save that too.
+
+### 17.8 Order of work
 
 1. **DM**: `GET_INFO` and `GET_VALUES` answered from a store, for networked
    and internal clients; tests, including `changed` and the size cap.
@@ -1793,10 +1828,14 @@ stored indices:
 4. **ABR's source**, with `ABRPicker` and `ABRPickHandler` kept over it; the
    ABR example uses `DMPicker` and `ReportValues`, and reports what PVLink's
    does for the same data.
-5. **Caches and chains**: forwarding up, with `FETCH` for clients built
+5. **ABR's memory** (17.7): ribbons straight into mesh data, non-readable
+   unless picking (this part needs nothing above, and can come first); then
+   keeping only the arrays the state uses, reading the others with
+   `GET_VALUES`. Measured on a Quest before and after.
+6. **Caches and chains**: forwarding up, with `FETCH` for clients built
    alongside background fetching (15.9 step 4).
 
-### 17.8 Open questions
+### 17.9 Open questions
 
 - **Scripts.** A Python client (or `dm_probe`) on the same requests would let
   notebooks and ParaView scripts read a DM's data, and look up what a headset
