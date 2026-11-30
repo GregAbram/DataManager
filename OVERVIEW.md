@@ -137,7 +137,7 @@ Apps pin each package by full commit hash in `Packages/manifest.json`.
    session. Compute nodes can't be reached directly, so an ssh tunnel from
    the laptop through the login node forwards pvbridge (9020) and the dm
    (9010). The lab PC's dm becomes a cache of the node's dm. Bakes run on the
-   node, next to its dm.
+   node, next to its dm. Step by step: `TACC.md` in the PVBridge repository.
 3. **Showing stored data.** A root dm on a store that already holds the data,
    for example a bake copied home from the node. abr_server styles it; PVAR,
    ABRAR and the desktop examples show it. Headsets keep what they've shown.
@@ -359,7 +359,9 @@ throughout.
 
 ---
 
-## Part 3: Known gaps in the documentation
+## Part 3: Status of the documentation
 
-- **Running on TACC** (node dm, tunnel, bakes, copying a bake home) isn't
-  written up anywhere yet.
+Every component above has current documentation as of 2026-11-30, including
+running on TACC (`TACC.md` in PVBridge). Older material that's kept for
+reference is marked as superseded where it lives (for example in
+`pvlink/README.md`).
