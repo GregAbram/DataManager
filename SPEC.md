@@ -1516,9 +1516,11 @@ app shows the data where its scene puts it.
 
 ## 17. Data access and picking
 
-**Status: design** (2026-11-30). Step 1 of 17.8 is built (2026-11-30): a DM
-answers `GET_INFO` and `GET_VALUES` from its store, for networked and
-in-process clients, and sets `WELCOME` capability bit 3. The rest is design.
+**Status: design** (2026-11-30). Steps 1 and 2 of 17.8 are built
+(2026-11-30): a DM answers `GET_INFO` and `GET_VALUES` from its store, for
+networked and in-process clients, and sets `WELCOME` capability bit 3; the C
+API (`dm_get_info`, `dm_get_values`), `DMClient` and the shared picking types
+are in place. `dm_fetch` waits for `FETCH` (step 6). The rest is design.
 
 ### 17.1 Goals
 
@@ -1651,8 +1653,14 @@ uint64_t dm_get_values(dm_client*, const char* key, double time, const uint8_t* 
                        const char* const* arrays, uint32_t n_arrays,
                        int select_cells, const uint32_t* indices, uint32_t n);
 uint64_t dm_fetch(dm_client*, const char* const* keys, const double* times,
-                  const uint8_t* hashes, uint32_t n);
+                  const uint8_t* hashes, uint32_t n);   /* with FETCH, step 6 */
 ```
+
+As built, `dm_get_info` and `dm_get_values` return 0 when the DM's `WELCOME`
+lacked bit 3. `dm_event` gained `point_count`, `points`, `components` and
+`values`, after `internal_` so earlier fields keep their offsets; it is 168
+bytes on 64-bit targets. Copies of `dm.h` (the Unreal plugin's) must be
+updated with the libraries, since `dm_poll` fills a whole `dm_event`.
 
 Each returns a request id (0 if refused) answered by events: `DM_EV_INFO` (one
 per item: key, time, code = status, hash, meta, `data_length`),
@@ -1701,8 +1709,10 @@ public struct DMPick
 
 public interface IDMPickSource         // implemented by each renderer
 {
+    bool PickingEnabled { get; }       // e.g. colliders built
     bool Raycast(Ray ray, out DMPick pick);
     void SetHighlight(DMDataAddress address, bool on);
+    bool IsHighlighted(DMDataAddress address);
     void ClearHighlights();
 }
 
@@ -1829,7 +1839,10 @@ a style change needs it. With 17.3 it doesn't have to.
    rebuilt (macOS, Windows, Android, iOS). **`DMPicker`**, `DMPick`,
    `DMPickHandler` and `IDMPickSource` in the DataManager package, and
    `ReportValues` in the examples' shared package (`com.tacc.dmexample`), so
-   both examples use the same handler.
+   both examples use the same handler. *Done 2026-11-30* (`DMData.cs`,
+   `DMPicking.cs`; `test_capi_data_access`). `DMPicker` reads the mouse with
+   the Input System when the project has it (define `DM_INPUT_SYSTEM`), else
+   the old input manager.
 3. **PVLink's source**: ray-to-point picking and per-point highlighting for
    points, one object per line, vertex-to-point tables. The PVLink example
    uses `DMPicker` and `ReportValues`.

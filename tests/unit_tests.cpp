@@ -17,6 +17,7 @@
 #include <vector>
 
 #include "codec.hpp"
+#include "dm/dm.h"
 #include "hub.hpp"
 #include "net.hpp"
 #include "server.hpp"
@@ -1439,6 +1440,144 @@ static void test_data_access() {
     CHECK(v.id == 32 && v.arrays["temp"].second == std::vector<float>({20, 21, 22}));
 }
 
+// The C API's data access calls (SPEC.md 17.6), in-process and networked.
+struct PolledInfo {
+    uint64_t id = 0;
+    uint32_t count = 0;
+    std::string key, meta;
+    double time = 0;
+    int status = -1;
+    Hash128 hash;
+    uint64_t length = 0;
+};
+struct PolledValues {
+    uint64_t id = 0;
+    int status = -1;
+    Hash128 hash;
+    bool all = false;
+    std::vector<uint32_t> points;
+    std::map<std::string, std::pair<int, std::vector<float>>> arrays;
+};
+
+// Polls until `want` INFO events and/or one VALUES event have arrived (5 s at most).
+static void poll_data(dm_client* c, size_t want_info, bool want_values, std::vector<PolledInfo>& info,
+                      std::vector<PolledValues>& values, bool& connected) {
+    for (int i = 0; i < 500; ++i) {   // polls at least once
+        dm_event ev;
+        while (dm_poll(c, &ev)) {
+            if (ev.type == DM_EV_CONNECTED) connected = true;
+            if (ev.type == DM_EV_INFO) {
+                PolledInfo p;
+                p.id = ev.batch_id;
+                p.count = ev.count;
+                p.key = ev.key;
+                p.time = ev.time;
+                p.status = ev.code;
+                std::memcpy(p.hash.b, ev.hash, 16);
+                p.length = ev.data_length;
+                p.meta = std::string(ev.meta, ev.meta_length);
+                info.push_back(p);
+            }
+            if (ev.type == DM_EV_VALUES) {
+                PolledValues v;
+                v.id = ev.batch_id;
+                v.status = ev.code;
+                std::memcpy(v.hash.b, ev.hash, 16);
+                v.all = ev.points == nullptr;
+                if (ev.points) v.points.assign(ev.points, ev.points + ev.point_count);
+                for (uint32_t a = 0; a < ev.count; ++a) {
+                    size_t n = size_t(ev.point_count) * ev.components[a];
+                    v.arrays[ev.keys[a]] = {ev.components[a], std::vector<float>(ev.values[a], ev.values[a] + n)};
+                }
+                values.push_back(v);
+            }
+            dm_release(c, &ev);
+        }
+        if (info.size() >= want_info && (!want_values || !values.empty())) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+}
+
+static void check_capi_data_access(dm_client* c, const Hash128& h0, const Hash128& h1, const char* label) {
+    std::vector<PolledInfo> info;
+    std::vector<PolledValues> values;
+    bool connected = false;
+    // Requests before the DM has welcomed us are refused: it may not answer them.
+    for (int i = 0; i < 500 && !connected; ++i) {
+        poll_data(c, 0, false, info, values, connected);
+        if (!connected) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    CHECK(connected);
+
+    const char* keys[] = {"Org/Access/KeyData/tri", "Org/Access/KeyData/tri", "Org/Access/KeyData/nope"};
+    double times[] = {0.5, 1, 0};
+    uint8_t hashes[48] = {};
+    std::memcpy(hashes + 16, h0.b, 16);   // at 1 the version is h1: changed
+    uint64_t id = dm_get_info(c, keys, times, hashes, 3);
+    CHECK(id > 0);
+    poll_data(c, 3, false, info, values, connected);
+    CHECK(info.size() == 3);
+    if (info.size() == 3) {
+        CHECK(info[0].id == id && info[0].count == 3 && info[0].key == keys[0] && info[0].time == 0.5);
+        CHECK(info[0].status == DM_DATA_OK && info[0].hash == h0 && info[0].length == 4 * (12 + 8 + 4 + 12));
+        CHECK(json::parse(info[0].meta)["vectorArrayNames"] == json::array({"vel"}));
+        CHECK(info[1].status == DM_DATA_CHANGED && info[1].meta.empty() && info[1].length == 0);
+        CHECK(info[2].status == DM_DATA_NO_ITEM);
+    }
+
+    const char* arrays[] = {"temp", "vel", "@position"};
+    uint32_t cells[] = {1};
+    id = dm_get_values(c, "Org/Access/KeyData/tri", 1, h1.b, arrays, 3, DM_SELECT_CELLS, cells, 1);
+    CHECK(id > 0);
+    poll_data(c, 0, true, info, values, connected);
+    CHECK(values.size() == 1);
+    if (!values.empty()) {
+        auto& v = values[0];
+        CHECK(v.id == id && v.status == DM_DATA_OK && v.hash == h1 && !v.all);
+        CHECK(v.points == std::vector<uint32_t>({0, 2, 3}));
+        CHECK(v.arrays["temp"] == std::make_pair(1, std::vector<float>({20, 22, 23})));
+        CHECK(v.arrays["vel"].first == 3 && v.arrays["vel"].second.size() == 9 && v.arrays["vel"].second[3] == 2);
+        CHECK(v.arrays["@position"].second == std::vector<float>({0, 0, 2, 1, 1, 2, 0, 1, 2}));
+    }
+    values.clear();
+    id = dm_get_values(c, "Org/Access/KeyData/tri", 0, nullptr, arrays, 1, DM_SELECT_ALL, nullptr, 0);
+    poll_data(c, 0, true, info, values, connected);
+    CHECK(values.size() == 1 && values[0].all && values[0].arrays["temp"].second.size() == 4);
+    values.clear();
+    id = dm_get_values(c, "Org/Access/KeyData/tri", 0, nullptr, arrays + 1, 1, DM_SELECT_POINTS, cells, 1);
+    poll_data(c, 0, true, info, values, connected);
+    CHECK(values.size() == 1 && values[0].points == std::vector<uint32_t>({1}) &&
+          values[0].arrays["vel"].second == std::vector<float>({1, 1, -1}));
+    // Refused by the API itself.
+    CHECK(dm_get_values(c, nullptr, 0, nullptr, arrays, 1, DM_SELECT_ALL, nullptr, 0) == 0);
+    CHECK(dm_get_values(c, "Org/Access/KeyData/tri", 0, nullptr, arrays, 1, DM_SELECT_POINTS, nullptr, 2) == 0);
+    if (failures) std::cerr << "  (in " << label << ")\n";
+}
+
+static void test_capi_data_access() {
+    fs::path root = temp_dir("capi_access");
+    Hash128 h0, h1;
+    write_access_project(root, h0, h1);
+    char err[256] = {};
+    dm_client* local = dm_open_store(root.string().c_str(), "", err, sizeof err);
+    CHECK(local != nullptr);
+    if (local) {
+        check_capi_data_access(local, h0, h1, "dm_open_store");
+        dm_close(local);
+    }
+    fs::remove_all(root);
+
+    TestServer server("capi_access_net");
+    Hash128 n0, n1;
+    write_access_project(fs::path(server.hub().options().store_root), n0, n1);
+    dm_client* remote = dm_connect("127.0.0.1", server.port(), "", "unit_tests", "", 0);
+    CHECK(remote != nullptr);
+    if (remote) {
+        check_capi_data_access(remote, n0, n1, "dm_connect");
+        dm_close(remote);
+    }
+}
+
 int main(int argc, char** argv) {
     test_codec();
     test_names();
@@ -1458,6 +1597,7 @@ int main(int argc, char** argv) {
     test_client_that_never_reads();
     test_send_timeout();
     test_data_access();
+    test_capi_data_access();
     // Optional: an ABR media project to import, e.g. .../datasets/GDA/series
     test_abr_import(argc > 1 ? argv[1] : std::getenv("DM_ABR_SAMPLE"));
     if (failures) {

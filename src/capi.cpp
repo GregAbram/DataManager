@@ -115,6 +115,17 @@ DM_API int dm_poll(dm_client* c, dm_event* ev) {
     ev->hashes = e->hashes.data();
     ev->times = e->times.data();
     if (e->type == DM_EV_TIME_RANGE) ev->count = uint32_t(e->times.size());
+    if (e->type == DM_EV_INFO) {
+        ev->count = e->count;
+        ev->data = nullptr;
+        ev->data_length = e->length;
+    }
+    if (e->type == DM_EV_VALUES) {
+        ev->point_count = e->count;
+        ev->points = e->all ? nullptr : e->points.data();
+        ev->components = e->components.data();
+        ev->values = e->array_ptrs.data();
+    }
     ev->message = e->message.c_str();
     ev->internal_ = new Holder{std::move(e)};
     return 1;
@@ -201,6 +212,48 @@ DM_API uint64_t dm_remove_untimed(dm_client* c, const char* key) {
     w.u64(id);
     w.str(key);
     return c->core->send(kRemoveUntimed, w.buf) ? id : 0;
+}
+
+namespace {
+bool has_data_access(dm_client* c) {
+    return c && c->core && (c->core->dm_capabilities() & kCapDataAccess);
+}
+void put_hash(Writer& w, const uint8_t* h) {
+    Hash128 x;
+    if (h) std::memcpy(x.b, h, 16);
+    w.hash(x);
+}
+}  // namespace
+
+DM_API uint64_t dm_get_info(dm_client* c, const char* const* keys, const double* times,
+                            const uint8_t* hashes, uint32_t n) {
+    if (!has_data_access(c) || (n && (!keys || !times))) return 0;
+    return send_request(c, kGetInfo, [&](Writer& w) {
+        w.u32(n);
+        for (uint32_t i = 0; i < n; ++i) {
+            w.str(keys[i] ? keys[i] : "");
+            w.f64(times[i]);
+            put_hash(w, hashes ? hashes + 16 * size_t(i) : nullptr);
+        }
+    });
+}
+
+DM_API uint64_t dm_get_values(dm_client* c, const char* key, double time, const uint8_t* hash,
+                              const char* const* arrays, uint32_t n_arrays, int select,
+                              const uint32_t* indices, uint32_t n) {
+    if (!has_data_access(c) || !key || (n_arrays && !arrays)) return 0;
+    if (select == DM_SELECT_ALL) n = 0;
+    if (n && !indices) return 0;
+    return send_request(c, kGetValues, [&](Writer& w) {
+        w.str(key);
+        w.f64(time);
+        put_hash(w, hash);
+        w.u32(n_arrays);
+        for (uint32_t i = 0; i < n_arrays; ++i) w.str(arrays[i] ? arrays[i] : "");
+        w.u8(uint8_t(select));
+        w.u32(n);
+        for (uint32_t i = 0; i < n; ++i) w.u32(indices[i]);
+    });
 }
 
 DM_API void dm_close(dm_client* c) {

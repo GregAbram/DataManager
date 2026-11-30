@@ -56,10 +56,19 @@ enum dm_event_type {
     DM_EV_TIME_RANGE     = 14,  /* batch_id: request id; time, time_max: overall range;
                                    count, times: every entry time, sorted */
     DM_EV_DATA_NOTICE    = 15,  /* time: newest time written to a project this client wants */
-    DM_EV_UPSTREAM_STATUS = 16  /* from a DataManager with an upstream (SPEC.md 15.6); code:
+    DM_EV_UPSTREAM_STATUS = 16, /* from a DataManager with an upstream (SPEC.md 15.6); code:
                                    0 online, 1 syncing, 2 offline; message: the DataManager
                                    that is offline; time: when it was last reached (Unix
                                    seconds, 0 never) */
+    DM_EV_INFO           = 17,  /* SPEC.md 17: one per item asked for by dm_get_info, in order.
+                                   batch_id: request id; count: items in the request; key,
+                                   time: as asked; code: status (DM_DATA_*); hash, meta,
+                                   data_length: the version found (zero and "" unless OK) */
+    DM_EV_VALUES         = 18   /* SPEC.md 17: the answer to dm_get_values. batch_id: request
+                                   id; code: status (DM_DATA_*); hash: the version read;
+                                   point_count, points (NULL when all points were asked
+                                   for); count, keys: the arrays' names, as asked;
+                                   components, values: each array's 1 or 3 floats a point */
 };
 
 /* Sweep modes for dm_sweep. */
@@ -89,6 +98,12 @@ typedef struct dm_event {
     const char* message;         /* CONNECTED / DISCONNECTED / REJECTED / ERROR / STATE_LIST */
 
     void* internal_;             /* owned by the library */
+
+    /* VALUES (SPEC.md 17), after internal_ so the fields above keep their places. */
+    uint32_t point_count;        /* the points the values are for */
+    const uint32_t* points;      /* their indices; NULL when all points were asked for */
+    const uint8_t* components;   /* per array (count entries): 1 or 3 */
+    const float* const* values;  /* per array (count entries): point_count × components floats */
 } dm_event;
 
 /* Connection flags for dm_connect. */
@@ -158,6 +173,30 @@ DM_API int dm_list_projects(dm_client* c);
 DM_API uint64_t dm_put(dm_client* c, const char* key, const char* meta, uint32_t meta_length,
                        const uint8_t* data, uint64_t data_length);
 DM_API uint64_t dm_remove_untimed(dm_client* c, const char* key);
+
+/* Data access (SPEC.md 17): read data on demand. Each returns a request id
+ * (> 0), or 0 if not connected or the DataManager doesn't answer these
+ * (WELCOME capability bit 3). A hash (16 bytes, or NULL) names the version
+ * expected: a different version answers DM_DATA_CHANGED.
+ *
+ * dm_get_info: the version of each item (full address) in effect at its time
+ * (NaN for an untimed item), with its header: one DM_EV_INFO per item.
+ * hashes: n × 16 bytes, or NULL.
+ *
+ * dm_get_values: arrays of one KeyData item ("@position" for positions) at
+ * points chosen by `select`: DM_SELECT_POINTS (indices are points),
+ * DM_SELECT_CELLS (every point of the cells listed, in order) or DM_SELECT_ALL
+ * (no indices). Answered by DM_EV_VALUES. */
+enum dm_data_status {
+    DM_DATA_OK = 0, DM_DATA_NO_ITEM = 1, DM_DATA_ABSENT = 2, DM_DATA_CHANGED = 3,
+    DM_DATA_NOT_HELD = 4, DM_DATA_BAD_REQUEST = 5
+};
+enum dm_select { DM_SELECT_POINTS = 0, DM_SELECT_CELLS = 1, DM_SELECT_ALL = 2 };
+DM_API uint64_t dm_get_info(dm_client* c, const char* const* keys, const double* times,
+                            const uint8_t* hashes, uint32_t n);
+DM_API uint64_t dm_get_values(dm_client* c, const char* key, double time, const uint8_t* hash,
+                              const char* const* arrays, uint32_t n_arrays, int select,
+                              const uint32_t* indices, uint32_t n);
 
 DM_API void dm_close(dm_client* c);
 

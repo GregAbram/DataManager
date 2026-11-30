@@ -5,6 +5,7 @@ using System.Collections.Generic;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
+using System.Threading.Tasks;
 using UnityEngine;
 
 namespace DataManager
@@ -119,6 +120,10 @@ namespace DataManager
         public event Action<string[]> ProjectListReceived;
         public event Action<string, string[]> StateListReceived;   // current, all names
         public event Action<DMTimeRange> TimeRangeReceived;
+        /// <summary>Answers to GetInfo, one per item asked for (SPEC.md 17).</summary>
+        public event Action<DMItemInfo> InfoReceived;
+        /// <summary>Answers to GetValues (SPEC.md 17).</summary>
+        public event Action<DMValues> ValuesReceived;
         /// <summary>Newest time written to a project this client wants. To follow
         /// live data, move to it.</summary>
         public event Action<double> DataNotice;
@@ -142,6 +147,7 @@ namespace DataManager
 
         // background-thread state
         private DMBatch _building;
+        private readonly Dictionary<ulong, List<DMItemInfo>> _infoParts = new Dictionary<ulong, List<DMItemInfo>>();
         private HashSet<string> _lastManifest = new HashSet<string>();
 
         public static string NativeVersion => DMNative.Str(DMNative.dm_version());
@@ -244,6 +250,13 @@ namespace DataManager
 
         public void Dispose()
         {
+            List<Waiting> waiting;
+            lock (_waitLock)
+            {
+                waiting = new List<Waiting>(_waiting.Values);
+                _waiting.Clear();
+            }
+            foreach (var w in waiting) w.Cancel();   // awaiting a closed client: canceled
             _running = false;
             _thread?.Join(2000);
             _thread = null;
@@ -309,6 +322,143 @@ namespace DataManager
             {
                 lock (_nativeLock) return _handle == IntPtr.Zero ? 0 : DMNative.dm_get_time_range(_handle, p, n);
             });
+        }
+
+        // ------------------------------------------------------------- data access (SPEC.md 17)
+
+        /// <summary>The version of an item (full address) in effect at a time
+        /// (NaN for an untimed item), with its header: which arrays it has,
+        /// their ranges, its point and cell counts. A hash (default: any)
+        /// names the version expected; another answers Changed. Returns a
+        /// request id matched by <see cref="InfoReceived"/>, or 0 if not
+        /// connected or the DataManager doesn't answer data access.</summary>
+        public ulong GetInfo(string key, double time, Hash128 hash = default) =>
+            GetInfo(new[] { key }, new[] { time }, new[] { hash });
+
+        /// <summary>As GetInfo, for several items: one InfoReceived each, in order.</summary>
+        public ulong GetInfo(IList<string> keys, IList<double> times, IList<Hash128> hashes = null)
+        {
+            int n = keys?.Count ?? 0;
+            if (times == null || times.Count != n || (hashes != null && hashes.Count != n))
+                throw new ArgumentException("GetInfo: keys, times and hashes must have one entry each");
+            var t = new double[n];
+            for (int i = 0; i < n; i++) t[i] = times[i];
+            byte[] hb = null;
+            if (hashes != null)
+            {
+                hb = new byte[16 * n];
+                for (int i = 0; i < n; i++) WriteHash(hashes[i], hb, 16 * i);
+            }
+            return WithStrings(keys, (p, count) =>
+            {
+                lock (_nativeLock) return _handle == IntPtr.Zero ? 0 : DMNative.dm_get_info(_handle, p, t, hb, count);
+            });
+        }
+
+        /// <summary>Values of arrays of a KeyData item ("@position" for its
+        /// positions) at the points chosen: the indices given, every point of
+        /// the cells given, or all points. Returns a request id matched by
+        /// <see cref="ValuesReceived"/>, or 0 as for GetInfo.</summary>
+        public ulong GetValues(string key, double time, Hash128 hash, IList<string> arrays, DMSelect select,
+                               IList<int> indices = null)
+        {
+            var idx = new uint[select == DMSelect.All || indices == null ? 0 : indices.Count];
+            for (int i = 0; i < idx.Length; i++) idx[i] = (uint)indices[i];
+            byte[] hb = null;
+            if (hash != default)
+            {
+                hb = new byte[16];
+                WriteHash(hash, hb, 0);
+            }
+            return WithStrings(arrays, (p, n) =>
+            {
+                lock (_nativeLock)
+                    return _handle == IntPtr.Zero ? 0 :
+                        DMNative.dm_get_values(_handle, key ?? "", time, hb, p, n, (int)select, idx, (uint)idx.Length);
+            });
+        }
+
+        /// <summary>Values of arrays at points of the version a pick named.</summary>
+        public ulong GetValues(DMDataAddress at, IList<string> arrays, IList<int> points) =>
+            GetValues(at.Key, at.Time, at.Hash, arrays, DMSelect.Points, points);
+
+        /// <summary>GetInfo for one item, awaited. Completes on the main
+        /// thread, in Dispatch; Status is Refused if it couldn't be asked.</summary>
+        public async Task<DMItemInfo> GetInfoAsync(string key, double time, Hash128 hash = default) =>
+            (await GetInfoAsync(new[] { key }, new[] { time }, new[] { hash }))[0];
+
+        /// <summary>GetInfo for several items, awaited: their answers in order.</summary>
+        public Task<DMItemInfo[]> GetInfoAsync(IList<string> keys, IList<double> times, IList<Hash128> hashes = null)
+        {
+            ulong id = GetInfo(keys, times, hashes);
+            if (id != 0) return Await<DMItemInfo[]>(id);
+            var refused = new DMItemInfo[keys?.Count ?? 0];
+            for (int i = 0; i < refused.Length; i++)
+                refused[i] = new DMItemInfo { Key = keys[i], Time = times[i], Status = DMDataStatus.Refused };
+            return Task.FromResult(refused);
+        }
+
+        /// <summary>GetValues, awaited. Completes on the main thread, in
+        /// Dispatch; Status is Refused if it couldn't be asked.</summary>
+        public Task<DMValues> GetValuesAsync(string key, double time, Hash128 hash, IList<string> arrays,
+                                             DMSelect select, IList<int> indices = null)
+        {
+            ulong id = GetValues(key, time, hash, arrays, select, indices);
+            return id != 0 ? Await<DMValues>(id) : Task.FromResult(new DMValues { Status = DMDataStatus.Refused });
+        }
+
+        /// <summary>GetValues at points of the version a pick named, awaited.</summary>
+        public Task<DMValues> GetValuesAsync(DMDataAddress at, IList<string> arrays, IList<int> points) =>
+            GetValuesAsync(at.Key, at.Time, at.Hash, arrays, DMSelect.Points, points);
+
+        private static unsafe void WriteHash(Hash128 h, byte[] to, int at)
+        {
+            // Hash128 is two ulongs, as DMClient builds it from the event's bytes.
+            fixed (byte* p = &to[at]) *(Hash128*)p = h;
+        }
+
+        // Awaited requests. A reply is completed on the main thread (Post); one
+        // that comes before anyone waits for it (asked from another thread) is
+        // kept for a while.
+        private sealed class Waiting
+        {
+            public Action<object> Set;
+            public Action Cancel;
+        }
+        private readonly object _waitLock = new object();
+        private readonly Dictionary<ulong, Waiting> _waiting = new Dictionary<ulong, Waiting>();
+        private readonly Dictionary<ulong, object> _early = new Dictionary<ulong, object>();
+        private readonly Queue<ulong> _earlyOrder = new Queue<ulong>();
+
+        private Task<T> Await<T>(ulong id)
+        {
+            lock (_waitLock)
+            {
+                if (_early.TryGetValue(id, out var r))
+                {
+                    _early.Remove(id);
+                    return Task.FromResult((T)r);
+                }
+                var tcs = new TaskCompletionSource<T>(TaskCreationOptions.RunContinuationsAsynchronously);
+                _waiting[id] = new Waiting { Set = o => tcs.TrySetResult((T)o), Cancel = () => tcs.TrySetCanceled() };
+                return tcs.Task;
+            }
+        }
+
+        private void Complete(ulong id, object result)   // main thread
+        {
+            Waiting w;
+            lock (_waitLock)
+            {
+                if (_waiting.TryGetValue(id, out w)) _waiting.Remove(id);
+                else
+                {
+                    _early[id] = result;
+                    _earlyOrder.Enqueue(id);
+                    while (_earlyOrder.Count > 64) _early.Remove(_earlyOrder.Dequeue());
+                }
+            }
+            w?.Set(result);
         }
 
         /// <summary>Moves every client of this state to time t, ending any sweep.
@@ -485,6 +635,72 @@ namespace DataManager
                                               Times = new double[ev.count] };
                     if (ev.count > 0) Marshal.Copy(ev.times, r.Times, 0, (int)ev.count);
                     Post(() => TimeRangeReceived?.Invoke(r));
+                    break;
+                }
+                case DMNative.EvInfo:
+                {
+                    var info = new DMItemInfo
+                    {
+                        RequestId = ev.batch_id,
+                        Key = DMNative.Str(ev.key),
+                        Time = ev.time,
+                        Status = (DMDataStatus)ev.code,
+                        Hash = new Hash128(ev.hash0, ev.hash1),
+                        DataLength = (long)ev.data_length,
+                        Meta = ev.meta_length > 0 ? DMNative.Str(ev.meta) : "",
+                    };
+                    DMAddress.Split(info.Key, out _, out string type, out _);
+                    if (info.IsOK && type == "KeyData")
+                    {
+                        try { info.Header = JsonUtility.FromJson<DMKeyDataMeta>(info.Meta); }
+                        catch (Exception) { info.Header = null; }
+                    }
+                    // One event per item: answer the request once it has them all.
+                    if (!_infoParts.TryGetValue(info.RequestId, out var parts))
+                        _infoParts[info.RequestId] = parts = new List<DMItemInfo>();
+                    parts.Add(info);
+                    if (parts.Count >= ev.count)
+                    {
+                        _infoParts.Remove(info.RequestId);
+                        var all = parts.ToArray();
+                        Post(() =>
+                        {
+                            foreach (var i in all) InfoReceived?.Invoke(i);
+                            Complete(all[0].RequestId, all);
+                        });
+                    }
+                    break;
+                }
+                case DMNative.EvValues:
+                {
+                    var v = new DMValues
+                    {
+                        RequestId = ev.batch_id,
+                        Status = (DMDataStatus)ev.code,
+                        Hash = new Hash128(ev.hash0, ev.hash1),
+                        All = ev.points == IntPtr.Zero,
+                        PointCount = (int)ev.point_count,
+                    };
+                    if (!v.All && ev.point_count > 0)
+                    {
+                        v.Points = new int[ev.point_count];
+                        Marshal.Copy(ev.points, v.Points, 0, v.Points.Length);   // uint32 indices, < 2^31
+                    }
+                    var names = Strings(ev.keys, ev.count);
+                    v.Arrays = new DMArrayValues[names.Length];
+                    for (int a = 0; a < names.Length; a++)
+                    {
+                        int c = Marshal.ReadByte(ev.components, a);
+                        var values = new float[(long)ev.point_count * c];
+                        if (values.Length > 0)
+                            Marshal.Copy(Marshal.ReadIntPtr(ev.values, a * IntPtr.Size), values, 0, values.Length);
+                        v.Arrays[a] = new DMArrayValues { Name = names[a], Components = c, Values = values };
+                    }
+                    Post(() =>
+                    {
+                        ValuesReceived?.Invoke(v);
+                        Complete(v.RequestId, v);
+                    });
                     break;
                 }
                 case DMNative.EvDataNotice:

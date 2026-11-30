@@ -29,6 +29,14 @@ struct Event {
     std::vector<const char*> key_ptrs;
     Bytes hashes;
     std::vector<double> times;
+    // INFO and VALUES (SPEC.md 17)
+    uint32_t count = 0;                    // INFO: items in the reply
+    uint64_t length = 0;                   // INFO: the item's data length
+    bool all = false;                      // VALUES: all points
+    std::vector<uint32_t> points;
+    std::vector<uint8_t> components;
+    std::vector<std::vector<float>> arrays;
+    std::vector<const float*> array_ptrs;
 };
 
 class ClientCore {
@@ -43,11 +51,14 @@ public:
     void handle_frame(Frame& f);
     void push(std::unique_ptr<Event> e);
     uint64_t next_request_id() { return ++request_id_; }
+    // The connected DM's WELCOME capabilities (0 until it has welcomed us).
+    uint32_t dm_capabilities() const { return caps_.load(); }
 
 private:
     std::mutex qmu_;
     std::deque<std::unique_ptr<Event>> queue_;
     std::atomic<uint64_t> request_id_{0};
+    std::atomic<uint32_t> caps_{0};
 };
 
 class RemoteClient : public ClientCore {

@@ -1,6 +1,7 @@
 #include "client.hpp"
 
 #include <chrono>
+#include <cstring>
 
 namespace dm {
 
@@ -33,7 +34,7 @@ void ClientCore::handle_frame(Frame& f) {
         e->type = 1;
         r.u16();
         r.u16();
-        r.u32();
+        caps_ = r.u32();
         r.u64();
         e->message = r.str();
         break;
@@ -126,6 +127,50 @@ void ClientCore::handle_frame(Frame& f) {
         e->type = 10;
         uint32_t n = r.u32();
         for (uint32_t i = 0; i < n; ++i) e->keys.push_back(r.str());
+        fill_keys(*e);
+        break;
+    }
+    case kInfo: {
+        // One event per item (DM_EV_INFO).
+        uint64_t id = r.u64();
+        uint32_t n = r.u32();
+        for (uint32_t i = 0; i < n; ++i) {
+            auto it = std::make_unique<Event>();
+            it->type = 17;
+            it->batch_id = id;
+            it->count = n;
+            it->key = r.str();
+            it->time = r.f64();
+            it->code = r.u8();
+            it->hash = r.hash();
+            it->length = r.u64();
+            it->meta = r.str();
+            push(std::move(it));
+        }
+        return;
+    }
+    case kValues: {
+        e->type = 18;
+        e->batch_id = r.u64();
+        e->code = r.u8();
+        e->hash = r.hash();
+        e->all = r.u8() != 0;
+        uint32_t np = r.u32();
+        if (!e->all) {
+            e->points.resize(np);
+            for (auto& p : e->points) p = r.u32();
+        }
+        uint32_t na = r.u32();
+        for (uint32_t a = 0; a < na; ++a) {
+            e->keys.push_back(r.str());
+            uint8_t c = r.u8();
+            e->components.push_back(c);
+            std::vector<float> v(size_t(np) * c);
+            if (!v.empty()) std::memcpy(v.data(), r.take(v.size() * 4), v.size() * 4);   // aligned copy
+            e->arrays.push_back(std::move(v));
+        }
+        for (auto& v : e->arrays) e->array_ptrs.push_back(v.data());
+        e->count = np;   // point count
         fill_keys(*e);
         break;
     }

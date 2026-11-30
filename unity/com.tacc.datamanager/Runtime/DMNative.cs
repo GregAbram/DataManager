@@ -15,11 +15,12 @@ namespace DataManager
         public const int EvNone = 0, EvConnected = 1, EvDisconnected = 2, EvRejected = 3, EvError = 4,
                          EvTimeState = 5, EvBatchBegin = 6, EvManifest = 7, EvItem = 8,
                          EvBatchEnd = 9, EvProjectList = 10, EvPutStored = 11, EvState = 12,
-                         EvStateList = 13, EvTimeRange = 14, EvDataNotice = 15, EvUpstreamStatus = 16;
+                         EvStateList = 13, EvTimeRange = 14, EvDataNotice = 15, EvUpstreamStatus = 16,
+                         EvInfo = 17, EvValues = 18;
 
         public const uint WantCompression = 1, ControlOnly = 2;
 
-        // Mirrors dm_event (136 bytes on 64-bit targets; checked at startup).
+        // Mirrors dm_event (168 bytes on 64-bit targets; checked at startup).
         [StructLayout(LayoutKind.Sequential)]
         public struct Event
         {
@@ -40,6 +41,11 @@ namespace DataManager
             public IntPtr times;
             public IntPtr message;
             public IntPtr internal_;
+            // VALUES (SPEC.md 17), after internal_ in dm_event.
+            public uint point_count;
+            public IntPtr points;       // uint32_t[point_count], or NULL for all points
+            public IntPtr components;   // uint8_t[count]
+            public IntPtr values;       // const float*[count]
         }
 
         [DllImport(Lib)] public static extern IntPtr dm_version();
@@ -82,6 +88,12 @@ namespace DataManager
         public static extern ulong dm_put(IntPtr c, [MarshalAs(UnmanagedType.LPUTF8Str)] string key,
                                           byte[] meta, uint metaLength, byte[] data, ulong dataLength);
         [DllImport(Lib)] public static extern ulong dm_remove_untimed(IntPtr c, [MarshalAs(UnmanagedType.LPUTF8Str)] string key);
+        // Data access (SPEC.md 17). hashes/hash: 16 bytes each, or null for "any version".
+        [DllImport(Lib)] public static extern ulong dm_get_info(IntPtr c, IntPtr[] keys, double[] times, byte[] hashes, uint n);
+        [DllImport(Lib)]
+        public static extern ulong dm_get_values(IntPtr c, [MarshalAs(UnmanagedType.LPUTF8Str)] string key, double time,
+                                                 byte[] hash, IntPtr[] arrays, uint nArrays, int select,
+                                                 uint[] indices, uint n);
         [DllImport(Lib)] public static extern void dm_close(IntPtr c);
         [DllImport(Lib)] public static extern int dm_discover(ushort port, int timeoutMs, byte[] buf, UIntPtr bufLen);
 
