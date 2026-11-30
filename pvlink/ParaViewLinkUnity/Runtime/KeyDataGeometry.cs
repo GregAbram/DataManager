@@ -47,6 +47,78 @@ namespace ParaViewLink
         };
     }
 
+    /// <summary>
+    /// Where a chunk's triangles and vertices came from in the KeyData, so a
+    /// pick maps back to stored cells and points (SPEC.md 17.2). Built only
+    /// while picking; small: a few ints per cell or line, plus (surfaces split
+    /// into chunks) one per vertex, or (points) a position per point.
+    /// </summary>
+    public sealed class PickMap
+    {
+        /// <summary>Sprites: the chunk's points are stored points FirstPoint and on.</summary>
+        public int FirstPoint;
+        /// <summary>Sprites: their centres, in the chunk's local units.</summary>
+        public Vector3[] Centers;
+        /// <summary>Sprites: each point's own radius (local units); 0, or no array: the item's.</summary>
+        public float[] Radii;
+        /// <summary>Surfaces and tubes: one run per cell (line) drawn in the chunk,
+        /// in triangle order: its stored cell index and its first triangle and vertex.</summary>
+        public int[] RunCell, RunFirstTri, RunFirstVertex;
+        /// <summary>Surfaces: the stored point of each vertex; null when vertex i is point i.</summary>
+        public int[] VertexPoint;
+        /// <summary>Tubes: each run's stored points start at RunPoints[r] in LinePoints
+        /// (TubeSides vertices a point).</summary>
+        public int[] RunPoints, LinePoints;
+
+        public bool IsSprites => Centers != null;
+
+        /// <summary>The run a triangle belongs to (-1 if none).</summary>
+        public int RunOfTriangle(int t)
+        {
+            if (RunFirstTri == null || RunFirstTri.Length == 0 || t < RunFirstTri[0]) return -1;
+            int lo = 0, hi = RunFirstTri.Length - 1;
+            while (lo < hi)
+            {
+                int mid = (lo + hi + 1) / 2;
+                if (RunFirstTri[mid] <= t) lo = mid; else hi = mid - 1;
+            }
+            return lo;
+        }
+
+        /// <summary>Tubes: how many points the run's line has.</summary>
+        public int RunPointCount(int r) => (r + 1 < RunPoints.Length ? RunPoints[r + 1] : LinePoints.Length) - RunPoints[r];
+    }
+
+    // Collects a chunk's PickMap while a builder writes it.
+    sealed class PickBuilder
+    {
+        public readonly List<int> RunCell = new List<int>(), RunFirstTri = new List<int>(),
+                                  RunFirstVertex = new List<int>(), RunPoints = new List<int>(),
+                                  LinePoints = new List<int>(), VertexPoint = new List<int>();
+
+        public void Run(int cell, int firstTri, int firstVertex)
+        {
+            RunCell.Add(cell);
+            RunFirstTri.Add(firstTri);
+            RunFirstVertex.Add(firstVertex);
+            RunPoints.Add(LinePoints.Count);
+        }
+
+        public PickMap Take(bool vertexPoints, bool linePoints)
+        {
+            var map = new PickMap
+            {
+                RunCell = RunCell.ToArray(), RunFirstTri = RunFirstTri.ToArray(), RunFirstVertex = RunFirstVertex.ToArray(),
+                VertexPoint = vertexPoints ? VertexPoint.ToArray() : null,
+                RunPoints = linePoints ? RunPoints.ToArray() : null,
+                LinePoints = linePoints ? LinePoints.ToArray() : null,
+            };
+            RunCell.Clear(); RunFirstTri.Clear(); RunFirstVertex.Clear(); RunPoints.Clear();
+            LinePoints.Clear(); VertexPoint.Clear();
+            return map;
+        }
+    }
+
     /// <summary>Part of a mesh small enough for one GPU vertex buffer (Quest:
     /// 128 MB). Holds either Vertices (triangles) or Sprites (points). Native
     /// memory: Dispose once uploaded.</summary>
@@ -56,6 +128,8 @@ namespace ParaViewLink
         public NativeArray<SpriteVertex> Sprites;
         public NativeArray<int> Indices;
         public Bounds LocalBounds;   // of what is drawn (sprites: grown by their radius)
+        /// <summary>Built only for picking (Build's pickMaps); managed, kept after upload.</summary>
+        public PickMap Pick;
 
         public int VertexCount => Sprites.IsCreated ? Sprites.Length : Vertices.Length;
 
@@ -122,8 +196,10 @@ namespace ParaViewLink
         /// under Quest's 128 MB buffer limit</param>
         /// <param name="maxChunkIndices">indices per chunk (MaxChunkIndices at most);
         /// smaller for meshes that get colliders (PickingMaxIndices)</param>
+        /// <param name="pickMaps">give each chunk a PickMap (picking)</param>
         public static BuiltMesh Build(string name, DMKeyDataView kd, float radius, Vector2? colorRange,
-                                      int maxChunkVertices = 4_000_000, int maxChunkIndices = MaxChunkIndices)
+                                      int maxChunkVertices = 4_000_000, int maxChunkIndices = MaxChunkIndices,
+                                      bool pickMaps = false)
         {
             // The colour-by values: a scalar array in place, or a vector array's
             // magnitudes (the only case that allocates, one float per point).
@@ -201,9 +277,10 @@ namespace ParaViewLink
             int maxI = Math.Max(24, Math.Min(MaxChunkIndices, maxChunkIndices));
             try
             {
-                if (surface) Surface(kd, ref src, m, maxV, maxI);
-                else if (topology == DMTopology.Points) Sprites(kd, ref src, m, radius, maxV, maxI);
-                else Tubes(kd, ref src, m, radius, maxV, maxI);
+                var pb = pickMaps ? new PickBuilder() : null;
+                if (surface) Surface(kd, ref src, m, maxV, maxI, pb);
+                else if (topology == DMTopology.Points) Sprites(kd, ref src, m, radius, maxV, maxI, pickMaps);
+                else Tubes(kd, ref src, m, radius, maxV, maxI, pb);
             }
             catch
             {
@@ -240,9 +317,9 @@ namespace ParaViewLink
 
         // Copies the first nv vertices and ni indices of the working arrays into
         // a chunk of exactly that size.
-        static void Flush(BuiltMesh m, NativeArray<ScalarVertex> cv, int nv, NativeArray<int> ci, int ni)
+        static bool Flush(BuiltMesh m, NativeArray<ScalarVertex> cv, int nv, NativeArray<int> ci, int ni)
         {
-            if (ni == 0) return;
+            if (ni == 0) return false;
             var chunk = new MeshChunk { Vertices = Native<ScalarVertex>(nv), Indices = Native<int>(ni) };
             NativeArray<ScalarVertex>.Copy(cv, chunk.Vertices, nv);
             NativeArray<int>.Copy(ci, chunk.Indices, ni);
@@ -250,9 +327,10 @@ namespace ParaViewLink
             for (int i = 1; i < nv; i++) { min = Vector3.Min(min, cv[i].Position); max = Vector3.Max(max, cv[i].Position); }
             chunk.LocalBounds.SetMinMax(min, max);
             m.Chunks.Add(chunk);
+            return true;
         }
 
-        static void Surface(DMKeyDataView kd, ref Source src, BuiltMesh m, int maxV, int maxI)
+        static void Surface(DMKeyDataView kd, ref Source src, BuiltMesh m, int maxV, int maxI, PickBuilder pb)
         {
             int n = kd.PointCount;
             var cells = kd.Cells;
@@ -283,15 +361,17 @@ namespace ParaViewLink
                     var chunk = new MeshChunk { Vertices = Native<ScalarVertex>(n), Indices = Native<int>((int)(3 * triCount)) };
                     m.Chunks.Add(chunk);
                     for (int i = 0; i < n; i++) chunk.Vertices[i] = src.SurfaceVertex(i);
-                    int t = 0;
-                    for (int i = 0; i < cells.Length; i += cells[i] + 1)
+                    int t = 0, cell = 0;
+                    for (int i = 0; i < cells.Length; i += cells[i] + 1, cell++)
                         for (int j = 1; j < cells[i] - 1; j++)
                         {
+                            if (pb != null && j == 1) pb.Run(cell, t / 3, 0);
                             chunk.Indices[t++] = cells[i + 1];
                             chunk.Indices[t++] = cells[i + 2 + j];
                             chunk.Indices[t++] = cells[i + 1 + j];
                         }
                     chunk.LocalBounds = PointBoundsLocal(chunk.Vertices);
+                    if (pb != null) chunk.Pick = pb.Take(false, false);
                     return;
                 }
 
@@ -303,16 +383,19 @@ namespace ParaViewLink
                 var ci = Native<int>((int)Math.Min(maxI, 3 * triCount));
                 try
                 {
-                    int chunkId = 1, nv = 0, ni = 0;
-                    for (int i = 0; i < cells.Length; i += cells[i] + 1)
+                    int chunkId = 1, nv = 0, ni = 0, cell = 0;
+                    for (int i = 0; i < cells.Length; i += cells[i] + 1, cell++)
                         for (int j = 1; j < cells[i] - 1; j++)
                         {
                             if (nv + 3 > cv.Length || ni + 3 > ci.Length)
                             {
-                                Flush(m, cv, nv, ci, ni);
+                                if (Flush(m, cv, nv, ci, ni) && pb != null) m.Chunks[m.Chunks.Count - 1].Pick = pb.Take(true, false);
                                 chunkId++;
                                 nv = ni = 0;
                             }
+                            // A run per cell in each chunk (a polygon's fan can span two).
+                            if (pb != null && (pb.RunCell.Count == 0 || pb.RunCell[pb.RunCell.Count - 1] != cell))
+                                pb.Run(cell, ni / 3, 0);
                             for (int k = 0; k < 3; k++)
                             {
                                 int v = k == 0 ? cells[i + 1] : k == 1 ? cells[i + 2 + j] : cells[i + 1 + j];
@@ -321,11 +404,12 @@ namespace ParaViewLink
                                     stamp[v] = chunkId;
                                     local[v] = nv;
                                     cv[nv++] = src.SurfaceVertex(v);
+                                    pb?.VertexPoint.Add(v);
                                 }
                                 ci[ni++] = local[v];
                             }
                         }
-                    Flush(m, cv, nv, ci, ni);
+                    if (Flush(m, cv, nv, ci, ni) && pb != null) m.Chunks[m.Chunks.Count - 1].Pick = pb.Take(true, false);
                 }
                 finally
                 {
@@ -357,7 +441,7 @@ namespace ParaViewLink
         // from the vertex index.
         static readonly int[] QuadTris = { 0, 1, 2, 2, 1, 3 };
 
-        static void Sprites(DMKeyDataView kd, ref Source src, BuiltMesh m, float r, int maxV, int maxI)
+        static void Sprites(DMKeyDataView kd, ref Source src, BuiltMesh m, float r, int maxV, int maxI, bool pickMaps)
         {
             // Every point is drawn once (SPEC.md 6.2); cells, which older
             // recordings carry as [1, i], are ignored.
@@ -372,6 +456,8 @@ namespace ParaViewLink
                 int n = Math.Min(perChunk, count - first);
                 var chunk = new MeshChunk { Sprites = Native<SpriteVertex>(4 * n), Indices = Native<int>(6 * n) };
                 m.Chunks.Add(chunk);
+                if (pickMaps)
+                    chunk.Pick = new PickMap { FirstPoint = first, Centers = new Vector3[n], Radii = own ? new float[n] : null };
                 Vector3 min = new Vector3(float.MaxValue, float.MaxValue, float.MaxValue), max = -min;
                 float chunkMax = own ? 0f : lr;
                 for (int p = 0; p < n; p++)
@@ -386,6 +472,11 @@ namespace ParaViewLink
                         if (pr > chunkMax) chunkMax = pr;
                     }
                     var v = new SpriteVertex { Position = src.Local(src.Point(id)), Value = src.Color(id), Radius = pr };
+                    if (chunk.Pick != null)
+                    {
+                        chunk.Pick.Centers[p] = v.Position;
+                        if (own) chunk.Pick.Radii[p] = pr;
+                    }
                     min = Vector3.Min(min, v.Position); max = Vector3.Max(max, v.Position);
                     for (int k = 0; k < 4; k++) chunk.Sprites[4 * p + k] = v;
                     for (int k = 0; k < 6; k++) chunk.Indices[6 * p + k] = 4 * p + QuadTris[k];
@@ -395,7 +486,7 @@ namespace ParaViewLink
             }
         }
 
-        static void Tubes(DMKeyDataView kd, ref Source src, BuiltMesh m, float r, int maxV, int maxI)
+        static void Tubes(DMKeyDataView kd, ref Source src, BuiltMesh m, float r, int maxV, int maxI, PickBuilder pb)
         {
             var cells = kd.Cells;
             long vertTotal = 0, idxTotal = 0;
@@ -419,15 +510,21 @@ namespace ParaViewLink
             float lr = r * src.Inv;
             try
             {
-                int nv = 0, ni = 0;
+                int nv = 0, ni = 0, cell = -1;
                 for (int i = 0; i < cells.Length; i += cells[i] + 1)
                 {
                     int k = cells[i];
+                    cell++;   // stored cell index, counting lines too short to draw
                     if (k < 2) continue;
                     if (nv + k * TubeSides > capV || ni + (k - 1) * TubeSides * 6 > capI)
                     {
-                        Flush(m, cv, nv, ci, ni);
+                        if (Flush(m, cv, nv, ci, ni) && pb != null) m.Chunks[m.Chunks.Count - 1].Pick = pb.Take(false, true);
                         nv = ni = 0;
+                    }
+                    if (pb != null)
+                    {
+                        pb.Run(cell, ni / 3, nv);
+                        for (int j = 0; j < k; j++) pb.LinePoints.Add(cells[i + 1 + j]);
                     }
                     // Rotation-minimising frame along the polyline (parallel transport).
                     for (int j = 0; j < k; j++) pts[j] = src.Local(src.Point(cells[i + 1 + j]));
@@ -461,7 +558,7 @@ namespace ParaViewLink
                             ci[ni++] = a1; ci[ni++] = b1; ci[ni++] = b0;
                         }
                 }
-                Flush(m, cv, nv, ci, ni);
+                if (Flush(m, cv, nv, ci, ni) && pb != null) m.Chunks[m.Chunks.Count - 1].Pick = pb.Take(false, true);
             }
             finally
             {

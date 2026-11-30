@@ -49,9 +49,11 @@ timestep. The time is the DataManager's, so a slider in one app moves the
 others too. On Quest, the right thumbstick steps through the timesteps: right
 for the next, left for the previous; holding it repeats.
 
-In the Editor and desktop builds, **right-click** picks. PVLink toggles the
-highlight (red) on the item clicked and shows it on the status line, with its
-colour-by value at that point. ABR toggles the highlight (red) on the
+In the Editor and desktop builds, **right-click** picks. PVLink uses the
+DataManager package's `DMPicker` with the shared `ReportValues` handler
+(`com.tacc.dmexample`): it toggles the highlight (red) on the particle,
+streamline or surface clicked, and reports every array's value there, read
+from the DataManager, on the status line and in the console. ABR toggles the highlight (red) on the
 surface, glyph or line clicked and shows what it was on the status line, with
 the coloring scalar's value at that point for a triangle surface. ABR does this
 with `ABRPicker` (in ABREngine) and `ABRExamplePickHandler`. Picking is off on

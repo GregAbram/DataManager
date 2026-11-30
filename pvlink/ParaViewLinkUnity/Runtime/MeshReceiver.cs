@@ -25,7 +25,7 @@ namespace ParaViewLink
     /// only then acknowledged (SPEC.md 9).
     /// </summary>
     [AddComponentMenu("ParaViewLink/Mesh Receiver")]
-    public class MeshReceiver : MonoBehaviour
+    public class MeshReceiver : MonoBehaviour, IDMPickSource
     {
         // ───────────────────────────────────────────────── Inspector ────
 
@@ -83,7 +83,7 @@ namespace ParaViewLink
         public int MaxChunkVertices = 4_000_000;
 
         [Header("Picking")]
-        [Tooltip("Give each mesh shown a collider, so it can be picked with a ray (see TryPick, TryGetItem). " +
+        [Tooltip("Give each mesh shown a collider, so it can be picked with a ray (see Raycast, TryGetItem). " +
                  "Colliders are baked on a worker thread: a mesh becomes pickable a moment after it appears.")]
         [SerializeField] private bool picking = false;
         [Tooltip("Colour that highlighted items (SetHighlight) are blended toward.")]
@@ -160,49 +160,91 @@ namespace ParaViewLink
             return go != null && _itemByObject.TryGetValue(go, out key);
         }
 
-        /// <summary>What a ray hit: see TryPick.</summary>
-        public struct Pick
-        {
-            /// <summary>The item's full key, e.g. <c>Org/Project/KeyData/Contour</c>.</summary>
-            public string Item;
-            /// <summary>Where the ray hit, in world space.</summary>
-            public Vector3 Point;
-            /// <summary>The variable the item is coloured by, or null.</summary>
-            public string ColorBy;
-            /// <summary>Whether Value holds the colour-by value at Point.</summary>
-            public bool HasValue;
-            /// <summary>The colour-by value at Point, interpolated across the triangle hit.</summary>
-            public float Value;
-        }
+        // ──────────────────────────────── Picking (SPEC.md 17.6) ───────
+
+        /// <summary>Whether picking is on (IDMPickSource).</summary>
+        public bool PickingEnabled => picking;
 
         /// <summary>
-        /// Casts a ray at the items shown (Picking must be on) and gives the
-        /// nearest one it hits, as TryPick does. Surfaces are drawn two-sided,
-        /// so this hits both sides of them; a plain Physics.Raycast only hits
-        /// the side their triangles face (Physics.queriesHitBackfaces). Other
-        /// colliders, and hidden items, don't stop the ray.
+        /// The nearest item shown along a ray, as a data address in the
+        /// KeyData's stored indices (IDMPickSource; DMPicker calls it). Surfaces
+        /// and tubes are hit on either side, through their colliders; points
+        /// by a ray-to-point test against the spheres drawn. Picking must be on
+        /// when an item is built: one built before is pickable from its next
+        /// version. Other colliders, and hidden items, don't stop the ray.
         /// </summary>
-        public bool Raycast(Ray ray, out Pick pick, float maxDistance = Mathf.Infinity)
+        public bool Raycast(Ray ray, out DMPick pick)
         {
             pick = default;
+            bool found = false;
             bool backfaces = Physics.queriesHitBackfaces;
             Physics.queriesHitBackfaces = true;
             RaycastHit[] hits;
-            try { hits = Physics.RaycastAll(ray, maxDistance); }
+            try { hits = Physics.RaycastAll(ray, Mathf.Infinity); }
             finally { Physics.queriesHitBackfaces = backfaces; }
-            Array.Sort(hits, (a, b) => a.distance.CompareTo(b.distance));
+            Array.Sort(hits, (x, y) => x.distance.CompareTo(y.distance));
             foreach (var hit in hits)
-                if (TryPick(hit, out pick)) return true;
-            return false;
+                if (AddressOf(hit, out pick)) { found = true; break; }
+            if (PickPoint(ray, found ? pick.Distance : float.PositiveInfinity, out var point))
+            {
+                pick = point;
+                found = true;
+            }
+            return found;
         }
 
         /// <summary>
-        /// What a ray's hit (with Picking on) shows: the item, and the value
-        /// of its colour-by variable at the point hit. False if the hit isn't
-        /// on an item shown. Raycast finds the hit for you, from either side
-        /// of a surface.
+        /// Highlights what an address names, or stops (IDMPickSource): a point
+        /// or a line alone, or else (a surface cell) the whole item. Point and
+        /// line highlights last while that version of the item is shown, since
+        /// the same index means something else in another version; item
+        /// highlights last until turned off. At most 16 points or lines are
+        /// highlighted in each chunk of an item.
         /// </summary>
-        public bool TryPick(RaycastHit hit, out Pick pick)
+        public void SetHighlight(DMDataAddress a, bool on)
+        {
+            if (string.IsNullOrEmpty(a.Key)) return;
+            bool changed;
+            if (a.Kind == DMPickKind.Cell) changed = on ? _highlighted.Add(a.Key) : _highlighted.Remove(a.Key);
+            else
+            {
+                if (!_pairs.TryGetValue(a.Key, out var pair) || pair.Hash != a.Hash) return;   // not what's shown
+                if (!_elements.TryGetValue(a.Key, out var set)) _elements[a.Key] = set = new HashSet<long>();
+                long e = ElementKey(a);
+                changed = on ? set.Add(e) : set.Remove(e);
+            }
+            if (changed) ApplyColorRanges();
+        }
+
+        public bool IsHighlighted(DMDataAddress a)
+        {
+            if (string.IsNullOrEmpty(a.Key)) return false;
+            if (a.Kind == DMPickKind.Cell) return _highlighted.Contains(a.Key);
+            return _pairs.TryGetValue(a.Key, out var pair) && pair.Hash == a.Hash &&
+                   _elements.TryGetValue(a.Key, out var set) && set.Contains(ElementKey(a));
+        }
+
+        /// <summary>Highlights a whole item (by full key), or stops.</summary>
+        public void SetItemHighlight(string key, bool on)
+        {
+            if (key != null && (on ? _highlighted.Add(key) : _highlighted.Remove(key))) ApplyColorRanges();
+        }
+
+        /// <summary>Turns every highlight off.</summary>
+        public void ClearHighlights()
+        {
+            if (_highlighted.Count == 0 && _elements.Count == 0) return;
+            _highlighted.Clear();
+            _elements.Clear();
+            ApplyColorRanges();
+        }
+
+        // A highlighted point or line: its kind and index in one number.
+        private static long ElementKey(DMDataAddress a) =>
+            a.Kind == DMPickKind.Line ? (1L << 40) | (uint)a.Cell : (uint)a.Point;
+
+        // The address of a collider hit on a surface or tube chunk shown.
+        private bool AddressOf(RaycastHit hit, out DMPick pick)
         {
             pick = default;
             var go = hit.collider != null ? hit.collider.gameObject : null;
@@ -210,49 +252,141 @@ namespace ParaViewLink
             ChunkObject chunk = null;
             foreach (var c in pair.Front.Chunks)
                 if (c.Go == go) { chunk = c; break; }
-            if (chunk == null || !chunk.Renderer.enabled) return false;   // a hidden item
-            var shown = pair.Shown;
-            // ColorBy is the colormap's key, <project>/<variable>: give the variable.
-            string colorBy = shown?.ColorBy;
-            DMAddress.Split(key, out string project, out _, out _);
-            if (colorBy != null && colorBy.StartsWith(project + "/")) colorBy = colorBy.Substring(project.Length + 1);
-            pick = new Pick { Item = key, Point = hit.point, ColorBy = colorBy };
-            if (pick.ColorBy != null && TryValueAt(chunk, hit, out float v))
+            if (chunk == null || !chunk.Renderer.enabled || chunk.Map == null || chunk.Map.IsSprites) return false;
+            if (!HitTriangle(chunk, hit, out int t, out int i0, out int i1, out int i2, out Vector3 w)) return false;
+            var map = chunk.Map;
+            int r = map.RunOfTriangle(t);
+            if (r < 0) return false;
+            var address = new DMDataAddress { Key = key, Time = CurrentTime, Hash = pair.Hash, Cell = map.RunCell[r] };
+            int nearest = w.x >= w.y && w.x >= w.z ? i0 : w.y >= w.z ? i1 : i2;
+            if (map.LinePoints != null)
             {
-                // Vertices hold the value normalised to the range the mesh was built with.
-                pick.HasValue = true;
-                pick.Value = shown.ColorLo + v * (shown.ColorHi - shown.ColorLo);
+                // A tube: its line, and the line's point nearest the hit.
+                address.Kind = DMPickKind.Line;
+                int j = Mathf.Clamp((nearest - map.RunFirstVertex[r]) / KeyDataGeometry.TubeSides, 0, map.RunPointCount(r) - 1);
+                address.Point = map.LinePoints[map.RunPoints[r] + j];
             }
+            else
+            {
+                address.Kind = DMPickKind.Cell;
+                int P(int v) => map.VertexPoint != null ? map.VertexPoint[v] : v;
+                address.Points = new[] { P(i0), P(i1), P(i2) };
+                address.Weights = new[] { w.x, w.y, w.z };
+                address.Point = P(nearest);
+            }
+            pick = new DMPick { Address = address, WorldPoint = hit.point, Distance = hit.distance, Client = _client, Source = this };
             return true;
         }
 
-        /// <summary>Whether an item (by full key) is highlighted.</summary>
-        public bool IsHighlighted(string key) => key != null && _highlighted.Contains(key);
-
-        /// <summary>
-        /// Highlights an item (by full key), or stops: it is drawn blended
-        /// toward HighlightColor. It stays highlighted as time moves on, until
-        /// turned off or the item leaves the state.
-        /// </summary>
-        public void SetHighlight(string key, bool on)
+        // The triangle a hit is on, in the chunk's mesh, with its vertices and
+        // the hit's barycentric weights. PhysX's mesh cleaning can renumber a
+        // collider's triangles, so hit.triangleIndex is used only if the hit
+        // lies on that triangle; otherwise the mesh is searched.
+        private static bool HitTriangle(ChunkObject c, RaycastHit hit, out int t, out int i0, out int i1, out int i2,
+                                        out Vector3 w)
         {
-            if (key == null) return;
-            if (on ? _highlighted.Add(key) : _highlighted.Remove(key)) ApplyColorRanges();
+            t = -1; i0 = i1 = i2 = 0; w = default;
+            var mesh = c.Mesh;
+            if (mesh == null || !mesh.isReadable) return false;
+            Vector3 local = c.Go.transform.InverseTransformPoint(hit.point);
+            using (var data = Mesh.AcquireReadOnlyMeshData(mesh))
+            {
+                var md = data[0];
+                var vertices = md.GetVertexData<ScalarVertex>();
+                int triangles = md.GetSubMesh(0).indexCount / 3;
+                bool u16 = md.indexFormat == IndexFormat.UInt16;
+                var ix16 = u16 ? md.GetIndexData<ushort>() : default;
+                var ix32 = u16 ? default : md.GetIndexData<int>();
+                int Index(int k) => u16 ? ix16[k] : ix32[k];
+
+                // How far the hit is from triangle k, and its weights there.
+                float Off(int k, out Vector3 bw)
+                {
+                    Vector3 a = vertices[Index(3 * k)].Position, b = vertices[Index(3 * k + 1)].Position,
+                            d = vertices[Index(3 * k + 2)].Position;
+                    bw = Barycentric(local, a, b, d);
+                    Vector3 on = bw.x * a + bw.y * b + bw.z * d;
+                    float size = (a - b).magnitude + (b - d).magnitude + (d - a).magnitude;
+                    bool inside = bw.x >= -1e-3f && bw.y >= -1e-3f && bw.z >= -1e-3f;
+                    return inside ? (on - local).magnitude / Mathf.Max(size, 1e-12f) : float.PositiveInfinity;
+                }
+
+                int k0 = hit.triangleIndex;
+                if (k0 >= 0 && k0 < triangles && Off(k0, out w) < 0.01f) t = k0;
+                else
+                {
+                    float best = 0.01f;
+                    for (int k = 0; k < triangles; k++)
+                    {
+                        float off = Off(k, out var bw);
+                        if (off < best) { best = off; t = k; w = bw; }
+                    }
+                }
+                if (t < 0) return false;
+                i0 = Index(3 * t); i1 = Index(3 * t + 1); i2 = Index(3 * t + 2);
+                return true;
+            }
         }
 
-        /// <summary>Turns an item's highlight on or off; returns whether it's now on.</summary>
-        public bool ToggleHighlight(string key)
+        private static Vector3 Barycentric(Vector3 p, Vector3 a, Vector3 b, Vector3 c)
         {
-            SetHighlight(key, !IsHighlighted(key));
-            return IsHighlighted(key);
+            Vector3 v0 = b - a, v1 = c - a, v2 = p - a;
+            float d00 = Vector3.Dot(v0, v0), d01 = Vector3.Dot(v0, v1), d11 = Vector3.Dot(v1, v1);
+            float d20 = Vector3.Dot(v2, v0), d21 = Vector3.Dot(v2, v1);
+            float den = d00 * d11 - d01 * d01;
+            if (Mathf.Abs(den) < 1e-30f) return new Vector3(1, 0, 0);
+            float v = (d11 * d20 - d01 * d21) / den, u = (d00 * d21 - d01 * d20) / den;
+            return new Vector3(1 - v - u, v, u);
         }
 
-        /// <summary>Turns every highlight off.</summary>
-        public void ClearHighlights()
+        // The nearest point sphere along a ray, closer than `limit` (world
+        // distance): a ray-to-point test over each sprite chunk's centres.
+        private bool PickPoint(Ray ray, float limit, out DMPick pick)
         {
-            if (_highlighted.Count == 0) return;
-            _highlighted.Clear();
-            ApplyColorRanges();
+            pick = default;
+            bool found = false;
+            foreach (var kv in _pairs)
+            {
+                var pair = kv.Value;
+                if (pair.Shown == null || !pair.Shown.Sprites) continue;
+                foreach (var c in pair.Front.Chunks)
+                {
+                    var map = c.Map;
+                    if (map == null || !map.IsSprites || !c.Renderer.enabled) continue;
+                    var toLocal = c.Go.transform.worldToLocalMatrix;
+                    Vector3 o = toLocal.MultiplyPoint3x4(ray.origin), dir = toLocal.MultiplyVector(ray.direction);
+                    float scale = dir.magnitude;   // local units per world unit (the scale is uniform)
+                    if (scale < 1e-20f) continue;
+                    dir /= scale;
+                    float radius = pair.Shown.PointRadius;
+                    for (int i = 0; i < map.Centers.Length; i++)
+                    {
+                        Vector3 to = map.Centers[i] - o;
+                        float along = Vector3.Dot(to, dir);
+                        if (along < 0) continue;
+                        float r = map.Radii != null && map.Radii[i] > 0 ? map.Radii[i] : radius;
+                        float d2 = (to - along * dir).sqrMagnitude;
+                        if (d2 > r * r) continue;
+                        float world = (along - Mathf.Sqrt(r * r - d2)) / scale;   // where the ray enters the sphere
+                        if (world >= limit) continue;
+                        limit = world;
+                        found = true;
+                        pick = new DMPick
+                        {
+                            Address = new DMDataAddress
+                            {
+                                Key = kv.Key, Time = CurrentTime, Hash = pair.Hash,
+                                Kind = DMPickKind.Point, Point = map.FirstPoint + i, Cell = -1,
+                            },
+                            WorldPoint = ray.GetPoint(Mathf.Max(world, 0)),
+                            Distance = Mathf.Max(world, 0),
+                            Client = _client,
+                            Source = this,
+                        };
+                    }
+                }
+            }
+            return found;
         }
 
         /// <summary>Moves every client of the state to time t.</summary>
@@ -282,8 +416,9 @@ namespace ParaViewLink
             public GameObject Go;
             public MeshRenderer Renderer;
             public Mesh Mesh;
-            public bool Sprites;       // points: never pickable
+            public bool Sprites;       // points: picked by a ray-to-point test, not a collider
             public Task Bake;          // baking Mesh for a collider, on a worker thread
+            public PickMap Map;        // while picking: its stored cells and points (KeyDataGeometry)
         }
 
         // An item's front or back buffer: its transform, and its chunks as children.
@@ -300,6 +435,7 @@ namespace ParaViewLink
             public GameObject Parent;
             public MeshInstance Front, Back;
             public BuiltMesh Shown;
+            public Hash128 Hash;       // the version shown, from its batch's manifest
 
             public void Swap()
             {
@@ -323,6 +459,8 @@ namespace ParaViewLink
         private readonly Dictionary<string, bool> _visible = new Dictionary<string, bool>();
         private readonly Dictionary<GameObject, string> _itemByObject = new Dictionary<GameObject, string>();
         private readonly HashSet<string> _highlighted = new HashSet<string>();
+        // Highlighted points and lines (ElementKey) of the version shown, per item.
+        private readonly Dictionary<string, HashSet<long>> _elements = new Dictionary<string, HashSet<long>>();
         // Meshes replaced while a bake still read them; destroyed when it ends.
         private readonly List<(Task bake, Mesh mesh)> _orphans = new List<(Task, Mesh)>();
         private Material _solidMaterial, _solidPointMaterial;
@@ -563,6 +701,7 @@ namespace ParaViewLink
             // Meshes that get colliders stay within what PhysX can cook.
             int maxChunkVertices = picking ? Math.Min(MaxChunkVertices, KeyDataGeometry.PickingMaxVertices) : MaxChunkVertices;
             int maxChunkIndices = picking ? KeyDataGeometry.PickingMaxIndices : KeyDataGeometry.MaxChunkIndices;
+            bool pickMaps = picking;
             _pendingBatch = b;
             _pendingBuild = Task.Run(() =>
             {
@@ -578,7 +717,7 @@ namespace ParaViewLink
                         range = new Vector2(cm.Min, cm.Max);
                     float r = kd.Topology == DMTopology.Points ? pointR : lineR;
                     BuiltMesh m;
-                    try { m = KeyDataGeometry.Build(w.Key, kd, r, range, maxChunkVertices, maxChunkIndices); }
+                    try { m = KeyDataGeometry.Build(w.Key, kd, r, range, maxChunkVertices, maxChunkIndices, pickMaps); }
                     finally { kd.Native.Dispose(); }   // the native bytes are no longer needed
                     if (m != null)
                     {
@@ -632,6 +771,7 @@ namespace ParaViewLink
                     SafeDestroy(pair.Parent);
                     _pairs.Remove(key);
                     _highlighted.Remove(key);
+                    _elements.Remove(key);
                 }
                 else if (type == "Visibility") _visible.Remove(project + "/KeyData/" + name);
                 else if (type == "Colormap") _colormaps.Remove(ColormapKey(project, name));
@@ -660,6 +800,8 @@ namespace ParaViewLink
 
             // 3. Meshes into back buffers, then reveal everything together.
             var swapped = new List<MeshPair>();
+            var manifest = new Dictionary<string, Hash128>();
+            foreach (var kv in b.Manifest) manifest[kv.Key] = kv.Value;
             if (!task.IsFaulted)
             {
                 var built = task.Result;
@@ -683,6 +825,7 @@ namespace ParaViewLink
                             FreshMesh(chunk);
                             chunk.Sprites = m.Sprites;
                             Upload(chunk.Mesh, m.Chunks[i], keepReadable: picking && !m.Sprites);
+                            chunk.Map = m.Chunks[i].Pick;
                             chunk.Renderer.sharedMaterial = material;
                             chunk.Renderer.shadowCastingMode = m.Sprites ? ShadowCastingMode.Off : ShadowCastingMode.On;
                         }
@@ -693,6 +836,10 @@ namespace ParaViewLink
                         // KeyData are dropped once uploaded.
                         pair.Shown = new BuiltMesh { Name = m.Name, ColorBy = m.ColorBy, ColorLo = m.ColorLo, ColorHi = m.ColorHi,
                                                      Sprites = m.Sprites, PointRadius = m.PointRadius };
+                        // A new version: indices of the old one name other points and lines.
+                        manifest.TryGetValue(m.Name, out var hash);
+                        if (hash != pair.Hash) _elements.Remove(m.Name);
+                        pair.Hash = hash;
                         swapped.Add(pair);
                     }
                     catch (Exception e)
@@ -793,49 +940,47 @@ namespace ParaViewLink
                 if (s != null && s.Sprites) _block.SetFloat(PointRadiusId, s.PointRadius);
                 _block.SetFloat(HighlightId, _highlighted.Contains(kv.Key) ? HighlightAmount : 0f);
                 _block.SetColor(HighlightColorId, HighlightColor);
-                foreach (var c in p.Front.Chunks) c.Renderer.SetPropertyBlock(_block);
+                _block.SetFloat(HighlightElementId, HighlightAmount);
+                _elements.TryGetValue(kv.Key, out var elements);
+                foreach (var c in p.Front.Chunks)
+                {
+                    int n = elements != null && c.Map != null ? HighlightRanges(c.Map, elements, _ranges) : 0;
+                    _block.SetVectorArray(HighlightRangesId, _ranges);
+                    _block.SetFloat(HighlightRangeCountId, n);
+                    c.Renderer.SetPropertyBlock(_block);
+                }
             }
         }
 
-        // The colour-by value (normalised, as stored) at a hit on a chunk's
-        // collider: its triangle's three vertices, weighted by the hit's
-        // barycentric coordinates.
-        private static bool TryValueAt(ChunkObject c, RaycastHit hit, out float value)
+        // The vertex ranges of a chunk's highlighted points (4 vertices each)
+        // and lines (TubeSides vertices a point), 16 at most (the shaders' limit).
+        private static int HighlightRanges(PickMap map, HashSet<long> elements, Vector4[] ranges)
         {
-            value = 0f;
-            var mesh = c.Mesh;
-            int t = hit.triangleIndex;
-            if (mesh == null || c.Sprites || !mesh.isReadable || t < 0 || 3L * t + 2 >= mesh.GetIndexCount(0)) return false;
-            using (var data = Mesh.AcquireReadOnlyMeshData(mesh))
+            int n = 0;
+            foreach (long e in elements)
             {
-                var md = data[0];
-                var vertices = md.GetVertexData<ScalarVertex>();
-                int i0, i1, i2;
-                if (md.indexFormat == IndexFormat.UInt16)
+                if (n == ranges.Length) break;
+                if (e >> 40 == 0)
                 {
-                    var ix = md.GetIndexData<ushort>();
-                    i0 = ix[3 * t]; i1 = ix[3 * t + 1]; i2 = ix[3 * t + 2];
+                    int p = (int)e - map.FirstPoint;
+                    if (map.IsSprites && p >= 0 && p < map.Centers.Length) ranges[n++] = new Vector4(4 * p, 4 * p + 4, 0, 0);
                 }
-                else
+                else if (map.LinePoints != null)
                 {
-                    var ix = md.GetIndexData<int>();
-                    i0 = ix[3 * t]; i1 = ix[3 * t + 1]; i2 = ix[3 * t + 2];
+                    int cell = (int)(e & 0xffffffffL);
+                    int r = Array.IndexOf(map.RunCell, cell);
+                    if (r >= 0)
+                        ranges[n++] = new Vector4(map.RunFirstVertex[r],
+                                                  map.RunFirstVertex[r] + map.RunPointCount(r) * KeyDataGeometry.TubeSides, 0, 0);
                 }
-                if (i0 >= vertices.Length || i1 >= vertices.Length || i2 >= vertices.Length) return false;
-                ScalarVertex a = vertices[i0], b = vertices[i1], d = vertices[i2];
-                Vector3 w = hit.barycentricCoordinate;
-                // PhysX's mesh cleaning can drop degenerate triangles, so the
-                // collider's triangle numbers may not be the mesh's: use this
-                // triangle only if the hit is on it.
-                Vector3 onTriangle = w.x * a.Position + w.y * b.Position + w.z * d.Position;
-                Vector3 local = c.Go.transform.InverseTransformPoint(hit.point);
-                float size = (a.Position - b.Position).magnitude + (b.Position - d.Position).magnitude + (d.Position - a.Position).magnitude;
-                if ((onTriangle - local).magnitude > 0.01f * size + 1e-5f) return false;
-                value = w.x * a.Value + w.y * b.Value + w.z * d.Value;
-                return true;
             }
+            return n;
         }
 
+        private readonly Vector4[] _ranges = new Vector4[16];
+        private static readonly int HighlightRangesId = Shader.PropertyToID("_HighlightRanges");
+        private static readonly int HighlightRangeCountId = Shader.PropertyToID("_HighlightRangeCount");
+        private static readonly int HighlightElementId = Shader.PropertyToID("_HighlightElement");
         private static readonly int HighlightId = Shader.PropertyToID("_Highlight");
         private static readonly int HighlightColorId = Shader.PropertyToID("_HighlightColor");
         private static readonly int ColorScaleId = Shader.PropertyToID("_ColorScale");

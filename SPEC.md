@@ -1516,11 +1516,12 @@ app shows the data where its scene puts it.
 
 ## 17. Data access and picking
 
-**Status: design** (2026-11-30). Steps 1 and 2 of 17.8 are built
+**Status: design** (2026-11-30). Steps 1 to 3 of 17.8 are built
 (2026-11-30): a DM answers `GET_INFO` and `GET_VALUES` from its store, for
 networked and in-process clients, and sets `WELCOME` capability bit 3; the C
 API (`dm_get_info`, `dm_get_values`), `DMClient` and the shared picking types
-are in place. `dm_fetch` waits for `FETCH` (step 6). The rest is design.
+are in place, and PVLink's `MeshReceiver` is a pick source. `dm_fetch`
+waits for `FETCH` (step 6). The rest is design.
 
 ### 17.1 Goals
 
@@ -1778,15 +1779,19 @@ stored indices:
 - **PVLink** (`MeshReceiver`):
   - **Points** are picked by a ray-to-point test over the item's positions,
     kept while picking is on (12 bytes a point), with no colliders. The nearest
-    point whose drawn sphere the ray passes through wins. A point is
-    highlighted alone, by a per-point flag in the sprite shader.
-  - **Lines** become one object per polyline (renderer and collider), so one
-    line is highlighted alone and its address names it. Hundreds of objects
-    are fine; an item of tens of thousands of lines stays one mesh, and
-    highlighting it highlights the item.
-  - **Surfaces** keep their colliders. Chunks keep a vertex-to-point table
-    while picking is on, so a hit triangle maps back to stored points and its
-    cell.
+    point whose drawn sphere the ray passes through wins.
+  - **Lines** stay one mesh (tubes); their colliders find the triangle hit,
+    and the line and its nearest point follow from small per-chunk tables
+    (each line's first triangle and vertex, and its stored points).
+  - **Surfaces** keep their colliders. Chunks keep each cell's first triangle
+    and, when chunking renumbered them, a vertex-to-point table, so a hit
+    triangle maps back to its cell and stored points.
+  - **Highlighting** a point or a line is by vertex range, in the shaders: a
+    point's 4 sprite vertices, a line's tube vertices, up to 16 ranges in each
+    chunk, set per renderer. No object per line, so nothing extra is built or
+    drawn per time step (chosen 2026-11-30 over one object per line). Point and
+    line highlights last while their version is shown; a surface cell
+    highlights the whole item.
   - Its own `Raycast`, `TryPick` and highlight calls (built 2026-11-30) become
     the source's.
 - **ABR** already picks in stored indices: a glyph's id is its point's index
@@ -1843,9 +1848,12 @@ a style change needs it. With 17.3 it doesn't have to.
    `DMPicking.cs`; `test_capi_data_access`). `DMPicker` reads the mouse with
    the Input System when the project has it (define `DM_INPUT_SYSTEM`), else
    the old input manager.
-3. **PVLink's source**: ray-to-point picking and per-point highlighting for
-   points, one object per line, vertex-to-point tables. The PVLink example
-   uses `DMPicker` and `ReportValues`.
+3. **PVLink's source**: ray-to-point picking for points, per-chunk tables
+   from triangles to cells and points, highlighting by vertex range. The PVLink
+   example uses `DMPicker` and `ReportValues`. *Done 2026-11-30*, checked
+   against the fire-plume bake: a particle, a streamline point and a slice hit
+   each map to the stored point, line or cell (positions read back with
+   `GET_VALUES` land on the hit), and highlights draw only what was picked.
 4. **ABR's source**, with `ABRPicker` and `ABRPickHandler` kept over it; the
    ABR example uses `DMPicker` and `ReportValues`, and reports what PVLink's
    does for the same data.

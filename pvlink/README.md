@@ -64,7 +64,7 @@ app on a state steps through time together.
 | `BaseScalarMaterial` | | Material with the ScalarField shader (`Materials/M_ScalarField.mat`); one copy per colored variable. |
 | `BasePointMaterial`, `PointSize`, `LineWidth` | | Points drawn as sprites, and line radius, as fractions of the domain diagonal. |
 | `MaxChunkVertices` | 4,000,000 | Bigger items are split into chunks (fits Quest's 128 MB buffer limit). |
-| `picking` | off | Give each mesh a collider so it can be picked with a ray (`TryPick`, `TryGetItem`). |
+| `picking` | off | Make what's shown pickable (`Raycast`): colliders for surfaces and tubes, and maps back to the stored cells and points. Items built before it was turned on become pickable with their next version. |
 | `HighlightColor` / `HighlightAmount` | red / 0.6 | What highlighted items are blended toward, and how far. |
 | `VerboseLogging` | off | Per-message logging. |
 
@@ -72,12 +72,21 @@ From code: `Play()`, `Pause()`, `Step(n)`, `ListStates()` and `SetState(name)`,
 plus `Time`, `CurrentState`, `IsConnected` and the underlying `Client`
 (`DMClient`).
 
-Picking, with `picking` on: `TryPick(hit, out pick)` takes a `Physics.Raycast`
-hit and gives the item (`pick.Item`, its full key), the point, and the value of
-the item's colour-by variable there (`pick.ColorBy`, `pick.Value`, when
-`pick.HasValue`). `SetHighlight(key, on)`, `ToggleHighlight(key)` and
-`ClearHighlights()` highlight whole items; a highlight stays on as time moves
-on. Points aren't pickable.
+Picking (SPEC.md 17), with `picking` on: `MeshReceiver` is an `IDMPickSource`,
+so a `DMPicker` (DataManager package) picks it with the mouse or any ray and
+hands each pick to its `DMPickHandler`s. `Raycast(ray, out DMPick pick)` gives
+the nearest item along a ray as a data address in the KeyData's own indices:
+a **point** (a particle, by a ray-to-point test against the spheres drawn), a
+**line** (a streamline, with its point nearest the hit) or a surface **cell**
+(the triangle's three points and the hit's weights on them). Surfaces and tubes
+are hit from either side. Values come from the DataManager
+(`pick.Client.GetValuesAsync(pick.Address, ...)`), not from the mesh.
+
+`SetHighlight(address, on)` highlights a point or a line alone (up to 16 in each
+chunk, in the shader; they last while that version of the item is shown), or
+for a surface cell the whole item (until turned off). `SetItemHighlight(key,
+on)` highlights a whole item; `ClearHighlights()` turns them all off.
+`HighlightColor` and `HighlightAmount` set how highlights look.
 
 ## Ports and discovery
 

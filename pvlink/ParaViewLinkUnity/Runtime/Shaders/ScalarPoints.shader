@@ -43,6 +43,24 @@ Shader "ParaViewLink/ScalarPoints"
     float  _Specular;
     CBUFFER_END
 
+    // Highlighted vertex ranges (SPEC.md 17.6), set per renderer: x the first
+    // vertex, y one past the last, _HighlightRangeCount of them (16 at most).
+    // Outside the constant buffer: arrays can't be declared as properties.
+    float4 _HighlightRanges[16];
+    float  _HighlightRangeCount;
+    float  _HighlightElement;   // how far a highlighted range is blended
+
+    float InHighlight(uint id)
+    {
+        float v = (float)id, h = 0.0;
+        for (int i = 0; i < 16; i++)
+        {
+            if (i >= (int)_HighlightRangeCount) break;
+            if (v >= _HighlightRanges[i].x && v < _HighlightRanges[i].y) h = 1.0;
+        }
+        return h;
+    }
+
     struct Attributes
     {
         float4 positionOS : POSITION;    // the point's centre
@@ -59,6 +77,7 @@ Shader "ParaViewLink/ScalarPoints"
         float3 centerWS   : TEXCOORD1;
         float  radiusWS   : TEXCOORD2;
         float  scalar     : TEXCOORD3;
+        float  highlight  : TEXCOORD4;   // 1 in a highlighted range (a point's 4 vertices)
         UNITY_VERTEX_OUTPUT_STEREO
     };
 
@@ -81,6 +100,7 @@ Shader "ParaViewLink/ScalarPoints"
         OUT.centerWS = centerWS;
         OUT.radiusWS = radiusWS;
         OUT.scalar   = IN.value * _ColorScale + _ColorOffset;
+        OUT.highlight = InHighlight(IN.vertexID);
         return OUT;
     }
 
@@ -130,7 +150,7 @@ Shader "ParaViewLink/ScalarPoints"
                 half3 albedo = SAMPLE_TEXTURE2D(_Colormap, sampler_Colormap,
                                                 float2(saturate(IN.scalar), 0.5)).rgb;
                 // Picked: blended toward the highlight colour.
-                albedo = lerp(albedo, _HighlightColor.rgb, _Highlight);
+                albedo = lerp(albedo, _HighlightColor.rgb, max(_Highlight, IN.highlight * _HighlightElement));
 
                 InputData id = (InputData)0;
                 id.positionWS      = positionWS;

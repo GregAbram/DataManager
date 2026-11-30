@@ -67,11 +67,30 @@ Shader "ParaViewLink/ScalarFieldLit"
             float  _Specular;
             CBUFFER_END
 
+            // Highlighted vertex ranges (SPEC.md 17.6), set per renderer: x the first
+            // vertex, y one past the last, _HighlightRangeCount of them (16 at most).
+            // Outside the constant buffer: arrays can't be declared as properties.
+            float4 _HighlightRanges[16];
+            float  _HighlightRangeCount;
+            float  _HighlightElement;   // how far a highlighted range is blended
+
+            float InHighlight(uint id)
+            {
+                float v = (float)id, h = 0.0;
+                for (int i = 0; i < 16; i++)
+                {
+                    if (i >= (int)_HighlightRangeCount) break;
+                    if (v >= _HighlightRanges[i].x && v < _HighlightRanges[i].y) h = 1.0;
+                }
+                return h;
+            }
+
             struct Attributes
             {
                 float4 positionOS : POSITION;
                 float3 normalOS   : NORMAL;
                 float  value      : TEXCOORD0;   // colour-by value, normalised at build
+                uint   vertexID   : SV_VertexID;
                 UNITY_VERTEX_INPUT_INSTANCE_ID
             };
 
@@ -81,6 +100,7 @@ Shader "ParaViewLink/ScalarFieldLit"
                 float3 positionWS  : TEXCOORD0;
                 float3 normalWS    : TEXCOORD1;
                 float  scalar      : TEXCOORD2;
+                float  highlight   : TEXCOORD3;   // 1 in a highlighted range
                 UNITY_VERTEX_OUTPUT_STEREO
             };
 
@@ -94,6 +114,7 @@ Shader "ParaViewLink/ScalarFieldLit"
                 OUT.positionWS  = vpi.positionWS;
                 OUT.normalWS    = TransformObjectToWorldNormal(IN.normalOS);
                 OUT.scalar      = IN.value * _ColorScale + _ColorOffset;
+                OUT.highlight   = InHighlight(IN.vertexID);
                 return OUT;
             }
 
@@ -102,7 +123,7 @@ Shader "ParaViewLink/ScalarFieldLit"
                 half3 albedo = SAMPLE_TEXTURE2D(_Colormap, sampler_Colormap,
                                                 float2(saturate(IN.scalar), 0.5)).rgb;
                 // Picked: blended toward the highlight colour.
-                albedo = lerp(albedo, _HighlightColor.rgb, _Highlight);
+                albedo = lerp(albedo, _HighlightColor.rgb, max(_Highlight, IN.highlight * _HighlightElement));
 
                 // Two-sided: a back face is lit with its normal flipped, so the
                 // inside of a surface shades like the outside.
