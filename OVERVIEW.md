@@ -113,7 +113,6 @@ All are on GitHub under GregAbram.
 | [ABRAR](https://github.com/GregAbram/ABRAR) | Locator + ABR | README |
 | [PVBridge](https://github.com/GregAbram/PVBridge) | pvbridge (Python into a live ParaView GUI) and the voice server | HANDOFF, voice/README, SPEC-pvlink-voice |
 | [PVPlugins](https://github.com/GregAbram/PVPlugins) | ParaView plugins: Molar Point Sampler, AdvectionSampler, the fire-plume test data generator | README |
-| [SharedAR](https://github.com/GregAbram/SharedAR) | Earlier content-agnostic shared-AR viewer; not kept up to date | |
 
 Apps pin each package by full commit hash in `Packages/manifest.json`.
 
