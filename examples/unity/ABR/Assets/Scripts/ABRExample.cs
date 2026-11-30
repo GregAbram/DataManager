@@ -24,9 +24,17 @@ public class ABRExample : MonoBehaviour
         engine.Config.dataManager.store = ExampleView.LocalStore ?? "";
         // A store and an address: the store caches that DataManager.
         engine.Config.dataManager.cache = engine.Config.dataManager.store.Length > 0 && ExampleView.SavedHost.Length > 0;
-        // Nothing here picks, and colliders take most of an update for large
-        // data. An app that picks sets ABREngine.Instance.Picking while it does.
-        engine.Config.picking = false;
+        // Picking: right-click a surface, glyph or line to highlight it and see
+        // what it is. Off on Quest, where there's no mouse; colliders also take
+        // most of an update for large data.
+        engine.Config.picking = Application.platform != RuntimePlatform.Android;
+        ABRExamplePickHandler picks = null;
+        if (engine.Config.picking)
+        {
+            picks = gameObject.AddComponent<ABRExamplePickHandler>();
+            var picker = gameObject.AddComponent<ABRPicker>();
+            picker.listeners.Add(gameObject);
+        }
 
         var view = FindAnyObjectByType<ExampleView>();
         view.AddressEntered += (host, port) => engine.SetDataSource(new ABRConfig.DataManagerOptions
@@ -39,7 +47,7 @@ public class ABRExample : MonoBehaviour
         });
 
         view.Note = () => engine.DataSource?.Client?.UpstreamStatus is DMUpstreamStatus s && !s.IsOnline
-            ? ExampleView.OfflineNote(s.Offline) : "";
+            ? ExampleView.OfflineNote(s.Offline) : picks?.Last ?? "";
 
         // States: the thumbstick's up and down on Quest, < and > elsewhere.
         view.StateNames = () => engine.DataSource?.StateNames ?? new string[0];

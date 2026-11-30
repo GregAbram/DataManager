@@ -650,11 +650,28 @@ namespace IVLab.ABREngine
             colliders = new GameObject("Glyph Colliders");
             colliders.transform.SetParent(currentGameObject.transform, false);
             
-            // One collider object per glyph: only while picking (ABREngine.Picking).
+            // One collider object per glyph drawn: only while picking
+            // (ABREngine.Picking), and not for glyphs Glyph Density (or
+            // GlyphLod's thinning) left out, so only what's drawn can be
+            // picked. Each renderer samples on its own: a glyph any of them
+            // draws counts.
             if (positions != null && ABREngine.Instance.Picking)
             {
+                bool[] drawn = new bool[positions.Length];
+                for (int r = 0; r < renderers.transform.childCount; r++)
+                {
+                    InstancedMeshRenderer imr = renderers.transform.GetChild(r).GetComponent<InstancedMeshRenderer>();
+                    Vector4[] info = imr?.renderInfo;
+                    if (info == null)
+                        continue;
+                    for (int i = 0; i < Math.Min(info.Length, drawn.Length); i++)
+                        drawn[i] |= info[i].w >= 0;
+                }
+
                 for (int i = 0; i < positions.Length; i++)
                 {
+                    if (!drawn[i])
+                        continue;
                     Vector3 p = positions[i];
                     GameObject colliderObj = new GameObject();
                     colliderObj.transform.SetPositionAndRotation(Vector3.zero, Quaternion.identity);

@@ -49,6 +49,13 @@ timestep. The time is the DataManager's, so a slider in one app moves the
 others too. On Quest, the right thumbstick steps through the timesteps: right
 for the next, left for the previous; holding it repeats.
 
+In the Editor and desktop builds, **right-click** picks. PVLink logs the item
+picked and shows it on the status line. ABR toggles the highlight (red) on the
+surface, glyph or line clicked and shows what it was on the status line, with
+the coloring scalar's value at that point for a triangle surface. ABR does this
+with `ABRPicker` (in ABREngine) and `ABRExamplePickHandler`. Picking is off on
+Quest.
+
 ## Without a DataManager
 
 An app with a store of its own serves it itself (the internal DataManager), with
