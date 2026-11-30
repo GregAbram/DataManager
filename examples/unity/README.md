@@ -53,11 +53,10 @@ In the Editor and desktop builds, **right-click** picks. PVLink uses the
 DataManager package's `DMPicker` with the shared `ReportValues` handler
 (`com.tacc.dmexample`): it toggles the highlight (red) on the particle,
 streamline or surface clicked, and reports every array's value there, read
-from the DataManager, on the status line and in the console. ABR toggles the highlight (red) on the
-surface, glyph or line clicked and shows what it was on the status line, with
-the coloring scalar's value at that point for a triangle surface. ABR does this
-with `ABRPicker` (in ABREngine) and `ABRExamplePickHandler`. Picking is off on
-Quest.
+from the DataManager, on the status line and in the console. ABR does the
+same with the same two components, picking glyphs, ribbons and surfaces through
+the engine's `ABRPickSource`; the same particle or streamline gives the same
+report in both. Picking is off on Quest.
 
 ## Without a DataManager
 

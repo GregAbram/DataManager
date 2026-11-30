@@ -13,6 +13,7 @@ namespace IVLab.ABREngine
     /// listener's <see cref="ABRPickHandler"/>. Needs colliders, so it only
     /// finds anything while <c>ABREngine.Instance.Picking</c> is on.
     /// </summary>
+    [Obsolete("Use DataManager.DMPicker: ABREngine's ABRPickSource gives data addresses shared with PVLink (SPEC.md 17.6).")]
     public class ABRPicker : MonoBehaviour
     {
         public List<GameObject> listeners = new List<GameObject>();
@@ -32,6 +33,7 @@ namespace IVLab.ABREngine
             public RawDataset dataset;
         };
 
+        [Obsolete("Use DataManager.DMPickHandler (SPEC.md 17.6).")]
         public class ABRPickHandler : MonoBehaviour
         {
             public virtual  void onPick(ABRPick pick) { Debug.Log("baseclass pick"); }

@@ -51,6 +51,11 @@ namespace IVLab.ABREngine
         /// <summary>Time of the batch currently shown.</summary>
         public double CurrentTime { get; private set; }
 
+        /// <summary>The version (hash) of an item shown, from its batch's
+        /// manifest; default if it isn't shown. Picks name it (SPEC.md 17.2).</summary>
+        public Hash128 VersionOf(string key) => key != null && _versions.TryGetValue(key, out var h) ? h : default;
+        private Dictionary<string, Hash128> _versions = new Dictionary<string, Hash128>();
+
         /// <summary>Time range of the data the state uses (NaN until known).</summary>
         public double MinTime { get; private set; } = double.NaN;
         public double MaxTime { get; private set; } = double.NaN;
@@ -475,6 +480,9 @@ namespace IVLab.ABREngine
             _pendingVisAssets = null;
 
             CurrentTime = b.Time;
+            var versions = new Dictionary<string, Hash128>();
+            foreach (var kv in b.Manifest) versions[kv.Key] = kv.Value;
+            _versions = versions;
             Client.Ack(b);
         }
 

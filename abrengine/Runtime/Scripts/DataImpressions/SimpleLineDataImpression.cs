@@ -825,10 +825,28 @@ namespace IVLab.ABREngine
 
             int arrayOffset = which / 32;
             int bitOffset = which % 32;
+            if (arrayOffset < 0 || arrayOffset >= lineResources.hiliteFlags.Length) return;
 
-            lineResources.hiliteFlags[arrayOffset] = lineResources.hiliteFlags[arrayOffset] ^ (1 << bitOffset);
+            lineResources.hiliteFlags[arrayOffset] &= ~(1 << bitOffset);   // cleared, not toggled
 
             RenderHints.StyleChanged = true;     
+        }
+
+        /// <summary>Whether line `which` is highlighted.</summary>
+        public bool isHilited(int which)
+        {
+            var flags = (RenderInfo as SimpleLineRenderInfo)?.hiliteFlags;
+            int arrayOffset = which / 32;
+            return flags != null && which >= 0 && arrayOffset < flags.Length && (flags[arrayOffset] & (1 << (which % 32))) != 0;
+        }
+
+        /// <summary>Turns every line's highlight off.</summary>
+        public void clearAllHilites()
+        {
+            var flags = (RenderInfo as SimpleLineRenderInfo)?.hiliteFlags;
+            if (flags == null) return;
+            System.Array.Clear(flags, 0, flags.Length);
+            RenderHints.StyleChanged = true;
         }
 
         void onDestroy()

@@ -775,6 +775,24 @@ namespace IVLab.ABREngine
             RenderHints.StyleChanged = true;
         }        
         
+        /// <summary>Whether glyph `which` (its point) is highlighted.</summary>
+        public bool isHilited(int which)
+        {
+            var flags = (RenderInfo as SimpleGlyphRenderInfo)?.hiliteFlags;
+            int arrayOffset = which / 32;
+            return flags != null && which >= 0 && arrayOffset < flags.Length && (flags[arrayOffset] & (1 << (which % 32))) != 0;
+        }
+
+        /// <summary>Turns every glyph's highlight off.</summary>
+        public void clearAllHilites(EncodedGameObject currentGameObject)
+        {
+            var flags = (RenderInfo as SimpleGlyphRenderInfo)?.hiliteFlags;
+            if (flags == null) return;
+            for (int w = 0; w < flags.Length; w++)
+                for (int b = 0; flags[w] != 0 && b < 32; b++)
+                    if ((flags[w] & (1 << b)) != 0) clearHilite(currentGameObject, 32 * w + b);
+        }
+
         public void setHilite(EncodedGameObject currentGameObject, int which)
         {
             GameObject renderers = currentGameObject.transform.Find("Glyph Renderers").gameObject;

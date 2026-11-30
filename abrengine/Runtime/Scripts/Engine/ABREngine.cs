@@ -351,6 +351,8 @@ namespace IVLab.ABREngine
         
         protected override void Awake()
         {
+            // Picking shared with other renderers (SPEC.md 17.6): DMPicker finds it here.
+            if (GetComponent<ABRPickSource>() == null) gameObject.AddComponent<ABRPickSource>();
             if (! Config)
                 Config = ABRConfig.Instance;
                 

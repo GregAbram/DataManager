@@ -24,16 +24,19 @@ public class ABRExample : MonoBehaviour
         engine.Config.dataManager.store = ExampleView.LocalStore ?? "";
         // A store and an address: the store caches that DataManager.
         engine.Config.dataManager.cache = engine.Config.dataManager.store.Length > 0 && ExampleView.SavedHost.Length > 0;
-        // Picking: right-click a surface, glyph or line to highlight it and see
-        // what it is. Off on Quest, where there's no mouse; colliders also take
-        // most of an update for large data.
+        // Picking: right-click a glyph, ribbon or surface. The DataManager
+        // package's DMPicker finds ABR's pick source on the engine, and the
+        // shared ReportValues handler (com.tacc.dmexample) highlights what was
+        // picked and reports every array's value there, read from the
+        // DataManager, as in the PVLink example (SPEC.md 17). Off on Quest,
+        // where there's no mouse; colliders also take most of an update for
+        // large data.
         engine.Config.picking = Application.platform != RuntimePlatform.Android;
-        ABRExamplePickHandler picks = null;
+        ReportValues picks = null;
         if (engine.Config.picking)
         {
-            picks = gameObject.AddComponent<ABRExamplePickHandler>();
-            var picker = gameObject.AddComponent<ABRPicker>();
-            picker.listeners.Add(gameObject);
+            picks = gameObject.AddComponent<ReportValues>();
+            gameObject.AddComponent<DMPicker>().Handlers.Add(gameObject);
         }
 
         var view = FindAnyObjectByType<ExampleView>();

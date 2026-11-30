@@ -220,11 +220,12 @@ engine's `Data` child turns the data so ParaView +Z is up
 **Picking:** `ABREngine.Instance.Picking` gives surfaces, ribbons and glyphs
 colliders: a mesh collider for each surface and ribbon, and a small sphere for
 each glyph drawn (not for glyphs Glyph Density or GlyphLod leave out).
-`ABRPicker` casts a ray on a mouse click and hands the hit
-(the data impression, the dataset, the glyph or line, or the triangle and its
-barycentric weights) to `ABRPickHandler` listeners. The handlers can highlight
-what was picked (`toggleHilite`) or read its data (`SurfaceDatasetAccessor`).
-The ABR example uses it; the AR apps don't pick yet.
+The engine carries an `ABRPickSource` (SPEC.md 17.6), so the DataManager
+package's `DMPicker` picks ABR as it picks PVLink: a glyph as its point, a ribbon
+as its line and nearest point, a surface as its cell, all in the KeyData's
+stored indices, and highlights by address. The older `ABRPicker` and
+`ABRPickHandler` remain for existing scenes, marked obsolete. The ABR example
+picks with `DMPicker` and `ReportValues`; the AR apps don't pick yet.
 
 **Glyph performance:**
 - Only the glyphs **Glyph Density** keeps are sent to the GPU.

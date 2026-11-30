@@ -1516,11 +1516,12 @@ app shows the data where its scene puts it.
 
 ## 17. Data access and picking
 
-**Status: design** (2026-11-30). Steps 1 to 3 of 17.8 are built
+**Status: design** (2026-11-30). Steps 1 to 4 of 17.8 are built
 (2026-11-30): a DM answers `GET_INFO` and `GET_VALUES` from its store, for
 networked and in-process clients, and sets `WELCOME` capability bit 3; the C
 API (`dm_get_info`, `dm_get_values`), `DMClient` and the shared picking types
-are in place, and PVLink's `MeshReceiver` is a pick source. `dm_fetch`
+are in place, and PVLink's `MeshReceiver` and ABR's `ABRPickSource` are pick
+sources. `dm_fetch`
 waits for `FETCH` (step 6). The rest is design.
 
 ### 17.1 Goals
@@ -1740,8 +1741,8 @@ public abstract class DMPickHandler : MonoBehaviour
   (`Physics.queriesHitBackfaces`), since surfaces are drawn two-sided, and
   ignore colliders that aren't theirs, and items that are hidden. A non-data
   object in front of the data doesn't block a pick.
-- `ABRPicker` and `ABRPickHandler` stay for existing scenes, as a thin layer
-  over `DMPicker` and ABR's source, and are marked obsolete.
+- `ABRPicker` and `ABRPickHandler` stay for existing scenes, unchanged
+  apart from hitting either side of surfaces, and are marked obsolete.
 
 A handler that reports every array's value at a pick, the same in any app:
 
@@ -1797,9 +1798,12 @@ stored indices:
 - **ABR** already picks in stored indices: a glyph's id is its point's index
   in the dataset's vertex array, and a line's id its cell's index
   (`cellIndexCounts`), both in the `KeyData`'s order. Surfaces map the hit
-  triangle back to its cell (Quads: two triangles a cell). Its source is
-  `ABRPicker`'s ray casting, and highlights through `toggleHilite` and its
-  kin.
+  triangle back to its cell (Quads: two triangles a cell). Its source,
+  `ABRPickSource`, sits on the engine's GameObject (ABREngine adds it), checks
+  the hit triangle against the stored positions, takes a ribbon's nearest
+  point from its cell, and highlights through the impressions' `setHilite`
+  and `clearHilite`. ABR's data source keeps each item's version hash from
+  the batch manifest (`VersionOf`), which addresses carry.
 
 ### 17.7 ABR keeps only what its state uses
 
@@ -1856,7 +1860,10 @@ a style change needs it. With 17.3 it doesn't have to.
    `GET_VALUES` land on the hit), and highlights draw only what was picked.
 4. **ABR's source**, with `ABRPicker` and `ABRPickHandler` kept over it; the
    ABR example uses `DMPicker` and `ReportValues`, and reports what PVLink's
-   does for the same data.
+   does for the same data. *Done 2026-11-30*, checked on the fire-plume bake:
+   the same streamline point gives the same address as in PVLink (line 7,
+   point 2192); a glyph's stored position (from `GET_VALUES`) lands on its
+   collider; a slice hit's blended stored positions land on the hit.
 5. **ABR's memory** (17.7): ribbons straight into mesh data, non-readable
    unless picking (this part needs nothing above, and can come first); then
    keeping only the arrays the state uses, reading the others with
