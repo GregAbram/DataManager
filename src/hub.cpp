@@ -535,6 +535,8 @@ void ClientSession::on_frame(Frame& f) {
         if (up) up->reconcile();
         break;
     }
+    case kGetInfo: sink_->send(kInfo, 0, hub_.answer_info(f.payload)); break;
+    case kGetValues: sink_->send(kValues, 0, hub_.answer_values(f.payload)); break;
     case kGetTimeRange: {
         uint64_t id = r.u64();
         auto times = hub_.times_of(read_strings(r));
@@ -1437,7 +1439,7 @@ void Hub::send_welcome(Sink& sink, const std::string& name) {
     Writer w;
     w.u16(kProtocolMajor);
     w.u16(kProtocolMinor);
-    w.u32(kCapZstd);
+    w.u32(kCapZstd | kCapDataAccess);
     static std::atomic<uint64_t> next_session{1};
     w.u64(next_session++);
     w.str(name);

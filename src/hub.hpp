@@ -45,6 +45,8 @@ struct HubOptions {
     uint16_t upstream_port = 9010;
     bool upstream_discovery = false;
     uint16_t discovery_port = 9011;
+    // The largest VALUES reply (SPEC.md 17.3); larger requests are refused.
+    size_t values_reply_cap = size_t(64) << 20;
 };
 
 class Hub;
@@ -252,6 +254,11 @@ public:
     void add_project_to_state(const std::string& name, const std::string& project);
     std::shared_ptr<StateClock> clock(const std::string& name);   // "": clients with no state yet
 
+    // ---- data access (SPEC.md 17): GET_INFO and GET_VALUES payloads to
+    // INFO and VALUES payloads. Throw ProtocolError on a malformed request.
+    Bytes answer_info(const Bytes& request);
+    Bytes answer_values(const Bytes& request);
+
     // Compressed ITEM payloads, keyed by address + hash (SPEC.md 5.0.1).
     std::shared_ptr<const Bytes> compressed_item(const std::string& key, const Hash128& h,
                                                  const std::function<Bytes()>& make);
@@ -278,6 +285,10 @@ private:
     void send_welcome(Sink& sink, const std::string& name);
     void state_changed(const std::string& name, bool current_changed);
     void write_state_file(const std::string& name, const std::string& json);
+    // The version of an address at t, checked against `h` (all zero: any).
+    // Returns a DataStatus; sets store, key and entry when kDataOk.
+    int resolve(const std::string& addr, double t, const Hash128& h,
+                std::shared_ptr<ProjectStore>& store, std::string& key, Entry& e);
     fs::path states_dir() const { return opts_.store_root / ".states"; }
 
     HubOptions opts_;

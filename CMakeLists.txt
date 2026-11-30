@@ -47,6 +47,7 @@ set(DM_SOURCES
   src/net.cpp
   src/store.cpp
   src/hub.cpp
+  src/access.cpp
   src/upstream.cpp
   src/server.cpp
   src/client.cpp

@@ -11,7 +11,9 @@
 #include <memory>
 #include <mutex>
 #include <random>
+#include <cstring>
 #include <thread>
+#include <tuple>
 #include <vector>
 
 #include "codec.hpp"
@@ -501,6 +503,24 @@ public:
         send(kPut, w.buf);
     }
 
+    void request(uint16_t type, const Bytes& payload) { send(type, payload); }
+    // Waits up to 5 s for the next reply of a type (INFO, VALUES).
+    bool next_reply(uint16_t type, Bytes& out) {
+        for (int i = 0; i < 500; ++i) {
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                auto& q = replies_[type];
+                if (!q.empty()) {
+                    out = q.front();
+                    q.erase(q.begin());
+                    return true;
+                }
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        return false;
+    }
+
     void hold_acks() {
         std::lock_guard<std::mutex> lk(mu_);
         holding_ = true;
@@ -607,6 +627,8 @@ private:
                     r.u64();
                     stored_.push_back(r.u16());
                     break;
+                case kInfo:
+                case kValues: replies_[f.type].push_back(f.payload); break;
                 case kBatchBegin:
                     r.u64();
                     building_t = r.f64();
@@ -659,6 +681,7 @@ private:
     std::vector<std::pair<std::string, Hash128>> items_;
     std::vector<double> notices_, range_;
     std::vector<int> stored_;
+    std::map<uint16_t, std::vector<Bytes>> replies_;
     size_t time_states_ = 0;
     double time_ = kNoTime;
     bool sweeping_ = false;
@@ -1096,6 +1119,326 @@ static void test_abr_import(const char* sample) {
     fs::remove_all(root);
 }
 
+
+// ------------------------------------------------------------ data access (SPEC.md 17)
+
+// A KeyData of two triangles over four points, with a scalar and a vector
+// array whose values are set by `k`: temp = 10k + i, vel = (i, k, -i).
+static void access_item(float k, std::string& meta, Bytes& data) {
+    meta = json({{"meshTopology", 0}, {"num_points", 4}, {"num_cells", 2}, {"num_cell_indices", 8},
+                 {"scalarArrayNames", {"temp"}}, {"scalarMins", {0}}, {"scalarMaxes", {50}},
+                 {"vectorArrayNames", {"vel"}},
+                 {"bounds", {{"m_Center", {{"x", 0.5}, {"y", 0.5}, {"z", 2.0}}},
+                             {"m_Extent", {{"x", 0.5}, {"y", 0.5}, {"z", 0.0}}}}}})
+               .dump();
+    Writer w;
+    const float pos[4][3] = {{0, 0, 2}, {1, 0, 2}, {1, 1, 2}, {0, 1, 2}};
+    for (auto& p : pos)
+        for (float c : p) w.raw(&c, 4);
+    for (int32_t c : {3, 0, 1, 2, 3, 0, 2, 3}) w.i32(c);
+    for (int i = 0; i < 4; ++i) {
+        float v = 10 * k + float(i);
+        w.raw(&v, 4);
+    }
+    for (int i = 0; i < 4; ++i) {
+        float v[3] = {float(i), k, -float(i)};
+        w.raw(v, 12);
+    }
+    data = w.buf;
+}
+
+// Org/Access: KeyData/tri at times 0 (k = 1) and 1 (k = 2), absent from 3;
+// KeyData/pts, points with no cells, at 0; Colormap/temp untimed.
+static void write_access_project(const fs::path& root, Hash128& h0, Hash128& h1) {
+    auto ps = ProjectStore::open(root, "Org/Access", true);
+    CHECK(ps->try_lock_writer("test"));
+    std::string meta;
+    Bytes data;
+    access_item(1, meta, data);
+    h0 = item_hash(meta, data.data(), data.size());
+    ps->begin_batch(0);
+    ps->stage_item("KeyData/tri", meta, data.data(), data.size());
+    std::string pm = json({{"meshTopology", 5}, {"num_points", 2}, {"num_cells", 0}, {"num_cell_indices", 0},
+                           {"scalarArrayNames", {"s"}}, {"vectorArrayNames", json::array()}})
+                         .dump();
+    Bytes pd(4 * (6 + 2), 0);
+    ps->stage_item("KeyData/pts", pm, pd.data(), pd.size());
+    ps->commit_batch();
+    access_item(2, meta, data);
+    h1 = item_hash(meta, data.data(), data.size());
+    ps->begin_batch(1);
+    ps->stage_item("KeyData/tri", meta, data.data(), data.size());
+    ps->commit_batch();
+    ps->begin_batch(3);
+    ps->stage_remove("KeyData/tri");
+    ps->commit_batch();
+    ps->unlock_writer();
+    Bytes cm = {1, 2, 3};
+    bool changed = false;
+    std::string err;
+    CHECK(ps->put_untimed("Colormap/temp", "{}", cm.data(), cm.size(), &changed, &err));
+}
+
+struct InfoReply {
+    std::string key;
+    double t = 0;
+    int status = -1;
+    Hash128 hash;
+    uint64_t length = 0;
+    std::string meta;
+};
+
+static Bytes info_request(uint64_t id, const std::vector<std::tuple<std::string, double, Hash128>>& items) {
+    Writer w;
+    w.u64(id);
+    w.u32(uint32_t(items.size()));
+    for (auto& it : items) {
+        w.str(std::get<0>(it));
+        w.f64(std::get<1>(it));
+        w.hash(std::get<2>(it));
+    }
+    return w.buf;
+}
+
+static std::vector<InfoReply> parse_info(const Bytes& b, uint64_t& id) {
+    Reader r(b);
+    id = r.u64();
+    std::vector<InfoReply> out(r.u32());
+    for (auto& i : out) {
+        i.key = r.str();
+        i.t = r.f64();
+        i.status = r.u8();
+        i.hash = r.hash();
+        i.length = r.u64();
+        i.meta = r.str();
+    }
+    CHECK(r.remaining() == 0);
+    return out;
+}
+
+struct ValuesReply {
+    uint64_t id = 0;
+    int status = -1;
+    Hash128 hash;
+    bool all = false;
+    uint32_t n = 0;
+    std::vector<uint32_t> points;
+    std::map<std::string, std::pair<int, std::vector<float>>> arrays;   // components, values
+};
+
+static Bytes values_request(uint64_t id, const std::string& key, double t, const Hash128& h,
+                            const std::vector<std::string>& names, uint8_t select,
+                            const std::vector<uint32_t>& indices) {
+    Writer w;
+    w.u64(id);
+    w.str(key);
+    w.f64(t);
+    w.hash(h);
+    w.u32(uint32_t(names.size()));
+    for (auto& n : names) w.str(n);
+    w.u8(select);
+    w.u32(uint32_t(indices.size()));
+    for (uint32_t i : indices) w.u32(i);
+    return w.buf;
+}
+
+static ValuesReply parse_values(const Bytes& b) {
+    Reader r(b);
+    ValuesReply v;
+    v.id = r.u64();
+    v.status = r.u8();
+    v.hash = r.hash();
+    v.all = r.u8() != 0;
+    v.n = r.u32();
+    if (!v.all)
+        for (uint32_t i = 0; i < v.n; ++i) v.points.push_back(r.u32());
+    uint32_t na = r.u32();
+    for (uint32_t a = 0; a < na; ++a) {
+        std::string name = r.str();
+        int comps = r.u8();
+        std::vector<float> f(size_t(comps) * v.n);
+        std::memcpy(f.data(), r.take(f.size() * 4), f.size() * 4);
+        v.arrays[name] = {comps, f};
+    }
+    CHECK(r.remaining() == 0);
+    return v;
+}
+
+class CaptureSink : public Sink {
+public:
+    void send(uint16_t type, uint16_t, const Bytes& payload) override {
+        std::lock_guard<std::mutex> lk(mu_);
+        frames_.push_back({type, payload});
+    }
+    void close() override {}
+    std::vector<std::pair<uint16_t, Bytes>> frames() {
+        std::lock_guard<std::mutex> lk(mu_);
+        return frames_;
+    }
+
+private:
+    std::mutex mu_;
+    std::vector<std::pair<uint16_t, Bytes>> frames_;
+};
+
+static void test_data_access() {
+    fs::path root = temp_dir("access");
+    Hash128 h0, h1, other;
+    write_access_project(root, h0, h1);
+    other.b[0] = 0x5a;
+    const std::string tri = "Org/Access/KeyData/tri";
+    {
+        HubOptions ho;
+        ho.store_root = root;
+        Hub hub(ho);
+        uint64_t id = 0;
+
+        // Info: the version in effect at a time, its header, and each status.
+        auto info = parse_info(hub.answer_info(info_request(7, {
+            {tri, 0.5, Hash128{}},                   // k = 1, in effect from 0
+            {tri, 1, h1},                            // the hash picked
+            {tri, 1, h0},                            // changed since
+            {tri, -1, Hash128{}},                    // before its first entry
+            {tri, 5, Hash128{}},                     // removed at 3
+            {"Org/Access/KeyData/nope", 0, Hash128{}},
+            {"Org/Nope/KeyData/tri", 0, Hash128{}},
+            {"Org/Access/Colormap/temp", kNoTime, Hash128{}},   // untimed
+            {tri, kNoTime, Hash128{}},               // timed, asked with no time
+        })), id);
+        CHECK(id == 7 && info.size() == 9);
+        CHECK(info[0].status == kDataOk && info[0].hash == h0 && info[0].key == tri && info[0].t == 0.5);
+        json m = json::parse(info[0].meta);
+        CHECK(m["scalarArrayNames"] == json::array({"temp"}) && m["num_points"] == 4);
+        CHECK(!m.contains("dm_hash") && !m.contains("dm_time"));
+        CHECK(info[0].length == 4 * (12 + 8 + 4 + 12));
+        CHECK(info[1].status == kDataOk && info[1].hash == h1);
+        CHECK(info[2].status == kDataChanged && info[2].meta.empty());
+        CHECK(info[3].status == kDataAbsent);
+        CHECK(info[4].status == kDataAbsent);
+        CHECK(info[5].status == kDataNoItem);
+        CHECK(info[6].status == kDataNoItem);
+        CHECK(info[7].status == kDataOk && info[7].meta == "{}");
+        CHECK(info[8].status == kDataAbsent);
+
+        // Values at listed points, in the order asked, with positions.
+        auto v = parse_values(hub.answer_values(values_request(9, tri, 1, h1, {"temp", "vel", "@position"},
+                                                               kSelectPoints, {3, 1})));
+        CHECK(v.id == 9 && v.status == kDataOk && v.hash == h1 && !v.all && v.n == 2);
+        CHECK(v.points == std::vector<uint32_t>({3, 1}));
+        CHECK(v.arrays["temp"] == std::make_pair(1, std::vector<float>({23, 21})));
+        CHECK(v.arrays["vel"] == std::make_pair(3, std::vector<float>({3, 2, -3, 1, 2, -1})));
+        CHECK(v.arrays["@position"] == std::make_pair(3, std::vector<float>({0, 1, 2, 1, 0, 2})));
+
+        // Every point of the listed cells, in order.
+        v = parse_values(hub.answer_values(values_request(10, tri, 0, Hash128{}, {"temp"}, kSelectCells, {1, 0})));
+        CHECK(v.status == kDataOk && v.points == std::vector<uint32_t>({0, 2, 3, 0, 1, 2}));
+        CHECK(v.arrays["temp"].second == std::vector<float>({10, 12, 13, 10, 11, 12}));
+
+        // All points: no index list.
+        v = parse_values(hub.answer_values(values_request(11, tri, 0, Hash128{}, {"vel"}, kSelectAll, {})));
+        CHECK(v.status == kDataOk && v.all && v.n == 4 && v.points.empty());
+        CHECK(v.arrays["vel"].second.size() == 12 && v.arrays["vel"].second[4] == 1);
+
+        // Refusals.
+        auto status = [&](const Bytes& req) { return parse_values(hub.answer_values(req)).status; };
+        CHECK(status(values_request(1, tri, 1, h0, {"temp"}, kSelectPoints, {0})) == kDataChanged);
+        CHECK(status(values_request(1, tri, 5, Hash128{}, {"temp"}, kSelectPoints, {0})) == kDataAbsent);
+        CHECK(status(values_request(1, tri, 1, Hash128{}, {"nope"}, kSelectPoints, {0})) == kDataBadRequest);
+        CHECK(status(values_request(1, tri, 1, Hash128{}, {"temp"}, kSelectPoints, {4})) == kDataBadRequest);
+        CHECK(status(values_request(1, tri, 1, Hash128{}, {"temp"}, kSelectCells, {2})) == kDataBadRequest);
+        CHECK(status(values_request(1, tri, 1, Hash128{}, {"temp"}, 9, {})) == kDataBadRequest);
+        CHECK(status(values_request(1, "Org/Access/KeyData/pts", 0, Hash128{}, {"s"}, kSelectCells, {0})) ==
+              kDataBadRequest);
+        CHECK(status(values_request(1, "Org/Access/Colormap/temp", kNoTime, Hash128{}, {"temp"}, kSelectAll, {})) ==
+              kDataBadRequest);
+        auto failed = parse_values(hub.answer_values(values_request(3, tri, 1, Hash128{}, {"nope"}, kSelectAll, {})));
+        CHECK(failed.id == 3 && failed.n == 0 && failed.arrays.empty());
+        // A malformed request is a protocol error, as for any message.
+        bool threw = false;
+        try {
+            hub.answer_values(Bytes{1, 2, 3});
+        } catch (const ProtocolError&) {
+            threw = true;
+        }
+        CHECK(threw);
+
+        // In-process: WELCOME announces data access; requests go through on_frame.
+        auto sink = std::make_shared<CaptureSink>();
+        Hello hello;
+        hello.peer_name = "in-process";
+        Hub::Rejection rej;
+        auto session = hub.accept_client(sink, hello, "in-process", rej);
+        CHECK(session != nullptr);
+        Frame f;
+        f.type = kGetValues;
+        f.payload = values_request(21, tri, 0, Hash128{}, {"temp"}, kSelectPoints, {2});
+        session->on_frame(f);
+        bool welcomed = false, answered = false;
+        for (auto& fr : sink->frames()) {
+            if (fr.first == kWelcome) {
+                Reader r(fr.second);
+                r.u16();
+                r.u16();
+                welcomed = (r.u32() & kCapDataAccess) != 0;
+            }
+            if (fr.first == kValues) {
+                auto a = parse_values(fr.second);
+                answered = a.id == 21 && a.arrays["temp"].second == std::vector<float>({12});
+            }
+        }
+        CHECK(welcomed && answered);
+        session->close();
+    }
+    {
+        // The size cap.
+        HubOptions ho;
+        ho.store_root = root;
+        ho.values_reply_cap = 100;
+        Hub hub(ho);
+        CHECK(parse_values(hub.answer_values(values_request(1, tri, 0, Hash128{}, {"vel"}, kSelectAll, {}))).status ==
+              kDataBadRequest);
+        CHECK(parse_values(hub.answer_values(values_request(1, tri, 0, Hash128{}, {"temp"}, kSelectPoints, {1})))
+                  .status == kDataOk);
+    }
+    {
+        // A cache (a DM with an upstream, here one that can't be reached)
+        // answers what it holds, and "not held" for what it doesn't or holds
+        // in another version: only the upstream knows (SPEC.md 17.4).
+        HubOptions ho;
+        ho.store_root = root;
+        ho.upstream_host = "127.0.0.1";
+        ho.upstream_port = 1;
+        Hub hub(ho);
+        uint64_t id = 0;
+        auto info = parse_info(hub.answer_info(info_request(1, {{tri, 0, Hash128{}},
+                                                                {tri, 1, h0},
+                                                                {"Org/Access/KeyData/nope", 0, Hash128{}},
+                                                                {tri, 5, Hash128{}}})),
+                               id);
+        CHECK(info.size() == 4 && info[0].status == kDataOk && info[0].hash == h0);
+        CHECK(info[1].status == kDataNotHeld && info[2].status == kDataNotHeld && info[3].status == kDataNotHeld);
+        CHECK(parse_values(hub.answer_values(values_request(1, tri, 0, Hash128{}, {"temp"}, kSelectPoints, {0})))
+                  .arrays["temp"].second == std::vector<float>({10}));
+    }
+    fs::remove_all(root);
+
+    // Networked, through the server.
+    TestServer server("access_net");
+    Hash128 n0, n1;
+    write_access_project(fs::path(server.hub().options().store_root), n0, n1);
+    TestClient c(server.port());
+    c.request(kGetInfo, info_request(31, {{tri, 1, Hash128{}}}));
+    Bytes reply;
+    CHECK(c.next_reply(kInfo, reply));
+    uint64_t id = 0;
+    auto info = parse_info(reply, id);
+    CHECK(id == 31 && info.size() == 1 && info[0].status == kDataOk && info[0].hash == n1);
+    c.request(kGetValues, values_request(32, tri, 1, n1, {"temp"}, kSelectCells, {0}));
+    CHECK(c.next_reply(kValues, reply));
+    auto v = parse_values(reply);
+    CHECK(v.id == 32 && v.arrays["temp"].second == std::vector<float>({20, 21, 22}));
+}
+
 int main(int argc, char** argv) {
     test_codec();
     test_names();
@@ -1114,6 +1457,7 @@ int main(int argc, char** argv) {
     test_visassets();
     test_client_that_never_reads();
     test_send_timeout();
+    test_data_access();
     // Optional: an ABR media project to import, e.g. .../datasets/GDA/series
     test_abr_import(argc > 1 ? argv[1] : std::getenv("DM_ABR_SAMPLE"));
     if (failures) {

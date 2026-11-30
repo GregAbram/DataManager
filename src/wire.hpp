@@ -38,6 +38,7 @@ enum Flags : uint16_t {
 enum Capability : uint32_t {
     kCapZstd          = 1u << 0,   // can decode shuffle + zstd
     kCapWantsCompress = 1u << 1,   // client asks for compressed ITEMs
+    kCapDataAccess    = 1u << 3,   // WELCOME: answers GET_INFO and GET_VALUES (SPEC.md 17.5)
 };
 
 enum Role : uint8_t { kRoleSource = 1, kRoleClient = 2, kRoleControl = 3 };
@@ -67,7 +68,19 @@ enum MsgType : uint16_t {
 
     // Upstream and cache (SPEC.md 15).
     kUpstreamStatus = 50,
+
+    // Data access (SPEC.md 17.5).
+    kGetInfo = 106, kInfo = 107, kGetValues = 108, kValues = 109,
 };
+
+// Per-item status in INFO and VALUES (SPEC.md 17.3).
+enum DataStatus : uint8_t {
+    kDataOk = 0, kDataNoItem = 1, kDataAbsent = 2, kDataChanged = 3, kDataNotHeld = 4,
+    kDataBadRequest = 5,
+};
+
+// GET_VALUES selections (SPEC.md 17.5).
+enum ValuesSelect : uint8_t { kSelectPoints = 0, kSelectCells = 1, kSelectAll = 2 };
 
 // UPSTREAM_STATUS values (SPEC.md 15.6).
 enum UpstreamState : uint8_t { kUpstreamOnline = 0, kUpstreamSyncing = 1, kUpstreamOffline = 2 };

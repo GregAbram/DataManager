@@ -135,6 +135,12 @@ static std::string served_meta(const std::string& stored) {
     return j.dump();
 }
 
+// Negates the bounds centre's z in a KeyData header (see convert_unity_zneg).
+static void negate_bounds_z(json& j) {
+    if (j.contains("bounds") && j["bounds"].contains("m_Center"))
+        j["bounds"]["m_Center"]["z"] = -j["bounds"]["m_Center"].value("z", 0.0);
+}
+
 // Negates z of positions, vector arrays and bounds centre for KeyData stored
 // by SendToABR.py in its z-negated frame (SPEC.md 7.2).
 static void convert_unity_zneg(std::string& meta, Bytes& data) {
@@ -159,8 +165,7 @@ static void convert_unity_zneg(std::string& meta, Bytes& data) {
             float* a = f + off + v * 3 * np;
             for (uint64_t i = 0; i < np; ++i) a[3 * i + 2] = -a[3 * i + 2];
         }
-        if (j.contains("bounds") && j["bounds"].contains("m_Center"))
-            j["bounds"]["m_Center"]["z"] = -j["bounds"]["m_Center"].value("z", 0.0);
+        negate_bounds_z(j);
         meta = j.dump();
     } catch (const json::exception&) {
     }
@@ -454,6 +459,55 @@ void ProjectStore::read_item(const std::string& key, const Entry& e, std::string
     lk.unlock();
     if (coordinate_frame_ == "unity-zneg" && key.rfind("KeyData/", 0) == 0)
         convert_unity_zneg(meta, data);
+}
+
+int ProjectStore::entry_at(const std::string& key, double t, Entry& out) const {
+    std::shared_lock<std::shared_mutex> lk(mu_);
+    auto u = untimed_.find(key);
+    if (u != untimed_.end()) {
+        out = u->second;
+        return kDataOk;
+    }
+    if (!timelines_.count(key)) return kDataNoItem;
+    const Entry* e = std::isnan(t) ? nullptr : current_at(key, t);
+    if (!e || e->absent) return kDataAbsent;
+    out = *e;
+    return kDataOk;
+}
+
+bool ProjectStore::negates_z(const std::string& key) const {
+    return coordinate_frame_ == "unity-zneg" && key.rfind("KeyData/", 0) == 0;
+}
+
+std::string ProjectStore::read_meta(const std::string& key, const Entry& e) const {
+    std::shared_lock<std::shared_mutex> lk(mu_);
+    std::string meta = served_meta(read_file_text(dir_ / e.meta_rel));
+    lk.unlock();
+    if (negates_z(key)) {
+        json j = json::parse(meta, nullptr, false);
+        if (j.is_object()) {
+            negate_bounds_z(j);
+            meta = j.dump();
+        }
+    }
+    return meta;
+}
+
+bool ProjectStore::read_data(const Entry& e, const std::vector<std::pair<uint64_t, uint64_t>>& ranges,
+                             uint8_t* out) const {
+    std::shared_lock<std::shared_mutex> lk(mu_);   // a writer may be replacing the file
+    std::ifstream in(dir_ / e.data_rel, std::ios::binary);
+    if (!in) return false;
+    in.seekg(0, std::ios::end);
+    uint64_t size = uint64_t(in.tellg());
+    for (auto& r : ranges) {
+        if (r.first > size || r.second > size - r.first) return false;
+        in.seekg(std::streamoff(r.first));
+        in.read(reinterpret_cast<char*>(out), std::streamsize(r.second));
+        if (!in) return false;
+        out += r.second;
+    }
+    return true;
 }
 
 // ---------------------------------------------------------------- writer

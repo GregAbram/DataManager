@@ -73,6 +73,20 @@ public:
     // Reads meta (dm_* fields removed) and data for an entry. Applies the
     // coordinate-frame conversion for imported "unity-zneg" data.
     void read_item(const std::string& key, const Entry& e, std::string& meta, Bytes& data) const;
+    // The version of `key` in effect at t (SPEC.md 17.3): an untimed key's
+    // one version, whatever t; a timed key's from its timeline, where NaN
+    // finds nothing. Returns kDataOk, kDataNoItem or kDataAbsent.
+    int entry_at(const std::string& key, double t, Entry& out) const;
+    // An entry's meta as read_item gives it, without its data.
+    std::string read_meta(const std::string& key, const Entry& e) const;
+    // Byte ranges (offset, length) of an entry's data, into `out` one after
+    // another. False if the file is missing or shorter than a range. The
+    // bytes are as stored: no frame conversion (see negates_z).
+    bool read_data(const Entry& e, const std::vector<std::pair<uint64_t, uint64_t>>& ranges,
+                   uint8_t* out) const;
+    // Whether read_item negates z of this key's positions and vectors
+    // (KeyData imported in ABR's z-negated frame, SPEC.md 7.2).
+    bool negates_z(const std::string& key) const;
 
     // ---- writing (one writer; requires the lock) ----
     bool try_lock_writer(const std::string& holder);   // false if another process/thread holds it

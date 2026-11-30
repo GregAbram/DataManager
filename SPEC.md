@@ -1516,7 +1516,9 @@ app shows the data where its scene puts it.
 
 ## 17. Data access and picking
 
-**Status: design** (2026-11-30). Not implemented.
+**Status: design** (2026-11-30). Step 1 of 17.8 is built (2026-11-30): a DM
+answers `GET_INFO` and `GET_VALUES` from its store, for networked and
+in-process clients, and sets `WELCOME` capability bit 3. The rest is design.
 
 ### 17.1 Goals
 
@@ -1618,15 +1620,20 @@ can read every project.
 - A cache holding another version than the hash asked for treats it as not
   held and asks its upstream, so a pick made against current data is answered
   from current data.
+- A cache also answers `not held` for an item absent at the time asked: its
+  timeline records the times its clients looked at (15), so it can't tell
+  absent from never fetched.
+- Until forwarding up is built (17.8 step 6), a cache answers from what it
+  holds with its link up too, and `not held` for the rest.
 
 ### 17.5 Messages
 
 | Type | Name | Direction | Payload |
 |---|---|---|---|
 | 106 | `GET_INFO` | client → DM | `u64 request_id, u32 count`, then `count × { string key, f64 time, u8[16] hash }` |
-| 107 | `INFO` | DM → client | `u64 request_id, u32 count`, then `count × { string key, f64 time, u8 status, u8[16] hash, u64 data_length, u32 meta_length, meta }`. `hash` and `meta` are the version found; empty unless status is 0 |
+| 107 | `INFO` | DM → client | `u64 request_id, u32 count`, then `count × { string key, f64 time, u8 status, u8[16] hash, u64 data_length, string meta }`, in the order asked. `hash`, `data_length` and `meta` are the version found: zero and empty unless status is 0 |
 | 108 | `GET_VALUES` | client → DM | `u64 request_id, string key, f64 time, u8[16] hash, u32 n_arrays`, then `n_arrays × string` array name, then `u8 select` (0 points, 1 cells, 2 all points), `u32 n`, then `n × u32` point or cell indices (none for 2) |
-| 109 | `VALUES` | DM → client | `u64 request_id, u8 status, u8[16] hash, u32 n_points`, then `n_points × u32` point indices (none when all points were asked for), then `u32 n_arrays`, then for each array as asked: `string name, u8 components` (1 or 3), `f32[n_points × components]` |
+| 109 | `VALUES` | DM → client | `u64 request_id, u8 status, u8[16] hash, u8 all, u32 n_points`, then `n_points × u32` point indices unless `all`, then `u32 n_arrays`, then for each array as asked: `string name, u8 components` (1 or 3), `f32[n_points × components]`. With a status other than 0, the hash is zero, `all` 0 and both counts 0 |
 | 102–104 | `FETCH`, `FETCHED`, `FETCH_DONE` | as 15.7 | An all-zero hash in `FETCH` means the version in effect at `time` |
 
 A DM that answers these sets `WELCOME` capability bit 3. Clients send them only
@@ -1817,6 +1824,7 @@ a style change needs it. With 17.3 it doesn't have to.
 
 1. **DM**: `GET_INFO` and `GET_VALUES` answered from a store, for networked
    and internal clients; tests, including `changed` and the size cap.
+   *Done 2026-11-30* (`src/access.cpp`, `test_data_access`).
 2. **C API and `DMClient`**, with the `Task` versions; the prebuilt libraries
    rebuilt (macOS, Windows, Android, iOS). **`DMPicker`**, `DMPick`,
    `DMPickHandler` and `IDMPickSource` in the DataManager package, and
