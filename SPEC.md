@@ -1526,6 +1526,10 @@ app shows the data where its scene puts it.
   which item, which version, and which point, line or cell. Both renderers
   give the same address for the same data, in the terms of the `KeyData` as
   stored, never of a renderer's meshes.
+- **One pick handler works in every app.** Picking and its handlers live in
+  the DataManager package, not in a renderer, and handlers read values from
+  the DM, not from a renderer's memory. A handler written for a PVLink app
+  runs unchanged in an ABR app, and in an app showing both.
 - **Reading little costs little.** The values of a few arrays at a few points
   cost bytes, not the whole item: a streamline item can be 27 MB per
   timestep.
@@ -1660,53 +1664,135 @@ need; `dm_event_size` lets wrappers check.
   point and cell counts, bounds, and each array's name, components and range.
 - `DMValues`: status, the point indices, and per array its name, components
   and values.
-- `DMDataAddress`: the fields of 17.2, which renderers return from a pick.
+- `DMDataAddress`: the fields of 17.2.
 
-Example: show everything about a picked particle.
+**Picking**, in the DataManager package, shared by every renderer:
 
 ```csharp
-if (receiver.Raycast(ray, out var pick))
+public enum DMPickKind { Point, Line, Cell }
+
+public struct DMDataAddress            // 17.2
 {
-    var info = await client.GetInfoAsync(pick.Address.Key, pick.Address.Time, pick.Address.Hash);
-    var values = await client.GetValuesAsync(pick.Address, info.ArrayNames, new[] { pick.Address.Point });
-    foreach (var a in values.Arrays) Debug.Log($"{a.Name} = {string.Join(", ", a.Values)}");
+    public string Key; public double Time; public Hash128 Hash;
+    public DMPickKind Kind;
+    public int Point;                  // the point picked, or nearest the hit
+    public int Cell;                   // Line, Cell
+    public int[] Points;               // Cell: the triangle's three points
+    public float[] Weights;            // Cell: barycentric weights on them
+}
+
+public struct DMPick
+{
+    public DMDataAddress Address;
+    public Vector3 WorldPoint;
+    public float Distance;             // along the ray
+    public DMClient Client;            // to read from (PVLink: MeshReceiver.Client;
+                                       // ABR: ABREngine.DataSource.Client)
+    public IDMPickSource Source;       // the renderer picked, for highlighting
+}
+
+public interface IDMPickSource         // implemented by each renderer
+{
+    bool Raycast(Ray ray, out DMPick pick);
+    void SetHighlight(DMDataAddress address, bool on);
+    void ClearHighlights();
+}
+
+public abstract class DMPickHandler : MonoBehaviour
+{
+    public abstract void OnPick(DMPick pick);
 }
 ```
 
-**Renderers.**
+- **`DMPicker`** is a component that casts a ray, from the mouse by default or
+  from any `Ray` given to `Pick(ray)` (a controller's, in PVAR and ABRAR). It
+  asks every enabled `IDMPickSource` in the scene, takes the nearest hit, and
+  calls `OnPick` on its handlers: a list of GameObjects set in the Inspector
+  (each one's `DMPickHandler` components), handlers added from code
+  (`AddHandler`), and the C# event `Picked`. With PVLink and ABR in one scene,
+  whichever is in front is picked.
+- **Handlers are called on the main thread**, at once, with the address. They
+  read values themselves (17.3), so a handler may be `async`; the pick doesn't
+  wait for it.
+- **Highlighting** is the handler's choice, through `pick.Source.SetHighlight`.
+  A renderer highlights the smallest thing it can: a point (a PVLink sprite,
+  an ABR glyph), a line, or else the whole item (a surface).
+- **Sources** cast rays that hit either side of a surface
+  (`Physics.queriesHitBackfaces`), since surfaces are drawn two-sided, and
+  ignore colliders that aren't theirs, and items that are hidden. A non-data
+  object in front of the data doesn't block a pick.
+- `ABRPicker` and `ABRPickHandler` stay for existing scenes, as a thin layer
+  over `DMPicker` and ABR's source, and are marked obsolete.
 
-- PVLink (`MeshReceiver.Raycast`) and ABR (`ABRPicker.Raycast(Ray)`) both
-  return a `DMDataAddress` with each pick, at once. Reading values is the
-  app's, through the API above.
-- **PVLink points** are picked by a ray-to-point test over the item's
-  positions, kept while picking is on (12 bytes a point), with no colliders.
-  The nearest point whose drawn sphere the ray passes through wins. A point is
-  highlighted alone, by a per-point flag in the sprite shader.
-- **PVLink lines** become one object per polyline (renderer and collider), so
-  one line is highlighted alone and its address names it. Hundreds of objects
-  are fine; an item of tens of thousands of lines stays one mesh, and
-  highlighting it highlights the item.
-- **PVLink surfaces** keep their colliders. Chunks keep a vertex-to-point
-  table while picking is on, so a hit triangle maps back to stored points
-  and its cell.
+A handler that reports every array's value at a pick, the same in any app:
+
+```csharp
+public class ReportValues : DMPickHandler
+{
+    public override async void OnPick(DMPick pick)
+    {
+        var a = pick.Address;
+        var info = await pick.Client.GetInfoAsync(a.Key, a.Time, a.Hash);
+        if (info.Status != DMStatus.OK) return;
+
+        // A surface hit blends the triangle's three points; anything else is one point.
+        int[] points = a.Kind == DMPickKind.Cell ? a.Points : new[] { a.Point };
+        float[] weights = a.Kind == DMPickKind.Cell ? a.Weights : new[] { 1f };
+        var values = await pick.Client.GetValuesAsync(a, info.ArrayNames, points);
+        if (values.Status != DMStatus.OK) return;
+
+        foreach (var arr in values.Arrays)
+        {
+            var v = new float[arr.Components];
+            for (int i = 0; i < points.Length; i++)
+                for (int c = 0; c < arr.Components; c++)
+                    v[c] += weights[i] * arr.Values[i * arr.Components + c];
+            Debug.Log($"{arr.Name} = {string.Join(", ", v)}");
+        }
+        pick.Source.SetHighlight(a, true);
+    }
+}
+```
+
+**Renderers** implement `IDMPickSource`, turning a ray into an address in
+stored indices:
+
+- **PVLink** (`MeshReceiver`):
+  - **Points** are picked by a ray-to-point test over the item's positions,
+    kept while picking is on (12 bytes a point), with no colliders. The nearest
+    point whose drawn sphere the ray passes through wins. A point is
+    highlighted alone, by a per-point flag in the sprite shader.
+  - **Lines** become one object per polyline (renderer and collider), so one
+    line is highlighted alone and its address names it. Hundreds of objects
+    are fine; an item of tens of thousands of lines stays one mesh, and
+    highlighting it highlights the item.
+  - **Surfaces** keep their colliders. Chunks keep a vertex-to-point table
+    while picking is on, so a hit triangle maps back to stored points and its
+    cell.
+  - Its own `Raycast`, `TryPick` and highlight calls (built 2026-11-30) become
+    the source's.
 - **ABR** already picks in stored indices: a glyph's id is its point's index
   in the dataset's vertex array, and a line's id its cell's index
   (`cellIndexCounts`), both in the `KeyData`'s order. Surfaces map the hit
-  triangle back to its cell (Quads: two triangles a cell).
-- Both cast rays that hit either side of a surface (`Physics.queriesHitBackfaces`),
-  since surfaces are drawn two-sided.
+  triangle back to its cell (Quads: two triangles a cell). Its source is
+  `ABRPicker`'s ray casting, and highlights through `toggleHilite` and its
+  kin.
 
 ### 17.7 Order of work
 
 1. **DM**: `GET_INFO` and `GET_VALUES` answered from a store, for networked
    and internal clients; tests, including `changed` and the size cap.
 2. **C API and `DMClient`**, with the `Task` versions; the prebuilt libraries
-   rebuilt (macOS, Windows, Android, iOS).
-3. **PVLink addresses**: ray-to-point picking and per-point highlighting for
+   rebuilt (macOS, Windows, Android, iOS). **`DMPicker`**, `DMPick`,
+   `DMPickHandler` and `IDMPickSource` in the DataManager package, and
+   `ReportValues` in the examples' shared package (`com.tacc.dmexample`), so
+   both examples use the same handler.
+3. **PVLink's source**: ray-to-point picking and per-point highlighting for
    points, one object per line, vertex-to-point tables. The PVLink example
-   lists every array at a pick.
-4. **ABR addresses** in `ABRPick`; the ABR example lists every array at a
-   pick, as PVLink's does.
+   uses `DMPicker` and `ReportValues`.
+4. **ABR's source**, with `ABRPicker` and `ABRPickHandler` kept over it; the
+   ABR example uses `DMPicker` and `ReportValues`, and reports what PVLink's
+   does for the same data.
 5. **Caches and chains**: forwarding up, with `FETCH` for clients built
    alongside background fetching (15.9 step 4).
 
