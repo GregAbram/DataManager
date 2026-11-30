@@ -344,8 +344,8 @@ spoken WAV.
 ParaView-side paths when ParaView runs elsewhere (`remote-ls6.json` for a TACC
 node). Keys live in `~/.pvbridge/keys.env`, never in the repo.
 
-**Docs:** `voice/README.md` (older; describes the first push-to-talk version),
-`SPEC-pvlink-voice.md`, `HANDOFF-windows.md` (moving the voice server to the
+**Docs:** `voice/README.md` (the service, front ends, keys, remote ParaView,
+bakes), `SPEC-pvlink-voice.md`, `HANDOFF-windows.md` (moving the voice server to the
 Windows machine, with GPU Whisper).
 
 ### PVPlugins
@@ -361,7 +361,5 @@ throughout.
 
 ## Part 3: Known gaps in the documentation
 
-- **PVBridge's voice/README.md** describes the first voice front end, not
-  `nli_server.py`, the headset path or bakes.
 - **Running on TACC** (node dm, tunnel, bakes, copying a bake home) isn't
   written up anywhere yet.

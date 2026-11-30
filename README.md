@@ -57,6 +57,8 @@ plugins for those engines.
 
 ### Where to start
 
+- For the whole system, including the AR apps, voice control of ParaView and
+  the other repositories: [OVERVIEW.md](OVERVIEW.md).
 - To set it up and see your data on a Quest: the [user guide](USER_GUIDE.md)
   (Windows).
 - To try it in Unity: the [example projects](examples/unity/README.md).
