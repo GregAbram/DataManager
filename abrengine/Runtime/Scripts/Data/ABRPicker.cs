@@ -37,6 +37,7 @@ namespace IVLab.ABREngine
             public virtual  void onPick(ABRPick pick) { Debug.Log("baseclass pick"); }
         }
 
+        /// <summary>Picks at the mouse, from the main camera.</summary>
         public void Raycast()
         {
             if (Camera.main == null)
@@ -46,8 +47,23 @@ namespace IVLab.ABREngine
 #else
             Vector3 mousePosition = Input.mousePosition;
 #endif
-            Ray ray = Camera.main.ScreenPointToRay(mousePosition);
-            if (Physics.Raycast(ray, out RaycastHit hit))
+            Raycast(Camera.main.ScreenPointToRay(mousePosition));
+        }
+
+        /// <summary>
+        /// Picks along a ray from anywhere (the mouse, a controller): if it
+        /// hits a surface, glyph or line, calls the listeners and returns true.
+        /// </summary>
+        public bool Raycast(Ray ray)
+        {
+            // Surfaces are drawn two-sided: hit the back of their triangles too.
+            bool backfaces = Physics.queriesHitBackfaces;
+            Physics.queriesHitBackfaces = true;
+            bool hitSomething;
+            RaycastHit hit;
+            try { hitSomething = Physics.Raycast(ray, out hit); }
+            finally { Physics.queriesHitBackfaces = backfaces; }
+            if (hitSomething)
             {
                 ABRPick abrPick = new ABRPick();
                 abrPick.point = hit.point;
@@ -56,7 +72,7 @@ namespace IVLab.ABREngine
 
                 if (! abrGO.TryGetComponent<IVLab.ABREngine.InstanceId>(out IVLab.ABREngine.InstanceId pickId))
                 {
-                    return;
+                    return false;
                 }
 
                 if (abrGO.name.Contains("ABR Surface"))
@@ -78,13 +94,13 @@ namespace IVLab.ABREngine
                 else
                 {
                     Debug.Log("Its not an ABR object");
-                    return;
+                    return false;
                 }
 
                 if (! abrPick.abrGameObject.TryGetComponent<EncodedGameObject>(out EncodedGameObject ego))
                 {
                     Debug.Log("picked an ABR object that does not have a EGO");
-                    return;
+                    return false;
                 }
 
                 abrPick.guid = ego.Uuid;
@@ -93,7 +109,7 @@ namespace IVLab.ABREngine
                 if (idi == null)
                 {
                     Debug.Log("No data impression found for pick");
-                    return;
+                    return false;
                 }
 
                 if (ABREngine.Instance.Data.TryGetRawDataset(idi.GetKeyData()?.Path, out abrPick.dataset))
@@ -112,7 +128,9 @@ namespace IVLab.ABREngine
                         if (handler != null)
                             handler.onPick(abrPick);
                     }
+                return true;
             }
+            return false;
         }
 
         void Update()

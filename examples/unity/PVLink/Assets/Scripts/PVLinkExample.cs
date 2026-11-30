@@ -65,7 +65,7 @@ public class PVLinkExample : MonoBehaviour
             return;
         }
         var ray = Camera.main.ScreenPointToRay(mouse.position.ReadValue());
-        if (Physics.Raycast(ray, out var hit) && receiver.TryPick(hit, out var pick))
+        if (receiver.Raycast(ray, out var pick))
         {
             bool on = receiver.ToggleHighlight(pick.Item);
             picked = "; picked " + pick.Item.Substring(pick.Item.LastIndexOf('/') + 1) +

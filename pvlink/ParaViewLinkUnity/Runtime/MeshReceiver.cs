@@ -176,9 +176,31 @@ namespace ParaViewLink
         }
 
         /// <summary>
-        /// What a ray's hit (from Physics.Raycast, with Picking on) shows: the
-        /// item, and the value of its colour-by variable at the point hit.
-        /// False if the hit isn't on an item shown.
+        /// Casts a ray at the items shown (Picking must be on) and gives the
+        /// nearest one it hits, as TryPick does. Surfaces are drawn two-sided,
+        /// so this hits both sides of them; a plain Physics.Raycast only hits
+        /// the side their triangles face (Physics.queriesHitBackfaces). Other
+        /// colliders, and hidden items, don't stop the ray.
+        /// </summary>
+        public bool Raycast(Ray ray, out Pick pick, float maxDistance = Mathf.Infinity)
+        {
+            pick = default;
+            bool backfaces = Physics.queriesHitBackfaces;
+            Physics.queriesHitBackfaces = true;
+            RaycastHit[] hits;
+            try { hits = Physics.RaycastAll(ray, maxDistance); }
+            finally { Physics.queriesHitBackfaces = backfaces; }
+            Array.Sort(hits, (a, b) => a.distance.CompareTo(b.distance));
+            foreach (var hit in hits)
+                if (TryPick(hit, out pick)) return true;
+            return false;
+        }
+
+        /// <summary>
+        /// What a ray's hit (with Picking on) shows: the item, and the value
+        /// of its colour-by variable at the point hit. False if the hit isn't
+        /// on an item shown. Raycast finds the hit for you, from either side
+        /// of a surface.
         /// </summary>
         public bool TryPick(RaycastHit hit, out Pick pick)
         {
