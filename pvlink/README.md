@@ -1,219 +1,83 @@
 # PVLink
 
-PVLink streams live ParaView geometry and colormaps into Unity and Unreal
-Engine, using ParaView's own color-mapping rather than a separate design UI.
-A ParaView plugin triangulates and sends whatever's in the pipeline; a relay
-process (the DataManager) fans it out to any number of connected Unity/
-Unreal clients, can record it to disk, and can replay a recording later with
-no ParaView involved at all.
-
-## Architecture
+PVLink shows ParaView data in Unity (and, in progress, Unreal) the way ParaView
+colored it: surfaces, lines and points with ParaView's colormaps, no separate
+styling step. The data comes from a **DataManager** (`dm`, in this
+repository), which ParaView writes to through the **DMLink** plugin
+(`paraview/DMLink.py`). For how PVLink fits into the whole system, see
+[OVERVIEW.md](../OVERVIEW.md); for the DataManager's protocol and store,
+[SPEC.md](../SPEC.md).
 
 ```
-ParaView (PVLink.py plugin)
-      │  TCP, dials out to --listen-port (default 9000)
-      ▼
-DataManager (DataManager/datamanager.py)
-      │  TCP, clients dial IN to --client-port (default 9010)
-      │  UDP, broadcasts presence on --discovery-port (default 9011)
-      ▼
-Unity / Unreal clients (dial out to the DataManager, or auto-discover it)
+ParaView + DMLink.py  --TCP 9010-->  dm  --TCP 9010-->  Unity app: com.tacc.datamanager
+                                     |                  + ParaViewLink (MeshReceiver)
+                                     +-- UDP 9011: discovery broadcast
 ```
 
-The DataManager is the hub. It never talks to Unity/Unreal directly except
-by relaying what ParaView sends it (or, in replay mode, what's on disk) —
-Unity and Unreal don't know or care whether they're watching a live
-ParaView session or a recorded one.
+Apps don't talk to ParaView. They follow a DataManager **state** and its time,
+so the same app shows live ParaView data, a stored project or a bake, and every
+app on a state steps through time together.
 
-Clients (Unity/Unreal) are always the ones dialing the DataManager, not the
-other way around — this lets them join and leave freely with no DataManager
-restart and no advance knowledge of who's connecting. A newly-joined client
-is caught up to current state (project name, colormaps, bounds, time,
-visibility, every mesh's latest geometry) before it starts receiving live
-updates, so it doesn't just see a blank scene until the next real update.
+## What's here
 
-If a client's DataManager address isn't configured, it listens for the UDP
-discovery broadcast and auto-connects if exactly one DataManager is found on
-the LAN — see "Discovery" below.
-
-## Repo layout
-
-| Path | What it is |
-|---|---|
-| `PVLink.py` | The ParaView plugin: `PVLinkMeshSenderFilter` (triangulates + sends one mesh) and `PVLinkDomainBoundsFilter` (sends bounds/time/project, owns the connection settings). Place a `PVLinkDomainBoundsFilter` upstream of every `PVLinkMeshSenderFilter` in a pipeline. |
-| `DataManager/datamanager.py` | The relay/cache/replay/discovery hub. See its module docstring for full CLI usage. |
-| `DataManager/.vscode/launch.json` | VS Code debug configs for running the DataManager in live or replay mode. |
-| `ParaViewLinkUnreal/` | The Unreal plugin source (`Source/ParaViewLink/`), referenced by `Demos/Unreal/` via `AdditionalPluginDirectories` rather than being copied into the project. |
-| `ParaViewLinkUnity/` | The Unity package source (`Runtime/`, `Editor/`), referenced by `Demos/Unity/`. |
-| `Demos/Unreal/` | A demo UE5 project (`PVLink.uproject`) — an XR template project with the plugin wired in and a `SimContainerActor`/menu scene. |
-| `Demos/Unity/` | A demo Unity project (URP) with a `SimContainer` prefab holding the receiver components. |
-| `init.pvsm`, `anim.pvsm`, `run.pvsm` | Saved ParaView pipeline states for the demo `Wavelet → Contour/Slice/Sphere` pipeline with the PVLink filters wired in. |
-| `setup.sh` | The author's personal `sshfs` mount helper for the Mac this repo is also hosted on — not a project setup script. |
-
-## Quickstart
-
-**1. Load the ParaView plugin.** Tools → Manage Plugins → Load New… → select
-`PVLink.py`, tick Auto Load. Reminder: this plugin binds to ParaView's proxy
-manager at *load* time — after editing `PVLink.py`, you need a fresh plugin
-load or a ParaView restart, not just re-running something.
-
-**2. Add the PVLink filters to your pipeline:**
-  1. Load or open whatever data you want to stream, and hit Apply so it's a
-     real source in the Pipeline Browser (a `Wavelet` source is a quick way
-     to try this without real data).
-  2. With that source selected, **Filters → PVLink → PVLink Domain Bounds**.
-     In the Properties panel, set **Host**/**TCPPort** to match your
-     DataManager (defaults `127.0.0.1`/`9000`, matching its `--listen-port`
-     default) and **ProjectName** if you want this stream recorded/replayed
-     under a specific name later. Apply. Place exactly one of these per
-     pipeline — it's what owns the connection and sends `BOUNDS`/`TIME`/
-     `PROJECT`.
-  3. With that filter (or anything downstream of it) selected, **Filters →
-     PVLink → PVLink Mesh Sender**. Set **MeshName** (the actor/object name
-     it'll appear as on the receiver side — use a different name per mesh
-     sender if you're streaming more than one), and **ColorArrayName**
-     (leave blank to auto-detect whatever's actively coloring it in
-     ParaView). Apply.
-  4. Repeat step 3 for any other filter output you want to stream in the
-     same pipeline (e.g. a `Contour` and a `Slice` off the same source) —
-     each just needs to be downstream of the *same* PVLink Domain Bounds
-     filter, which it'll find automatically and inherit the Host/TCPPort
-     from, so you only ever configure the connection once per pipeline.
-  5. From here it's automatic: every pipeline update (Apply, an animation
-     `Play()`, a parameter change) sends fresh data through. Multiple mesh
-     senders updating in the same real pipeline cycle flip together on the
-     receiver side rather than landing on separate frames (see
-     Backpressure below).
-
-**3. Start the DataManager**, either live (waits for ParaView) or replaying a
-previous recording (no ParaView needed):
-
-```bash
-# Live: relay ParaView, clients dial into 9010, also record to disk
-python DataManager/datamanager.py --listen-port 9000 --client-port 9010 \
-                                   --cache-dir ./recordings
-
-# Replay: no ParaView needed, serve a previously-recorded project on loop
-python DataManager/datamanager.py --client-port 9010 \
-                                   --cache-dir ./recordings --project Sphere
-```
-
-**4. Open a client.** Either demo project's receiver dials the DataManager
-using `DataManagerHost`/`DataManagerPort` (Unreal: `DefaultGame.ini`'s
-`[/Script/ParaViewLink.SocketReceiverSubsystem]` section; Unity: the
-`MeshReceiver` component's Inspector fields). Leave the host empty to use
-auto-discovery instead (see below). Enter Play/PIE.
-
-## Incorporating into your own UE/Unreal or Unity project
-
-The steps below add the receiver to a project other than `Demos/Unreal`/
-`Demos/Unity` — e.g. an existing app you want to bring live ParaView data
-into. Nothing here needs the `Demos/` projects at all.
-
-### Unreal
-
-1. In your `.uproject`, add (or extend) `AdditionalPluginDirectories` with a
-   path to the **directory that contains** `ParaViewLinkUnreal/` (not the
-   plugin folder itself) — e.g. if this repo sits next to your project,
-   `"../PVLink"`. Then enable the plugin:
-   ```json
-   "AdditionalPluginDirectories": ["<path-containing-ParaViewLinkUnreal>"],
-   "Plugins": [{ "Name": "ParaViewLink", "Enabled": true }]
-   ```
-2. Rebuild (or open the Editor, which will offer to build it).
-3. Drag a **Sim Container** actor (`ASimContainerActor`) into your level and
-   size its box to cover the region you want ParaView data to appear in —
-   it's found automatically via a `SimContainer` tag it sets on itself, and
-   the coordinate transform (ParaView bounds → UE world space) is computed
-   from it the first time a `BOUNDS` message arrives. Multiple instances are
-   allowed; the first one found is used.
-4. That's it for a minimal setup. `UMeshReceiverSubsystem` is a
-   `GameInstanceSubsystem` — it's created automatically, dials the
-   DataManager on its own (or auto-discovers it if `DataManagerHost` is
-   left empty), and generates its own scalar-field material
-   (`M_ScalarField`) the first time it's needed, saving it into
-   `ParaViewLinkUnreal/Content/` so it persists across sessions. No manual
-   material assignment or Blueprint subclassing required.
-5. Optional: set `DataManagerHost`/`DataManagerPort`/`DiscoveryPort` in your
-   project's `Config/DefaultGame.ini` under
-   `[/Script/ParaViewLink.SocketReceiverSubsystem]` (see the Ports table
-   below for defaults) if you don't want auto-discovery.
-
-### Unity
-
-1. Add a local file reference to the package in your project's
-   `Packages/manifest.json` dependencies, pointing at wherever this repo's
-   `ParaViewLinkUnity/` folder lives relative to your project:
-   ```json
-   "com.paraviewlink.unity": "file:../relative/path/to/ParaViewLinkUnity"
-   ```
-   (`Demos/Unity` itself uses `file:../../../ParaViewLinkUnity` — adjust for
-   your project's location relative to this repo.)
-2. Add a `MeshReceiver` component (Add Component → ParaViewLink → Mesh
-   Receiver) to a GameObject in your scene. Assign `BaseScalarMaterial` —
-   unlike Unreal, Unity doesn't generate this automatically (leaving it
-   unset falls back to a plain `Unlit/Texture` placeholder, with a console
-   warning); use `ParaViewLinkUnity/Materials/M_ScalarField.mat` or
-   `M_ScalarFieldLit.mat`, or your own material using the same `_Colormap`
-   texture parameter convention.
-3. Add a `SimContainerObject` component to that **same** GameObject (it's
-   read via `GetComponent`, not found elsewhere in the scene) — ideally a
-   Cube, since its Transform (position/rotation/scale) *is* the container:
-   position = world-space center, scale = world-space extents. This is
-   Unity's equivalent of Unreal's Sim Container actor, read by
-   `MeshReceiver.ComputeCoordTransform()`.
-4. Leave `DataManagerHost` empty for auto-discovery, or set
-   `DataManagerHost`/`DataManagerPort`/`DiscoveryPort` directly on the
-   component in the Inspector.
-
-For steps 2 and 3 in one go, **Tools > ParaViewLink > Create SimContainer
-Prefab** makes `Assets/ParaViewLink/SimContainer.prefab`, a cube with both
-components and `M_ScalarField`, to drag into a scene. It's made only when you
-ask, so projects that build their own container don't get it.
-
-## Ports
-
-| Port | Direction | Purpose |
+| Path | Status | What it is |
 |---|---|---|
-| `--listen-port` (9000) | ParaView → DataManager | ParaView's `PVLinkDomainBoundsFilter` dials this. |
-| `--client-port` (9010) | Unity/Unreal → DataManager | Clients dial this to receive the relayed/replayed stream. |
-| `--discovery-port` (9011) | DataManager → LAN (UDP broadcast) | Presence announcement; see Discovery. |
+| `ParaViewLinkUnity/` | **Current** | The Unity package `com.paraviewlink.unity` ("ParaViewLink"): `MeshReceiver`, `SimContainerObject`, shaders and materials. Needs `com.tacc.datamanager` (`unity/` in this repository). |
+| `Demos/Unity/` | Current | A small URP demo project using both packages by relative path. The [example projects](../examples/unity/README.md) are the maintained starting point. |
+| `ParaViewLinkUnreal/` | In progress | The Unreal plugin, being moved onto the DataManager library (`dmcore`, prebuilt under `Source/ThirdParty/DataManager`). |
+| `Demos/Unreal/` | In progress | An XR template UE5 project with the plugin. |
+| `PVLink.py`, `DataManager/datamanager.py`, `Test/`, `*.pvsm` | **Superseded** | The original stand-alone PVLink: a ParaView plugin and a Python relay with its own protocol (ParaView on port 9000, clients on 9010). Replaced by `paraview/DMLink.py` and `dm`; kept for reference. |
 
-## Discovery
+## Using it in Unity
 
-Every running DataManager broadcasts a small UDP text packet on the
-discovery port roughly every 2 seconds — `PVLINK-DISCOVERY 1`, its
-`client_port`, and whatever `project` it's currently serving (empty if live
-mode hasn't seen a ParaView source yet). Each client listens for these and
-keeps a live, pruned list of what's on the LAN (`DataManagerDiscovery` in
-both engine plugins).
+1. **Add both packages** to `Packages/manifest.json`, from GitHub pinned to a
+   commit, or by `file:` path inside a checkout:
+   ```json
+   "com.tacc.datamanager": "https://github.com/GregAbram/DataManager.git?path=unity/com.tacc.datamanager#<commit>",
+   "com.paraviewlink.unity": "https://github.com/GregAbram/DataManager.git?path=pvlink/ParaViewLinkUnity#<commit>"
+   ```
+   The repository is private, so Unity needs your GitHub sign-in to fetch them.
+2. **Add a container:** **Tools > ParaViewLink > Create SimContainer Prefab**
+   makes `Assets/ParaViewLink/SimContainer.prefab`, a cube with a
+   `SimContainerObject`, a `MeshReceiver` and `M_ScalarField`. Or add those two
+   components to your own object. The container's transform (position,
+   rotation, scale) is where the data goes.
+3. **Point it at a DataManager:** leave `DataManagerHost` empty to join the only
+   DataManager announcing on the network, or set the address.
+4. **Send data** from ParaView with DMLink (the [user guide](../USER_GUIDE.md),
+   "Send data from ParaView"), or serve a stored project. Press Play.
 
-If a client's configured host is empty, it waits ~3 seconds for that list to
-settle and auto-connects only if exactly one DataManager was found;
-otherwise it stays idle and logs how many it saw. Either way,
-`ConnectToDataManager(host, port)` can re-point a running client at a
-specific DataManager at any time — there's no UI for this yet (a picker
-built on `GetDiscoveredDataManagers()`/`DiscoveredDataManagers` is future
-work), but the underlying capability is there.
+## MeshReceiver settings
 
-## Backpressure
+| Setting | Default | What it does |
+|---|---|---|
+| `DataManagerHost` / `DataManagerPort` | empty / 9010 | The DataManager. Empty host: discovery, connecting when exactly one is announcing. |
+| `DiscoveryPort` | 9011 | Where discovery broadcasts arrive. |
+| `State` | empty | The state to show; empty follows the DataManager's current state. |
+| `Compress` | on | Ask for compressed data: worth it on Wi-Fi, not for a DataManager on the same machine. |
+| `LocalStorePath` | empty | Serve a store on this device instead of connecting (the in-process DataManager). |
+| `CacheFromDataManager` | off | With `LocalStorePath`: the store caches the DataManager above, and is shown from while it can't be reached. The AR apps use this on Quest (`/sdcard/DataManager/store`). |
+| `PlayOnStart` / `PlaybackRate` | off / 5 | Loop through the time steps once connected, at this many steps a second (0: as fast as every app on the state can go). |
+| `FollowLive` | on | Move to the newest time whenever ParaView writes a newer one (moves every app on the state). |
+| `AutoComputeTransform` | on | Fit the data's bounds into the container: its longest side spans the container's unit cube, keeping proportions. |
+| `UpAxis` | Z | ParaView +Z (height) becomes Unity +Y (up). Y: data already Y-up. ABREngine's `ABRConfig.upAxis` does the same, so PVLink and ABR apps agree. |
+| `BaseScalarMaterial` | | Material with the ScalarField shader (`Materials/M_ScalarField.mat`); one copy per colored variable. |
+| `BasePointMaterial`, `PointSize`, `LineWidth` | | Points drawn as sprites, and line radius, as fractions of the domain diagonal. |
+| `MaxChunkVertices` | 4,000,000 | Bigger items are split into chunks (fits Quest's 128 MB buffer limit). |
+| `picking` | off | Give each mesh a collider so it can be picked with a ray (`TryGetItem`). |
+| `VerboseLogging` | off | Per-message logging. |
 
-ParaView is never allowed to race ahead of what a client can actually
-render: `MSG_TYPE_UPDATE` is the one message type that gets an ack, and
-`PVLinkConnectionManager.mark_mesh_sent()` blocks the pipeline thread until
-every connected client has acked. Multiple `PVLinkMeshSenderFilter`s in one
-real pipeline cycle are batched into a single `UPDATE` via a ParaView view
-`EndEvent` observer (installed once, lazily) rather than each sender firing
-its own — see `mark_mesh_sent()`'s docstring in `PVLink.py` for the full
-history of why (a debounce-timer approach starved under `AnimationScene`
-`Play()`; a naive per-sender-synchronous approach worked but desynced
-multi-mesh frames across UE ticks).
+From code: `Play()`, `Pause()`, `Step(n)`, `ListStates()` and `SetState(name)`,
+plus `Time`, `CurrentState`, `IsConnected` and the underlying `Client`
+(`DMClient`).
 
-## Logging
+## Ports and discovery
 
-All four components default to quiet, low-frequency logging (errors and
-one-time state changes only) with chatty per-message logging gated behind
-an opt-in flag: `PVLink.py`'s `PVLINK_VERBOSE` env var (or set live from the
-Python shell), `datamanager.py`'s `--verbose`/`-v`, Unity's `MeshReceiver`
-`VerboseLogging` Inspector toggle, and Unreal's `UE_LOG` `Verbose` level
-(use the Output Log's own verbosity filter).
+| Port | Who listens | Used for |
+|---|---|---|
+| 9010 TCP | `dm` | Everything: DMLink writing, apps reading, caches, abr_server. |
+| 9011 UDP | apps | `dm` broadcasts `DATAMANAGER-DISCOVERY 1` with its port, name and projects every 2 seconds (SPEC.md 5.6). |
+
+Broadcasts don't cross subnets or VPNs and are often blocked on managed Wi-Fi;
+set the address there. The protocol has no authentication yet, so don't
+expose a `dm` to the internet (SPEC.md 5.7).
