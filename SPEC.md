@@ -16,7 +16,9 @@ section 14 is what the code does.
 Section 15 gives a DM an upstream: another DM whose data it caches, checks and
 fetches only where it differs (its link is built; validation and fetching are
 design). Section 16, a design not yet built, shares the placement of the data
-in the room between collaborating apps.
+in the room between collaborating apps. Section 17, also a design, lets apps
+read data on demand and turns a pick in any renderer into an address of the
+data picked.
 
 ---
 
@@ -177,6 +179,7 @@ u8     role                1 = source, 2 = client, 3 = control
 u32    capabilities        bit 0: can decode zstd + shuffle (5.0.1)
                            bit 1: wants compressed ITEMs (clients only)
                            bit 2: uses upstream and cache messages (15.7)
+                           bit 3 (WELCOME only): answers data access messages (17.5)
 string peer_name           free text for logs, e.g. "Quest3-Greg"
 string project             source: project to write (required)
                            client/control: unused, ""
@@ -431,6 +434,7 @@ untimed is shown.
 | 42–49 | states (14.6) | client/control ↔ DM |
 | 50–99 | reserved: management/stats (section 11) | |
 | 100–105 | upstream and cache: `GET_INDEX`, `INDEX`, `FETCH`, `FETCHED`, `FETCH_DONE`, `HAVE` (15.7) | cached DM ↔ upstream |
+| 106–109 | data access: `GET_INFO`, `GET_VALUES` → DM; `INFO`, `VALUES` → client (17.5); clients also use `FETCH` | client ↔ DM |
 | 1000+ | reserved: experimental | |
 
 ## 6. Item types
@@ -1509,3 +1513,215 @@ app shows the data where its scene puts it.
   timeout. A forced takeover ("let me show you") may be wanted.
 - **Undo.** Values keep only the latest; "put it back" needs the earlier value,
   which an app could remember.
+
+## 17. Data access and picking
+
+**Status: design** (2026-11-30). Not implemented.
+
+### 17.1 Goals
+
+- App code can **read data from a DM on demand**, not only receive what
+  batches push: find out what arrays an item has, and read their values.
+- A **pick** in any renderer (PVLink, ABR) gives a **data address** (17.2):
+  which item, which version, and which point, line or cell. Both renderers
+  give the same address for the same data, in the terms of the `KeyData` as
+  stored, never of a renderer's meshes.
+- **Reading little costs little.** The values of a few arrays at a few points
+  cost bytes, not the whole item: a streamline item can be 27 MB per
+  timestep.
+- **One API everywhere**: a client connected to a DM, an internal DM (14.7)
+  and a cache (15) answer the same requests.
+- **Read-only.** Nothing here changes data.
+
+### 17.2 Data addresses
+
+A data address names one element of one version of one item:
+
+| Field | Meaning |
+|---|---|
+| `key` | The item's full address, `Org/Project/KeyData/Name` |
+| `time` | The time of the batch the pick was made in (NaN for an untimed item) |
+| `hash` | The version's hash, from that batch's `MANIFEST` (5.3) |
+| `kind` | `point`, `line` or `cell` |
+| `point` | The point: the one picked (`point`), the nearest point of the line to the hit (`line`), or the nearest of `points` (`cell`) |
+| `cell` | `line`: the polyline's index in the item's cells (6.2); `cell`: the polygon's index |
+| `points`, `weights` | `cell` only: the three points of the triangle hit (a polygon's fan triangle) and the hit's barycentric weights on them |
+
+- **Indices are the stored ones**: `point` indexes positions and arrays in the
+  order of 6.2, and `cell` counts cells in their stored order. A renderer that
+  splits, renumbers or expands geometry (PVLink's chunks, tubes and sprites;
+  ABR's per-line objects) maps back before it reports a pick (17.6).
+- **The value at a surface hit** is the arrays at `points` combined with
+  `weights`. Every array is a point array (6.1), so this is exact for what was
+  stored.
+- **An address is valid for its version.** Point and cell counts can change
+  from one time to the next, so point 10 at one time is not point 10 at the
+  next. Following a particle through time needs an ID array in the data (an
+  ordinary scalar array such as `ParticleId`, written by the source), which the
+  app reads like any other array. Streamlines from ParaView carry `SeedIds`.
+
+### 17.3 Reading data
+
+Three requests, from the cheapest:
+
+1. **Info**: the version's header (6.1) and its data length. This is how an
+   app discovers an item's topology, counts, bounds, and its array names and
+   ranges, without transferring data.
+2. **Values**: given arrays and points, their values. Points are given as a
+   list of point indices, or as a list of cells, which selects every point of
+   those cells in order: all the points of one streamline, say. The reply lists
+   the point indices it used. The pseudo-array `@position` gives positions, in
+   the ParaView frame (section 4).
+3. **Fetch**: the whole item, decoded as a batch's `ITEM` is. This is 15.7's
+   `FETCH`, which caches use too.
+
+**Which version.** Every request names a key and a time, and may name a hash.
+The DM resolves the version in effect at that time, as a snapshot does
+(section 3; NaN for an untimed item). If a hash is given and the version found
+has another one, the answer is `changed` and carries no data, so an app never
+reads values from a version other than the one picked (for example after
+ParaView sent that timestep again). An all-zero hash means "whatever is in
+effect".
+
+**What can be read.** Any item the DM holds, in any project, not only the
+items of the state a client follows. This matches 5.7: anyone who can connect
+can read every project.
+
+**Size.** A `VALUES` reply is capped at 64 MiB; a larger request is refused
+(`bad request`), and the app fetches the item instead.
+
+**Statuses**, per item answered:
+
+| Code | Meaning |
+|---|---|
+| 0 | OK |
+| 1 | No such item |
+| 2 | The item is absent at that time |
+| 3 | `changed`: the version in effect has another hash |
+| 4 | Not held: a cache without that version and with its link down (17.4) |
+| 5 | Bad request: unknown array, an index out of range, or a reply too large |
+
+### 17.4 Internal DMs, caches and chains
+
+- **Internal** (14.7): the in-process DM answers from its store.
+- **Cache** (15): answered from the cache when it holds the version asked for.
+  Otherwise, with its link up, the request goes up (15.2a) and the answer comes
+  back down. A fetched item is stored in the cache, as background fetching
+  would store it (15.4); info and values answers aren't, since they're partial.
+  With its link down, a cache answers from what it holds, and `not held` for
+  the rest.
+- A cache holding another version than the hash asked for treats it as not
+  held and asks its upstream, so a pick made against current data is answered
+  from current data.
+
+### 17.5 Messages
+
+| Type | Name | Direction | Payload |
+|---|---|---|---|
+| 106 | `GET_INFO` | client → DM | `u64 request_id, u32 count`, then `count × { string key, f64 time, u8[16] hash }` |
+| 107 | `INFO` | DM → client | `u64 request_id, u32 count`, then `count × { string key, f64 time, u8 status, u8[16] hash, u64 data_length, u32 meta_length, meta }`. `hash` and `meta` are the version found; empty unless status is 0 |
+| 108 | `GET_VALUES` | client → DM | `u64 request_id, string key, f64 time, u8[16] hash, u32 n_arrays`, then `n_arrays × string` array name, then `u8 select` (0 points, 1 cells), `u32 n`, then `n × u32` point or cell indices |
+| 109 | `VALUES` | DM → client | `u64 request_id, u8 status, u8[16] hash, u32 n_points`, then `n_points × u32` point indices, then `u32 n_arrays`, then for each array as asked: `string name, u8 components` (1 or 3), `f32[n_points × components]` |
+| 102–104 | `FETCH`, `FETCHED`, `FETCH_DONE` | as 15.7 | An all-zero hash in `FETCH` means the version in effect at `time` |
+
+A DM that answers these sets `WELCOME` capability bit 3. Clients send them only
+to such a DM; the API refuses at once otherwise. They are additive (5.1), so
+protocol 2.0 peers that don't know them are unaffected.
+
+### 17.6 API
+
+**C**, alongside 10 and 16.8 (indicative):
+
+```c
+uint64_t dm_get_info(dm_client*, const char* const* keys, const double* times,
+                     const uint8_t* hashes /* n × 16, or NULL */, uint32_t n);
+uint64_t dm_get_values(dm_client*, const char* key, double time, const uint8_t* hash,
+                       const char* const* arrays, uint32_t n_arrays,
+                       int select_cells, const uint32_t* indices, uint32_t n);
+uint64_t dm_fetch(dm_client*, const char* const* keys, const double* times,
+                  const uint8_t* hashes, uint32_t n);
+```
+
+Each returns a request id (0 if refused) answered by events: `DM_EV_INFO` (one
+per item: key, time, code = status, hash, meta, `data_length`),
+`DM_EV_VALUES` (code = status, hash; the point indices and the arrays' names,
+components and floats), and `DM_EV_FETCHED` / `DM_EV_FETCH_DONE` (as
+`DM_EV_ITEM`, then the keys not found). `dm_event` grows by the fields these
+need; `dm_event_size` lets wrappers check.
+
+**Unity**, `DMClient`:
+
+- `GetInfo(key, time, hash)`, `GetValues(address or key/time/hash, arrays,
+  points or cells)` and `Fetch(key, time, hash)`, each returning a request id
+  answered by an event (`InfoReceived`, `ValuesReceived`, `ItemFetched`), and
+  `Task` versions (`GetInfoAsync`, ...) that complete on the main thread, in
+  `Dispatch`.
+- `DMItemInfo`: status, hash, data length, and the parsed header: topology,
+  point and cell counts, bounds, and each array's name, components and range.
+- `DMValues`: status, the point indices, and per array its name, components
+  and values.
+- `DMDataAddress`: the fields of 17.2, which renderers return from a pick.
+
+Example: show everything about a picked particle.
+
+```csharp
+if (receiver.Raycast(ray, out var pick))
+{
+    var info = await client.GetInfoAsync(pick.Address.Key, pick.Address.Time, pick.Address.Hash);
+    var values = await client.GetValuesAsync(pick.Address, info.ArrayNames, new[] { pick.Address.Point });
+    foreach (var a in values.Arrays) Debug.Log($"{a.Name} = {string.Join(", ", a.Values)}");
+}
+```
+
+**Renderers.**
+
+- PVLink (`MeshReceiver.Raycast`) and ABR (`ABRPicker.Raycast(Ray)`) both
+  return a `DMDataAddress` with each pick, at once. Reading values is the
+  app's, through the API above.
+- **PVLink points** are picked by a ray-to-point test over the item's
+  positions, kept while picking is on (12 bytes a point), with no colliders.
+  The nearest point whose drawn sphere the ray passes through wins. A point is
+  highlighted alone, by a per-point flag in the sprite shader.
+- **PVLink lines** become one object per polyline (renderer and collider), so
+  one line is highlighted alone and its address names it. Hundreds of objects
+  are fine; an item of tens of thousands of lines stays one mesh, and
+  highlighting it highlights the item.
+- **PVLink surfaces** keep their colliders. Chunks keep a vertex-to-point
+  table while picking is on, so a hit triangle maps back to stored points
+  and its cell.
+- **ABR** already picks in stored indices: a glyph's id is its point's index
+  in the dataset's vertex array, and a line's id its cell's index
+  (`cellIndexCounts`), both in the `KeyData`'s order. Surfaces map the hit
+  triangle back to its cell (Quads: two triangles a cell).
+- Both cast rays that hit either side of a surface (`Physics.queriesHitBackfaces`),
+  since surfaces are drawn two-sided.
+
+### 17.7 Order of work
+
+1. **DM**: `GET_INFO` and `GET_VALUES` answered from a store, for networked
+   and internal clients; tests, including `changed` and the size cap.
+2. **C API and `DMClient`**, with the `Task` versions; the prebuilt libraries
+   rebuilt (macOS, Windows, Android, iOS).
+3. **PVLink addresses**: ray-to-point picking and per-point highlighting for
+   points, one object per line, vertex-to-point tables. The PVLink example
+   lists every array at a pick.
+4. **ABR addresses** in `ABRPick`; the ABR example lists every array at a
+   pick, as PVLink's does.
+5. **Caches and chains**: forwarding up, with `FETCH` for clients built
+   alongside background fetching (15.9 step 4).
+
+### 17.8 Open questions
+
+- **Scripts.** A Python client (or `dm_probe`) on the same requests would let
+  notebooks and ParaView scripts read a DM's data, and look up what a headset
+  picked.
+- **Cell data.** Sources convert cell arrays to point arrays (6.1), so a cell's
+  own value is gone; a surface pick gives interpolated values. Sending cell
+  arrays as well would need a format change.
+- **Sharing a selection.** Highlights are each app's own. Several headsets
+  could share a selection as a shared value (16.2), such as
+  `selection/default` holding data addresses.
+- **Voxels.** An address for a voxel (its index, or i, j, k) waits for volume
+  rendering.
+- **Subsets of arrays in batches** (section 11) is the same idea applied to
+  what batches carry; `GET_VALUES` doesn't need it.
