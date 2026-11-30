@@ -10,6 +10,8 @@ Shader "ParaViewLink/ScalarFieldLit"
     {
         _ColorScale ("Colour scale (set per renderer)", Float) = 1
         _ColorOffset ("Colour offset (set per renderer)", Float) = 0
+        _Highlight ("Highlight amount (set per renderer)", Range(0,1)) = 0
+        _HighlightColor ("Highlight colour (set per renderer)", Color) = (1,0,0,1)
         _Colormap  ("Colormap",  2D)    = "white" {}
         _Smoothness("Smoothness", Range(0,1)) = 0.3
         _Specular  ("Specular",   Range(0,1)) = 0.12
@@ -59,6 +61,8 @@ Shader "ParaViewLink/ScalarFieldLit"
             float4 _Colormap_ST;
             float  _ColorScale;
             float  _ColorOffset;
+            float4 _HighlightColor;
+            float  _Highlight;
             float  _Smoothness;
             float  _Specular;
             CBUFFER_END
@@ -97,6 +101,8 @@ Shader "ParaViewLink/ScalarFieldLit"
             {
                 half3 albedo = SAMPLE_TEXTURE2D(_Colormap, sampler_Colormap,
                                                 float2(saturate(IN.scalar), 0.5)).rgb;
+                // Picked: blended toward the highlight colour.
+                albedo = lerp(albedo, _HighlightColor.rgb, _Highlight);
 
                 // Two-sided: a back face is lit with its normal flipped, so the
                 // inside of a surface shades like the outside.

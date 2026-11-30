@@ -202,7 +202,8 @@ boundary).
 ParaView colored it: surfaces, lines and points, with ParaView's colormaps.
 Its `MeshReceiver` component on a **SimContainer** object fits the data into
 that object (longest side = 1 unit), turned so ParaView +Z is up (`UpAxis`).
-It follows the current state's time.
+It follows the current state's time. With picking on, `TryPick` gives the item
+a ray hit and its colour-by value there, and `SetHighlight` highlights items.
 
 **Docs:** [pvlink/README.md](pvlink/README.md) (what's current and what's
 superseded in `pvlink/`, MeshReceiver's settings, ports).

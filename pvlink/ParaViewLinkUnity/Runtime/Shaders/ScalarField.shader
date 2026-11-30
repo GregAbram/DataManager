@@ -10,6 +10,8 @@ Shader "ParaViewLink/ScalarField"
     {
         _ColorScale ("Colour scale (set per renderer)", Float) = 1
         _ColorOffset ("Colour offset (set per renderer)", Float) = 0
+        _Highlight ("Highlight amount (set per renderer)", Range(0,1)) = 0
+        _HighlightColor ("Highlight colour (set per renderer)", Color) = (1,0,0,1)
         _Colormap ("Colormap", 2D) = "white" {}
     }
 
@@ -48,6 +50,8 @@ Shader "ParaViewLink/ScalarField"
             float4 _Colormap_ST;
             float  _ColorScale;
             float  _ColorOffset;
+            float4 _HighlightColor;
+            float  _Highlight;
             CBUFFER_END
 
             struct Attributes
@@ -78,8 +82,11 @@ Shader "ParaViewLink/ScalarField"
             half4 frag(Varyings IN) : SV_Target
             {
                 // 1D colormap lookup: sample at (scalar, 0.5)
-                return SAMPLE_TEXTURE2D(_Colormap, sampler_Colormap,
-                                        float2(saturate(IN.scalar), 0.5));
+                half4 c = SAMPLE_TEXTURE2D(_Colormap, sampler_Colormap,
+                                           float2(saturate(IN.scalar), 0.5));
+                // Picked: blended toward the highlight colour.
+                c.rgb = lerp(c.rgb, _HighlightColor.rgb, _Highlight);
+                return c;
             }
             ENDHLSL
         }

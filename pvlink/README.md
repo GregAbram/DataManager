@@ -64,12 +64,20 @@ app on a state steps through time together.
 | `BaseScalarMaterial` | | Material with the ScalarField shader (`Materials/M_ScalarField.mat`); one copy per colored variable. |
 | `BasePointMaterial`, `PointSize`, `LineWidth` | | Points drawn as sprites, and line radius, as fractions of the domain diagonal. |
 | `MaxChunkVertices` | 4,000,000 | Bigger items are split into chunks (fits Quest's 128 MB buffer limit). |
-| `picking` | off | Give each mesh a collider so it can be picked with a ray (`TryGetItem`). |
+| `picking` | off | Give each mesh a collider so it can be picked with a ray (`TryPick`, `TryGetItem`). |
+| `HighlightColor` / `HighlightAmount` | red / 0.6 | What highlighted items are blended toward, and how far. |
 | `VerboseLogging` | off | Per-message logging. |
 
 From code: `Play()`, `Pause()`, `Step(n)`, `ListStates()` and `SetState(name)`,
 plus `Time`, `CurrentState`, `IsConnected` and the underlying `Client`
 (`DMClient`).
+
+Picking, with `picking` on: `TryPick(hit, out pick)` takes a `Physics.Raycast`
+hit and gives the item (`pick.Item`, its full key), the point, and the value of
+the item's colour-by variable there (`pick.ColorBy`, `pick.Value`, when
+`pick.HasValue`). `SetHighlight(key, on)`, `ToggleHighlight(key)` and
+`ClearHighlights()` highlight whole items; a highlight stays on as time moves
+on. Points aren't pickable.
 
 ## Ports and discovery
 
