@@ -305,9 +305,11 @@ namespace IVLab.ABREngine
                 // NOTE: this may change the data range from the one imported in the RawDataset.
                 if (float.IsNaN(scalarDataVariable.Range.min) || float.IsNaN(scalarDataVariable.Range.max))
                 {
-                    var noNans = rawDataset.GetScalarArray(DataPath.GetName(scalarPath)).Where(v => !float.IsNaN(v));
-                    scalarDataVariable.Range.min = noNans.Min();
-                    scalarDataVariable.Range.max = noNans.Max();
+                    // Values left out (SPEC.md 17.7) can't give a range: 0..1 until they're read.
+                    var values = rawDataset.GetScalarArray(DataPath.GetName(scalarPath));
+                    var noNans = values?.Where(v => !float.IsNaN(v)).ToArray() ?? new float[0];
+                    scalarDataVariable.Range.min = noNans.Length > 0 ? noNans.Min() : 0;
+                    scalarDataVariable.Range.max = noNans.Length > 0 ? noNans.Max() : 1;
                 }
 
                 scalarDataVariable.OriginalRange.min = scalarDataVariable.Range.min;

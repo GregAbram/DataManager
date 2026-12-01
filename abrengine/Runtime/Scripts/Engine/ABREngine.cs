@@ -1190,6 +1190,9 @@ namespace IVLab.ABREngine
         /// </summary>
         public void Render()
         {
+            // Arrays an impression needs that its batch left out (SPEC.md 17.7)
+            // are read from the DataManager first; this renders again when they arrive.
+            if (DataSource != null && !DataSource.EnsureArrays()) return;
             try
             {
                 lock (_stateLock)

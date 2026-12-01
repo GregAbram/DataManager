@@ -102,6 +102,8 @@ namespace IVLab.ABREngine
             public bool followLive = false;
             [Tooltip("Center the data and scale its longest axis to -1..1, from the Bounds/domain of the projects it uses, instead of using center and scale.")]
             public bool fitToBounds = false;
+            [Tooltip("Keep every array of every item. Off: only the arrays the state uses are kept, and others are read from the DataManager when a style change needs them (SPEC.md 17.7).")]
+            public bool keepAllArrays = false;
         };
 
         [System.Serializable]

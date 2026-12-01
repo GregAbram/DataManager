@@ -367,8 +367,12 @@ namespace IVLab.ABREngine
         /// The same result as the byte[] constructor on that item with its
         /// positions' z negated (DMDataSource.ToRawDataset): positions get z
         /// negated, then ABRConfig center and scale; vectors get z negated.
+        /// With `keep`, only the arrays it names are read (SPEC.md 17.7): the
+        /// others keep their names and ranges but hold no values until
+        /// SetScalarArray or SetVectorArray fills them (DMDataSource reads them
+        /// from the DataManager when an impression needs them).
         /// </summary>
-        public RawDataset(JsonHeader jh, DMKeyDataView view)
+        public RawDataset(JsonHeader jh, DMKeyDataView view, ICollection<string> keep = null)
         {
             info = jh;
             bool voxels = info.meshTopology == DataTopology.Voxels;
@@ -417,17 +421,47 @@ namespace IVLab.ABREngine
 
             scalarArrays = new SerializableFloatArray[scalarArrayNames.Length];
             for (int i = 0; i < scalarArrays.Length; i++)
-                scalarArrays[i] = new SerializableFloatArray { array = view.Scalar(scalarArrayNames[i]).ToArray() };
+                scalarArrays[i] = new SerializableFloatArray
+                {
+                    array = keep == null || keep.Contains(scalarArrayNames[i]) ? view.Scalar(scalarArrayNames[i]).ToArray() : null,
+                };
 
             vectorArrays = new SerializableVectorArray[vectorArrayNames.Length];
             for (int i = 0; i < vectorArrays.Length; i++)
             {
-                var v = view.Vector(vectorArrayNames[i]);
-                var a = new Vector3[v.Length / 3];
-                for (int j = 0; j < a.Length; j++) a[j] = new Vector3(v[3 * j], v[3 * j + 1], -v[3 * j + 2]);
-                vectorArrays[i] = new SerializableVectorArray { array = a };
+                vectorArrays[i] = new SerializableVectorArray();
+                if (keep != null && !keep.Contains(vectorArrayNames[i])) continue;
+                vectorArrays[i].array = ZNegated(view.Vector(vectorArrayNames[i]));
             }
         }
+
+        // A vector array (x, y, z per point) in ABR's frame: z negated.
+        public static Vector3[] ZNegated(ReadOnlySpan<float> v)
+        {
+            var a = new Vector3[v.Length / 3];
+            for (int j = 0; j < a.Length; j++) a[j] = new Vector3(v[3 * j], v[3 * j + 1], -v[3 * j + 2]);
+            return a;
+        }
+
+        /// <summary>Whether an array's values are here (not just its name).</summary>
+        public bool HasArrayValues(string name) =>
+            (scalarDictionary.TryGetValue(name, out int s) && scalarArrays?[s]?.array != null) ||
+            (vectorDictionary.TryGetValue(name, out int v) && vectorArrays?[v]?.array != null);
+
+        /// <summary>Fills in a scalar array left out when this was built.</summary>
+        public void SetScalarArray(string name, float[] values)
+        {
+            if (scalarDictionary.TryGetValue(name, out int i)) scalarArrays[i] = new SerializableFloatArray { array = values };
+        }
+
+        /// <summary>Fills in a vector array left out when this was built (in ABR's frame).</summary>
+        public void SetVectorArray(string name, Vector3[] values)
+        {
+            if (vectorDictionary.TryGetValue(name, out int i)) vectorArrays[i] = new SerializableVectorArray { array = values };
+        }
+
+        /// <summary>Points the arrays have (num_points).</summary>
+        public int PointCount => info.num_points;
 
         /// <summary>
         /// A dataset with no points and the same topology, array names and

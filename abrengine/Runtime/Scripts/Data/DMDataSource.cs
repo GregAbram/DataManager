@@ -375,6 +375,8 @@ namespace IVLab.ABREngine
 
         private void OnBatch(DMBatch b)
         {
+            // Only the arrays the impressions and the state use are read (SPEC.md 17.7).
+            var used = _opts.keepAllArrays ? null : UsedArrays();
             var items = new List<DMItem>();
             var visAssets = new List<DMItem>();
             foreach (var it in b.Items.Values)
@@ -419,7 +421,7 @@ namespace IVLab.ABREngine
                 foreach (var it in items)
                 {
                     var r = new Built { Path = it.Key };
-                    try { r.Data = ToRawDataset(it.Meta, it.View); }
+                    try { r.Data = ToRawDataset(it.Meta, it.View, used == null ? null : KeepFor(used, it.Project, it.View.Topology)); }
                     catch (Exception e) { r.Error = e.Message; }
                     finally { it.Native.Dispose(); }   // the native bytes are no longer needed
                     built.Add(r);
@@ -463,6 +465,13 @@ namespace IVLab.ABREngine
                 }
             }
 
+            // The version and time shown, before anything renders: arrays read
+            // for them on demand (EnsureArrays) must come from this version.
+            CurrentTime = b.Time;
+            var versions = new Dictionary<string, Hash128>();
+            foreach (var kv in b.Manifest) versions[kv.Key] = kv.Value;
+            _versions = versions;
+
             foreach (var path in changed)
                 foreach (var di in ABREngine.Instance.GetDataImpressions(path))
                     di.RenderHints.DataChanged = true;
@@ -479,11 +488,142 @@ namespace IVLab.ABREngine
             else if (changed.Count > 0 || (_pendingVisAssets?.Count ?? 0) > 0) ABREngine.Instance.Render();
             _pendingVisAssets = null;
 
-            CurrentTime = b.Time;
-            var versions = new Dictionary<string, Hash128>();
-            foreach (var kv in b.Manifest) versions[kv.Key] = kv.Value;
-            _versions = versions;
             Client.Ack(b);
+        }
+
+        // ------------------------------------------------------- arrays (SPEC.md 17.7)
+
+        // Arrays kept for surfaces, which read their normals by name.
+        private static readonly string[] SurfaceArrays = { "Normals", "Normals_" };
+
+        // The array names in use, per project: the variables of every data
+        // impression, and of the state loaded or waiting to be applied
+        // (impressions it will create may not exist yet).
+        private Dictionary<string, HashSet<string>> UsedArrays()
+        {
+            var used = new Dictionary<string, HashSet<string>>();
+            void Add(string variablePath)
+            {
+                if (string.IsNullOrEmpty(variablePath)) return;
+                string project = DataPath.GetDatasetPath(variablePath);
+                if (!used.TryGetValue(project, out var names)) used[project] = names = new HashSet<string>();
+                names.Add(DataPath.GetName(variablePath));
+            }
+            foreach (var idi in ABREngine.Instance.GetAllDataImpressions() ?? new List<IDataImpression>())
+                foreach (var v in Variables(idi)) Add(v.Path);
+            foreach (var state in new[] { _engineState, ParseOrNull(_stateToApply) })
+                if (state is JContainer container)
+                    foreach (var o in container.DescendantsAndSelf().OfType<JObject>())
+                        if ((string)o["inputGenre"] == "Variable") Add((string)o["inputValue"]);
+            return used;
+        }
+
+        private static JToken ParseOrNull(string json)
+        {
+            if (string.IsNullOrEmpty(json)) return null;
+            try { return JToken.Parse(json); }
+            catch (Exception) { return null; }
+        }
+
+        private static HashSet<string> KeepFor(Dictionary<string, HashSet<string>> used, string project, DMTopology topology)
+        {
+            var keep = new HashSet<string>();
+            if (topology == DMTopology.Triangles || topology == DMTopology.Quads) keep.UnionWith(SurfaceArrays);
+            if (project != null && used.TryGetValue(project, out var names)) keep.UnionWith(names);
+            return keep;
+        }
+
+        // An impression's scalar and vector variables (its fields, on any base
+        // class): each one's path and whether it belongs to a KeyData.
+        private static IEnumerable<(string Path, Func<IKeyData, bool> IsPartOf)> Variables(IDataImpression idi)
+        {
+            for (var t = idi.GetType(); t != null && t != typeof(object); t = t.BaseType)
+                foreach (var f in t.GetFields(System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic |
+                                              System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.DeclaredOnly))
+                {
+                    var value = f.GetValue(idi);
+                    if (value is ScalarDataVariable s) yield return (s.Path, s.IsPartOf);
+                    else if (value is VectorDataVariable v) yield return (v.Path, v.IsPartOf);
+                }
+        }
+
+        private readonly HashSet<string> _fetching = new HashSet<string>();   // "key\nname" being read
+
+        /// <summary>
+        /// Whether every array the impressions use has its values here. If not,
+        /// reads the missing ones from the DataManager (GET_VALUES, all points,
+        /// at the version shown) and returns false; ABREngine.Render waits, and
+        /// renders again when they arrive. An array that can't be read is
+        /// filled with NaN, so nothing waits for ever.
+        /// </summary>
+        public bool EnsureArrays()
+        {
+            if (_opts.keepAllArrays || Client == null) return true;
+            var engine = ABREngine.Instance;
+            var missing = new Dictionary<string, (RawDataset ds, List<string> names)>();
+            foreach (var idi in engine.GetAllDataImpressions() ?? new List<IDataImpression>())
+            {
+                var kd = idi.GetKeyData();
+                if (kd == null || !engine.Data.TryGetRawDataset(kd.Path, out RawDataset ds) || ds == null) continue;
+                foreach (var v in Variables(idi))
+                {
+                    string name = DataPath.GetName(v.Path);
+                    if (!v.IsPartOf(kd) || ds.HasArrayValues(name)) continue;
+                    if (!missing.TryGetValue(kd.Path, out var m)) missing[kd.Path] = m = (ds, new List<string>());
+                    if (!m.names.Contains(name)) m.names.Add(name);
+                }
+            }
+            if (missing.Count == 0) return true;
+            foreach (var kv in missing) FetchArrays(kv.Key, kv.Value.ds, kv.Value.names);
+            return false;
+        }
+
+        private async void FetchArrays(string key, RawDataset ds, List<string> names)
+        {
+            names = names.Where(n => _fetching.Add(key + "\n" + n)).ToList();
+            if (names.Count == 0) return;   // already on their way
+            DMValues values = null;
+            try { values = await Client.GetValuesAsync(key, CurrentTime, VersionOf(key), names, DMSelect.All); }
+            catch (Exception) { }           // the client closed
+            foreach (var n in names) _fetching.Remove(key + "\n" + n);
+            var engine = ABREngine.Instance;
+            if (engine == null) return;
+            // Another version arrived meanwhile: it is asked for when it renders.
+            if (!engine.Data.TryGetRawDataset(key, out RawDataset now) || !ReferenceEquals(now, ds))
+            {
+                engine.Render();
+                return;
+            }
+            foreach (var n in names)
+            {
+                var a = values != null && values.IsOK ? values[n] : null;
+                bool scalar = ds.scalarArrayNames != null && Array.IndexOf(ds.scalarArrayNames, n) >= 0;
+                if (a != null && a.Components == 1 && scalar)
+                {
+                    ds.SetScalarArray(n, a.Values);
+                    continue;
+                }
+                if (a != null && a.Components == 3 && !scalar)
+                {
+                    ds.SetVectorArray(n, RawDataset.ZNegated(a.Values));
+                    continue;
+                }
+                Debug.LogWarning($"[ABR DataManager] {key}: can't read array {n} ({values?.Status.ToString() ?? "no answer"}); showing it as NaN");
+                if (scalar)
+                {
+                    var nan = new float[ds.PointCount];
+                    for (int i = 0; i < nan.Length; i++) nan[i] = float.NaN;
+                    ds.SetScalarArray(n, nan);
+                }
+                else
+                {
+                    var nan = new Vector3[ds.PointCount];
+                    for (int i = 0; i < nan.Length; i++) nan[i] = new Vector3(float.NaN, float.NaN, float.NaN);
+                    ds.SetVectorArray(n, nan);
+                }
+            }
+            foreach (var di in engine.GetDataImpressions(key)) di.RenderHints.DataChanged = true;
+            engine.Render();
         }
 
         // Before the data is built, which applies Config.center and scale. With
@@ -511,12 +651,12 @@ namespace IVLab.ABREngine
         /// to do. Vectors stay in the ParaView frame; RawDataset negates their z
         /// when it decodes them.
         /// </summary>
-        public static RawDataset ToRawDataset(string meta, DMKeyDataView view)
+        public static RawDataset ToRawDataset(string meta, DMKeyDataView view, ICollection<string> keep = null)
         {
             var hdr = JsonUtility.FromJson<RawDataset.JsonHeader>(meta);
             var c = hdr.bounds.center;
             hdr.bounds.center = new Vector3(c.x, c.y, -c.z);
-            return new RawDataset(hdr, view);   // checked against the header by the view
+            return new RawDataset(hdr, view, keep);   // checked against the header by the view
         }
 
         /// <summary>The same, from bytes copied into C# (for KeyData not read in place).</summary>

@@ -227,6 +227,12 @@ stored indices, and highlights by address. The older `ABRPicker` and
 `ABRPickHandler` remain for existing scenes, marked obsolete. The ABR example
 picks with `DMPicker` and `ReportValues`; the AR apps don't pick yet.
 
+**Memory:** ABR keeps only the arrays its impressions and state use (plus
+normals for surfaces); the others keep their names and ranges, and are read
+from the DataManager (`GET_VALUES`) when a style change needs them, before ABR
+renders (SPEC.md 17.7). `ABRConfig.dataManager.keepAllArrays` keeps everything.
+Ribbons keep no CPU copy of their geometry.
+
 **Glyph performance:**
 - Only the glyphs **Glyph Density** keeps are sent to the GPU.
 - **GlyphLod** keeps all glyphs within a per-frame triangle budget

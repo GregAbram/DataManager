@@ -1516,12 +1516,12 @@ app shows the data where its scene puts it.
 
 ## 17. Data access and picking
 
-**Status: design** (2026-11-30). Steps 1 to 4 of 17.8 are built
+**Status: design** (2026-11-30). Steps 1 to 5 of 17.8 are built
 (2026-11-30): a DM answers `GET_INFO` and `GET_VALUES` from its store, for
 networked and in-process clients, and sets `WELCOME` capability bit 3; the C
 API (`dm_get_info`, `dm_get_values`), `DMClient` and the shared picking types
-are in place, and PVLink's `MeshReceiver` and ABR's `ABRPickSource` are pick
-sources. `dm_fetch`
+are in place, PVLink's `MeshReceiver` and ABR's `ABRPickSource` are pick
+sources, and ABR keeps only the arrays it uses (17.7). `dm_fetch`
 waits for `FETCH` (step 6). The rest is design.
 
 ### 17.1 Goals
@@ -1815,15 +1815,19 @@ size, ribbon width, pattern and glyph orientation, and geometry that depends on
 them. So today ABR keeps every array of every item between time steps, in case
 a style change needs it. With 17.3 it doesn't have to.
 
-- **What ABR keeps**, per `KeyData`: positions, cells, `Normals` if present,
-  and the arrays the current state's data impressions name (their `Variable`
-  inputs). The rest is dropped when the item is decoded, with the item's native
-  bytes. Arrays named by no impression are never kept.
+- **What ABR keeps**, per `KeyData`: positions, cells, `Normals` for
+  surfaces, and the arrays its data impressions name (their `Variable`
+  inputs), or the state loaded or waiting to be applied names. The rest is
+  dropped when the item is decoded, with the item's native bytes, keeping
+  their names and ranges. Arrays named by no impression are never kept.
+  `ABRConfig.dataManager.keepAllArrays` keeps everything.
 - **A style change naming an array not kept** reads it with `GET_VALUES` (all
-  points, at the version shown), and the impression renders when it arrives,
-  as an impression waiting for its data does today (section 9). With an
-  internal DM or a cache on the device, as in PVAR and ABRAR, that is a local
-  read. Arrays too large for one `VALUES` reply (17.3) are read with `FETCH`.
+  points, at the version shown): before each render, ABR checks that every
+  variable an impression uses has its values, and if not, asks for them and
+  renders when they arrive. With an internal DM or a cache on the device, as
+  in PVAR and ABRAR, that is a local read. An array that can't be read (too
+  large for one `VALUES` reply, 17.3, until `FETCH`; or an error) is shown as
+  NaN, with a warning, so rendering never waits for ever.
 - **GlyphLod's** automatic thinning restyles glyphs, but reads only what the
   glyph renderers and the kept arrays hold, so it never waits on the DM.
 - **Ribbons** keep no geometry. Each line's mesh is written straight into
@@ -1867,7 +1871,11 @@ a style change needs it. With 17.3 it doesn't have to.
 5. **ABR's memory** (17.7): ribbons straight into mesh data, non-readable
    unless picking (this part needs nothing above, and can come first); then
    keeping only the arrays the state uses, reading the others with
-   `GET_VALUES`. Measured on a Quest before and after.
+   `GET_VALUES`. Measured on a Quest before and after. *Done 2026-11-30*
+   (ribbons `31dd90a`). On the fire-plume bake ABR keeps 1.1 of 14.4 MB of
+   arrays at t=200; a style change to an array not kept reads it (equal to the
+   DM's values) and re-renders, and later time steps keep it. Not yet
+   measured on a Quest.
 6. **Caches and chains**: forwarding up, with `FETCH` for clients built
    alongside background fetching (15.9 step 4).
 
