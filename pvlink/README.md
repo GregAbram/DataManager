@@ -36,7 +36,7 @@ app on a state steps through time together.
    "com.tacc.datamanager": "https://github.com/GregAbram/DataManager.git?path=unity/com.tacc.datamanager#<commit>",
    "com.paraviewlink.unity": "https://github.com/GregAbram/DataManager.git?path=pvlink/ParaViewLinkUnity#<commit>"
    ```
-   The repository is private, so Unity needs your GitHub sign-in to fetch them.
+   The repository is public, so Unity fetches them with no sign-in.
 2. **Add a container:** **Tools > ParaViewLink > Create SimContainer Prefab**
    makes `Assets/ParaViewLink/SimContainer.prefab`, a cube with a
    `SimContainerObject`, a `MeshReceiver` and `M_ScalarField`. Or add those two

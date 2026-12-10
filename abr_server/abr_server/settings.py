@@ -25,7 +25,31 @@ BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 # See https://docs.djangoproject.com/en/3.0/howto/deployment/checklist/
 
 # SECURITY WARNING: keep the secret key used in production secret!
-SECRET_KEY = 'x=$0ckn%%(3&z4f8c357p^^wh2$=8v_sci$5$n=oqca^^67f*8'
+# Signs sessions and CSRF tokens. From the environment, or else made once at
+# random and kept in .secret_key beside manage.py (ignored by git and Docker
+# builds), so it survives restarts and is never in the repository.
+def _secret_key():
+    key = os.environ.get('ABR_SERVER_SECRET_KEY', '').strip()
+    if key:
+        return key
+    path = os.path.join(BASE_DIR, '.secret_key')
+    try:
+        with open(path) as f:
+            key = f.read().strip()
+    except OSError:
+        key = ''
+    if not key:
+        import secrets
+        key = secrets.token_urlsafe(50)
+        try:
+            with open(path, 'w') as f:
+                f.write(key + '\n')
+            os.chmod(path, 0o600)
+        except OSError:
+            pass   # read-only folder: a new key each start, which only ends sessions
+    return key
+
+SECRET_KEY = _secret_key()
 
 # SECURITY WARNING: don't run with debug turned on in production!
 DEBUG = True

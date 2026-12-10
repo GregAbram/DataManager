@@ -113,7 +113,7 @@ Do [Part 1](#part-1-set-up) first, then [Part 2: PVLink](#part-2-pvlink),
 
 ### Clone
 
-The repository is private. You need a GitHub account that has been added to it.
+The repository is public, so anyone can clone it:
 
 ```powershell
 git clone https://github.com/GregAbram/DataManager.git
@@ -281,6 +281,10 @@ ABR shows nothing until its state has ABR styling. You add it in the browser wit
    Then run the same `docker run` command with `abr_server` in place of
    `gregabram/abr_server` at the end. To switch images, first remove the old
    container with `docker rm -f abr`.
+
+   On its first start `abr_server` makes its own secret key, kept in
+   `abr_server\.secret_key` and never committed; there is nothing to set up.
+   See `abr_server\README.md`, "Secret key", to supply one instead.
 
 3. Open <http://localhost:8000>. The name of the current state, `Demo-wavelet`, is at
    the top. Style your data: each change is saved to that state as you make it, and

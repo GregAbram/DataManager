@@ -21,8 +21,9 @@ RUN apt-get --yes update \
 COPY requirements.txt requirements.txt
 RUN python3 -m pip install -r requirements.txt 
 
-# The repository is private, so the image takes this folder as it is checked
-# out rather than cloning it. Build from here: docker build .
+# The image takes this folder as it is checked out, so it matches your
+# clone, rather than cloning the repository. Build from here: docker build .
+# .dockerignore keeps the generated secret key (.secret_key) out of it.
 COPY . /usr/local/abr_server
 
 WORKDIR /usr/local/abr_server

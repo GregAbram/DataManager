@@ -104,7 +104,7 @@ All are on GitHub under GregAbram.
 
 | Repository | What it holds | Main docs |
 |---|---|---|
-| [DataManager](https://github.com/GregAbram/DataManager) (private) | `dm` (C++ server and core library), `DMLink.py` (ParaView plugin), the Unity client package, PVLink for Unity, ABREngine, abr_server, example Unity projects | [README](README.md), [USER_GUIDE](USER_GUIDE.md), [SPEC](SPEC.md) |
+| [DataManager](https://github.com/GregAbram/DataManager) | `dm` (C++ server and core library), `DMLink.py` (ParaView plugin), the Unity client package, PVLink for Unity, ABREngine, abr_server, example Unity projects | [README](README.md), [USER_GUIDE](USER_GUIDE.md), [SPEC](SPEC.md) |
 | [AprilTags](https://github.com/GregAbram/AprilTags) | Unity package `edu.tacc.apriltags`: room colocation from wall tags, Survey/Quest/iPhone building blocks | README, CHANGELOG |
 | [AprilTag-UnityPackage](https://github.com/GregAbram/AprilTag-UnityPackage) | Fork of the AprilTag detector package it depends on | |
 | [Survey](https://github.com/GregAbram/Survey) | App that measures a room's tags | README, USER_GUIDE |
