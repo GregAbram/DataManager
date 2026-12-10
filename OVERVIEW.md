@@ -5,8 +5,8 @@ DataManager. It covers the pieces in this repository, and the apps and tools
 that live in their own repositories. It starts with the big picture, then
 describes each component. For the DataManager alone, see the
 [README](README.md); for its protocol and store, [SPEC.md](SPEC.md); to set it
-up step by step, the [user guide](USER_GUIDE.md); for a quick start on a Windows
-or Mac laptop, [LAPTOP_SETUP.md](LAPTOP_SETUP.md).
+up step by step, the [user guide](USER_GUIDE.md); to view or author content on a
+Windows or Mac laptop, [LAPTOP_SETUP.md](LAPTOP_SETUP.md).
 
 ---
 
