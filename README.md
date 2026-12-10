@@ -113,7 +113,7 @@ The DataManager is C++ (`src/`), and builds into:
 
 | What | File | Used by |
 |---|---|---|
-| **`dmcore`**, the DataManager library | `dmcore.dll` (Windows), `libdmcore.so` (Android), `libdmcore.dylib` (macOS), `libdmcore.a` (iOS, static) | The engine plugins. It exports the plain C API in `include/dm/dm.h`. Unity reaches it through C# wrappers in `unity/com.tacc.datamanager` (`DMNative.cs` declares the C functions, `DMClient.cs` turns them into C# events); Unreal calls the C API directly. In an app it is either a client of a `dm`, or a whole DataManager running in-process (a store on the device, possibly caching a `dm`) |
+| **`dmcore`**, the DataManager library | `dmcore.dll` (Windows), `libdmcore.so` (Linux, Android), `libdmcore.dylib` (macOS), `libdmcore.a` (iOS, static) | The engine plugins. It exports the plain C API in `include/dm/dm.h`. Unity reaches it through C# wrappers in `unity/com.tacc.datamanager` (`DMNative.cs` declares the C functions, `DMClient.cs` turns them into C# events); Unreal calls the C API directly. In an app it is either a client of a `dm`, or a whole DataManager running in-process (a store on the device, possibly caching a `dm`) |
 | **`dm`**, the server | `dm.exe` (Windows), `dm` (macOS, Linux) | Run on a desktop or server: stores what ParaView sends and serves it to apps. Built from the same core as `dmcore` |
 | `dm_probe`, `dm_tests` | | A test client using only the C API, and the unit tests |
 
@@ -152,6 +152,20 @@ Unity's Android SDK has a usable CMake (`SDK/cmake/3.22.1/bin`, with Ninja).
 To run the tools on a headset: `adb push` them to `/data/local/tmp/dm` and run
 with `LD_LIBRARY_PATH=.` (dm_probe links libdmcore.so).
 
+### Linux
+
+`scripts/build-linux.sh` builds in a Rocky Linux 9 container (Docker, x86_64)
+and runs the tests there. Rocky 9's glibc 2.34 is older than that of the
+systems it targets, so what it builds runs on Rocky/RHEL 9, including the TACC
+display walls, and on Ubuntu 22.04 and later. The C++ runtime is linked in, and
+the script fails if anything needs a newer glibc. It produces
+`build-linux/libdmcore.so`, `build-linux/dm` and the test tools; `--plugin`
+also copies `libdmcore.so` into the Unity package.
+
+On a Linux machine with gcc 11 or later, the plain build above works too, for a
+`dm` to run there. On TACC's ls6, use gcc 13 and link the C++ runtime
+statically (see PVBridge's `TACC.md`).
+
 ### Windows
 
 Visual Studio 2022 Build Tools (Desktop development with C++) provides MSVC,
@@ -175,6 +189,7 @@ copies of `dmcore`, which do not update when `src/` changes. Rebuild them with
 | Platform | Options | Notes |
 |---|---|---|
 | Windows | Release, `-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded` | |
+| Linux (Unity only) | `scripts/build-linux.sh --plugin` | x86_64; runs on glibc 2.34 and later |
 | macOS | Release, `-DCMAKE_OSX_ARCHITECTURES="x86_64;arm64" -DCMAKE_OSX_DEPLOYMENT_TARGET=11.0` | |
 | Android | As above, under Android | Then `llvm-strip --strip-unneeded` |
 | iOS (Unity only) | Release, `-DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_SYSROOT=iphoneos -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=13.0` | Then merge in zstd: `libtool -static -o libdmcore.a build-ios/libdmcore.a build-ios/_deps/zstd-build/lib/libzstd.a` |
@@ -281,8 +296,10 @@ python3 tests/test_upstream.py                                # a chain of three
 As of November 2026 (protocol 2.0: states and time, SPEC 14):
 
 - **Core, `dm` and the C API** build and pass their tests on macOS and Windows
-  (MSVC), and run on Android arm64 (Quest 3). The iOS library builds, but
-hasn't been tried on a device with protocol 2.0. Not built on Linux.
+  (MSVC), and on Linux x86_64 (Rocky 9, in a container), and run on Android
+  arm64 (Quest 3). The iOS library builds, but hasn't been tried on a device
+  with protocol 2.0. The Linux `libdmcore.so` loads on Rocky 9 and Ubuntu
+  24.04, but no Unity app has been run on Linux yet.
 - **ParaView:** DMLink sends from the ParaView GUI and from pvserver on a
   remote compute node (LS6, through an SSH tunnel), and its end-to-end test
   passes in pvpython.

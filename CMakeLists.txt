@@ -70,6 +70,11 @@ endif()
 if(ANDROID)
   target_link_libraries(dmcore PRIVATE log)
 endif()
+# Linux: export only the dm_ API, not the zstd or (when linked in) C++ runtime
+# symbols, so the library can't clash with the host app's copies.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND DM_BUILD_SHARED)
+  target_link_options(dmcore PRIVATE -Wl,--exclude-libs,ALL)
+endif()
 if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
   target_compile_options(dmcore PRIVATE -Wall -Wextra -Wno-unused-parameter)
 endif()
