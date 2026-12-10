@@ -1,12 +1,31 @@
-# How to Set Up ABR on Your Own Laptop
+# Setting Up ABR and PVLink on Your Own Laptop or Headset
 
-There are two ways to use ABR on a Windows or Mac laptop, and they need very
-different amounts of setup:
+ABR and PVLink are two packages for showing scientific data in Unity (and, soon,
+Unreal Engine) applications. They inject data, often prepared in ParaView, into
+independently developed VR and AR applications at run time: the applications are
+built with no knowledge of the data they will show. This guide uses the example
+app that comes with each package, on a Windows or Mac laptop or a Quest headset.
+
+Both get their data from the DataManager, and in both you turn, zoom, play through
+time and pick the same way. They differ in where the look of the data comes from:
+
+| | ABR | PVLink |
+| --- | --- | --- |
+| The look comes from | ABR styling, made in a browser with `abr_server` and saved with the data | ParaView: the colours, colormaps and geometry it sends |
+| How it can look | ABR's colormaps, glyphs, ribbons and textures, designed for VR and AR | As in ParaView; points as spheres, lines as tubes |
+| What it shows | States that have ABR styling | Any state, as soon as ParaView sends it |
+| Best when | You want a designed, expressive look | You want what you see in ParaView, with no extra step |
+
+Both can show the same data, side by side if you like. A store made for ABR also
+works in PVLink, with ParaView's colours.
+
+There are two ways to use either app, and they need very different amounts of
+setup:
 
 | | View content someone made | Author your own content |
 | --- | --- | --- |
-| What you do | Open a store (a folder of data, states and styling) in the ABR or PVLink app, then turn it, zoom, step through time and pick | Send data from ParaView, style it in a browser, and see it in the app |
-| What you need | Unity and the example app; nothing else | Unity, ParaView with DMLink, a DataManager server (`dm`), and `abr_server` in Docker |
+| What you do | Open a store (a folder of data, states and styling) in the ABR or PVLink app, then turn it, zoom, step through time and pick | Send data from ParaView and see it in the app; for ABR, style it in a browser |
+| What you need | Unity and the example app; nothing else | Unity, ParaView with DMLink and a DataManager server (`dm`); for ABR, also `abr_server` in Docker |
 | Where it's described | [Part 1](#part-1-view-content-someone-made) | [Part 2](#part-2-author-your-own-content) |
 
 Everything comes from one public GitHub repository, `GregAbram/DataManager`. The
@@ -23,7 +42,7 @@ including Quest headsets and caching, see the [user guide](USER_GUIDE.md).
 | [ParaView](https://www.paraview.org/download/) | 6.1.1 (the version tested) | 6.1.1 | Authoring |
 | [Docker Desktop](https://www.docker.com/products/docker-desktop/) | Yes | Yes | Authoring with ABR styling |
 
-Android Build Support in Unity is only needed to build for a Quest headset.
+Android Build Support in Unity is needed only for a Quest headset: to build for it, and for the `adb` that loads content onto it.
 
 ## Get the code
 
@@ -54,44 +73,141 @@ Open the example project first:
    minutes.
 2. Open `Assets/Scenes/Example.unity`.
 
-Then use one of these three ways in.
+Then use one of these three ways in. A runs the app entirely on its own; B and
+C share one DataManager among several people's apps, which move through time
+together.
 
-### A. The store inside the app: nothing else running
+### A. Load a store into the app's own DataManager
 
-The app serves a store of its own in-process (the "internal DataManager"): no
-`dm`, no network, no ParaView. Copy the store, as a folder named `store`, into the
-app's data folder:
+Each app has a DataManager built in (the "internal DataManager"). Give it a store
+and the app runs entirely on its own: no `dm`, no network, no ParaView, no
+`abr_server`. This works the same on a laptop and on a Quest headset.
+
+The app never has to be rebuilt for new content. The same build shows whatever
+store you load into it, and one store can hold many projects and states, so a
+single install can carry several pieces of content at once.
+
+```
+  +---------------------------------------------------+
+  | ABR or PVLink app (laptop, or a Quest headset)    |
+  |  the same build for any content                   |
+  |                                                   |
+  |   renderer (ABREngine or PVLink)                  |
+  |        |                                          |
+  |        v                                          |
+  |   internal DataManager (inside the app)           |
+  |        |                                          |
+  |        v                                          |
+  |   store, loaded separately                        |
+  |   (projects, states, ABR styling, VisAssets)      |
+  +---------------------------------------------------+
+               ^
+               | copy a store in: a folder copy on a
+               | laptop, adb push to a headset
+
+     no dm, no network, no ParaView, no abr_server;
+     time, play and pause are this app's own
+```
+
+#### What to load
+
+A store as its author's `dm` wrote it, usually the whole `media/datasets` folder,
+copied as one folder with its hidden `.states` and `.visassets` folders. To put
+several pieces of content in one store, the author sends them all to the same
+`dm`, as different projects and states.
+
+#### Load it on a laptop
+
+Copy the store, as a folder named `store`, into the app's data folder:
 
 | App | Windows | Mac |
 | --- | --- | --- |
 | ABR example | `%USERPROFILE%\AppData\LocalLow\DefaultCompany\ABRExample\store` | `~/Library/Application Support/DefaultCompany/ABRExample/store` |
 | PVLink example | `%USERPROFILE%\AppData\LocalLow\DefaultCompany\PVLinkExample\store` | `~/Library/Application Support/DefaultCompany/PVLinkExample/store` |
 
-On a Mac, `~/Library` is hidden in Finder: use **Go > Go to Folder** and paste the
-path. Create the folders above `store` if they aren't there yet.
+Create the folders above `store` if they aren't there yet. On a Mac, `~/Library`
+is hidden in Finder: use **Go > Go to Folder** and paste the path. In Windows
+Explorer, turn on **View > Show > Hidden items** to check `.states` came along.
 
-Press **Play**: the store's current state appears. Time works as usual, but only
-this app follows it. Remove the `store` folder to go back to using a `dm`. If an
-address is also saved in the app's address box, the store becomes a cache of
-that `dm` instead (see "Caching a DataManager" in the
+#### Load it on a Quest headset
+
+Copy the store to `/sdcard/DataManager/store` with `adb`, over USB, with the
+headset in developer mode. Every example app on the headset reads that one
+store. `adb` comes with Unity's Android support:
+
+- Windows: `C:\Program Files\Unity\Hub\Editor\6000.3.10f1\Editor\Data\PlaybackEngines\AndroidPlayer\SDK\platform-tools\adb.exe`
+- Mac: `/Applications/Unity/Hub/Editor/6000.3.10f1/PlaybackEngines/AndroidPlayer/SDK/platform-tools/adb`
+
+From the folder holding the store (here `media/datasets`; write `media\datasets`
+on Windows), remove any older store, then copy the new one:
+
+```
+adb shell rm -rf /sdcard/DataManager/store
+adb push media/datasets /sdcard/DataManager/store
+```
+
+Each app needs All files access to read it. Grant it once per app, and again
+after installing an app afresh:
+
+```
+adb shell appops set edu.utexas.tacc.abrexample MANAGE_EXTERNAL_STORAGE allow
+adb shell appops set edu.utexas.tacc.pvlinkexample MANAGE_EXTERNAL_STORAGE allow
+```
+
+An app that can't read the store says so in its log and looks for a `dm` on the
+network instead. To give one app a store of its own instead, push it to
+`/sdcard/Android/data/<app id>/files/store`; that store comes first, and needs no
+All files access.
+
+#### Choose what to show
+
+The app starts on the store's current state, the one its author left current.
+To move between the store's states, use the **<** and **>** buttons on the State
+bar on a laptop, or push the right thumbstick up or down on a Quest. Time is the
+app's own: Play, Pause and the time bar move only this app.
+
+#### Change or remove it
+
+To load new content, replace the store folder and restart the app. To go back to
+using a `dm`, remove the store. If an address is also saved in the app's address
+box (on a Quest, in `/sdcard/DataManager/address.txt`), the store becomes a cache
+of that `dm` instead (see "Caching a DataManager" in the
 [examples README](examples/unity/README.md)); clear the address to use the store
 alone.
 
-On a Quest headset, both examples look in `/sdcard/DataManager/store` instead; see
-"Without a DataManager" in the [examples README](examples/unity/README.md).
-
 ### B. A DataManager that's already running
+
+One `dm` serves the store to every app connected to it. Each person runs their own
+app, but all of them follow the same state on the same clock: play, pause or step
+in any one, and every app on that state moves with it.
+
+```
+                +--------------------------------------+
+                | dm, serving the store                |
+                | (a lab machine; or your own, see C)  |
+                | one state, one shared clock          |
+                +--------------------------------------+
+                   |                |                |
+                   | network        | network        | network
+                   v                v                v
+        +----------------+  +----------------+  +----------------+
+        | ABR example    |  | PVLink example |  | headset app    |
+        | on a laptop    |  | on a laptop    |  | on a Quest     |
+        +----------------+  +----------------+  +----------------+
+
+     every app shows the same time step; a time change in one
+     reaches all of them
+```
 
 If a lab machine runs a `dm` with the content, press **Play**. With the address box
 empty, the app joins the only `dm` announcing on the network. Otherwise type its
-address (`host` or `host:port`) and press **Connect**. Everything you see follows
-that `dm`, so time moves together for everyone watching the same state.
+address (`host` or `host:port`) and press **Connect**.
 
 ### C. Your own `dm` serving the store
 
-To have several apps follow the same state together, for example the ABR and
-PVLink examples side by side, or a headset beside the laptop, serve the store with
-your own `dm`. Build it as in [Part 2](#build-and-start-the-datamanager), then:
+To share a store the same way (the picture under B) with no lab machine, for
+example the ABR and PVLink examples side by side, or a headset beside the laptop,
+serve it with your own `dm`. Build it as in [Part 2](#build-and-start-the-datamanager), then:
 
 ```
 build-win\dm.exe --store <the store folder>      (Windows)
@@ -260,12 +376,7 @@ PVLink shows the data as ParaView colours it, so there is no browser step and no
 `abr_server` or Docker. You style the data in ParaView, with its colour-by array
 and colormap, and the app shows that.
 
-| | PVLink | ABR |
-| --- | --- | --- |
-| Where you style the data | ParaView | The browser, with `abr_server` |
-| Looks | Colours and geometry as in ParaView; points as spheres, lines as tubes | ABR's colormaps, glyphs, ribbons and textures |
-| What it needs | `dm` and ParaView with DMLink | `dm`, ParaView with DMLink, and `abr_server` in Docker |
-| Shows data | As soon as ParaView sends it | Once the state has ABR styling |
+The table at the top of this guide compares the two.
 
 To run it, after **Build and start the DataManager** and **Send data from
 ParaView**:
