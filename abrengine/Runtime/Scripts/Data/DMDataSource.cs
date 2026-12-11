@@ -274,6 +274,36 @@ namespace IVLab.ABREngine
             return items.ToList();
         }
 
+        // Writes a file other processes may be reading at the same moment (on a
+        // wall, every tile shares one media folder): leaves one that already
+        // holds these bytes alone, and otherwise writes a temporary file and
+        // renames it into place, so no reader ever sees it half written.
+        private static void WriteShared(string path, byte[] bytes)
+        {
+            try
+            {
+                if (File.Exists(path) && new FileInfo(path).Length == bytes.Length &&
+                    File.ReadAllBytes(path).AsSpan().SequenceEqual(bytes))
+                {
+                    return;
+                }
+            }
+            catch (IOException) { }   // being replaced right now: write ours
+            string tmp = path + ".tmp-" + Guid.NewGuid().ToString("N");
+            File.WriteAllBytes(tmp, bytes);
+            try
+            {
+                if (File.Exists(path)) File.Replace(tmp, path, null);
+                else File.Move(tmp, path);
+            }
+            catch (IOException)
+            {
+                // Another process put it there first: replace that one.
+                try { File.Replace(tmp, path, null); }
+                catch { File.Delete(tmp); throw; }
+            }
+        }
+
         private bool VisAssetsOnDisk(JToken abr)
         {
             string dir = Path.Combine(ABREngine.Instance.MediaPath, ABRConfig.Consts.VisAssetFolder);
@@ -407,7 +437,7 @@ namespace IVLab.ABREngine
                             string path = Path.GetFullPath(Path.Combine(dir, f.Key));
                             if (!path.StartsWith(Path.GetFullPath(dir))) continue;   // no escaping the folder
                             Directory.CreateDirectory(Path.GetDirectoryName(path));
-                            File.WriteAllBytes(path, f.Value);
+                            WriteShared(path, f.Value);
                         }
                         lock (written) written.Add(uuid);
                     }
