@@ -289,7 +289,8 @@ camera and content pose every frame. Adapted from ABR_Assets'
 `TiledDisplayManager` and `CameraModel`; it needs no renderer. The ABR and
 PVLink examples use it, following one `dm` for time; UnityWall's demo, with no
 data, follows the head node's clock. On Rocky 9, Unity 6 players run through
-UnityWall's Apptainer runtime. Tested on rattler-dev; not yet on the walls.
+UnityWall's Apptainer runtime. Run across Rattler's 18 tiles (ABR, PVLink and
+UnityWall's demo); not yet on Stallion.
 Frame swap sync is a separate MPI-based component.
 
 **Docs:** [WALL.md](WALL.md) (ABR and PVLink), UnityWall's README.

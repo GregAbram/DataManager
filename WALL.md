@@ -72,6 +72,14 @@ two tiles, on the GPU display and over VNC, and ABR with 5 × 5 tiles on the
 GPU display. The tiles started together, showed seamless pieces, turned with
 the head node, and moved through time together.
 
+Run on Rattler, 2026-12-11: ABR and PVLink across all 18 tiles, from
+DisplayCluster's live wall file, with a `dm` on `rattler` serving a test store
+(`WALL_ARGS="-dm rattler"`) and the head node on a VNC desktop. Every tile
+connected to the head node and loaded its data from the `dm` (all 18 ABR
+processes started at once, sharing one media folder), and the surface ran
+seamlessly across the mullion between the two tiles it spanned. The procedure
+is UnityWall's `TACC_WALLS.md`.
+
 ## If something goes wrong
 
 Besides UnityWall's list:
