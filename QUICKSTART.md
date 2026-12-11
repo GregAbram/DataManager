@@ -1,4 +1,4 @@
-# Setting Up ABR and PVLink on Your Own Laptop or Headset
+# Quick Start: ABR and PVLink
 
 ABR and PVLink are two packages for showing scientific data in Unity (and, soon,
 Unreal Engine) applications. They inject data, often prepared in ParaView, into
@@ -38,11 +38,15 @@ including Quest headsets and caching, see the [user guide](USER_GUIDE.md).
 | --- | --- | --- | --- |
 | [Git](https://git-scm.com/downloads) | Git for Windows | Comes with the Xcode Command Line Tools | Both |
 | Unity Hub | Unity **6000.3.10f1** | Unity **6000.3.10f1** | Both |
-| Build tools | Visual Studio 2022 Build Tools, with **Desktop development with C++** (includes CMake and Ninja) | Xcode Command Line Tools (`xcode-select --install`), plus `brew install cmake ninja` | Authoring, or serving a store to several apps (Part 1, option C) |
+| Build tools | Visual Studio 2022 Build Tools | Xcode tools, CMake, Ninja | Authoring, or serving a store (Part 1, C) |
 | [ParaView](https://www.paraview.org/download/) | 6.1.1 (the version tested) | 6.1.1 | Authoring |
 | [Docker Desktop](https://www.docker.com/products/docker-desktop/) | Yes | Yes | Authoring with ABR styling |
 
-Android Build Support in Unity is needed only for a Quest headset: to build for it, and for the `adb` that loads content onto it.
+How to install the build tools is under
+[Build and start the DataManager](#build-and-start-the-datamanager).
+
+Android Build Support in Unity is needed only for a Quest headset: to build for
+it, and for the `adb` that loads content onto it.
 
 ## Get the code
 
@@ -118,12 +122,16 @@ several pieces of content in one store, the author sends them all to the same
 
 #### Load it on a laptop
 
-Copy the store, as a folder named `store`, into the app's data folder:
+Copy the store, as a folder named `store`, into the app's data folder. That is
+the app's name, `ABRExample` or `PVLinkExample`, inside a folder that depends on
+the system:
 
-| App | Windows | Mac |
-| --- | --- | --- |
-| ABR example | `%USERPROFILE%\AppData\LocalLow\DefaultCompany\ABRExample\store` | `~/Library/Application Support/DefaultCompany/ABRExample/store` |
-| PVLink example | `%USERPROFILE%\AppData\LocalLow\DefaultCompany\PVLinkExample\store` | `~/Library/Application Support/DefaultCompany/PVLinkExample/store` |
+- Windows: `%USERPROFILE%\AppData\LocalLow\DefaultCompany\`
+- Mac: `~/Library/Application Support/DefaultCompany/`
+- Linux: `~/.config/unity3d/DefaultCompany/`
+
+For example, the ABR example on Windows reads
+`%USERPROFILE%\AppData\LocalLow\DefaultCompany\ABRExample\store`.
 
 Create the folders above `store` if they aren't there yet. On a Mac, `~/Library`
 is hidden in Finder: use **Go > Go to Folder** and paste the path. In Windows
@@ -182,18 +190,21 @@ app, but all of them follow the same state on the same clock: play, pause or ste
 in any one, and every app on that state moves with it.
 
 ```
-                +--------------------------------------+
-                | dm, serving the store                |
-                | (a lab machine; or your own, see C)  |
-                | one state, one shared clock          |
-                +--------------------------------------+
-                   |                |                |
-                   | network        | network        | network
-                   v                v                v
-        +----------------+  +----------------+  +----------------+
-        | ABR example    |  | PVLink example |  | headset app    |
-        | on a laptop    |  | on a laptop    |  | on a Quest     |
-        +----------------+  +----------------+  +----------------+
+                  +--------------------------------------+
+                  | dm, serving the store                |
+                  | (a lab machine; or your own, see C)  |
+                  | one state, one shared clock          |
+                  +--------------------------------------+
+                                     |
+                                     | network
+         +-----------------+---------+-------+-----------------+
+         |                 |                 |                 |
+         v                 v                 v                 v
+  +-------------+   +-------------+   +-------------+   +-------------+
+  | ABR example |   | PVLink      |   | ABR example |   | PVLink      |
+  | on a        |   | example on  |   | on a Quest  |   | example on  |
+  | computer    |   | a computer  |   |             |   | a Quest     |
+  +-------------+   +-------------+   +-------------+   +-------------+
 
      every app shows the same time step; a time change in one
      reaches all of them
@@ -278,6 +289,18 @@ your data from it.
 
 `dm` stores what ParaView sends and serves it to `abr_server` and to Unity. You
 build it once; the first build downloads zstd, so you need internet access.
+
+First install the build tools:
+
+- **Windows:** Visual Studio 2022 Build Tools, with the **Desktop development
+  with C++** workload, which includes CMake and Ninja.
+- **Mac:** the Xcode Command Line Tools, then CMake and Ninja with
+  [Homebrew](https://brew.sh):
+
+  ```
+  xcode-select --install
+  brew install cmake ninja
+  ```
 
 **Windows.** Open a **Command Prompt** (not PowerShell), set up the build tools,
 then build:
@@ -400,17 +423,35 @@ view it as in Part 1, with nothing but the app.
 
 ## If something goes wrong
 
-| What you see | What to try |
-| --- | --- |
-| Nothing appears, with the store inside the app (Part 1, A) | Check the folder is named `store` and sits in the app's data folder, and that it holds `.states`: copy the whole store folder, hidden folders included |
-| Nothing appears, with a `dm` | Check `dm` is running, and that `dm ls --store <the store>` lists your project and a current state, marked `*` |
-| ABR shows nothing, but the data is in `dm` | The state has no ABR styling yet: style it at <http://localhost:8000> |
-| Browser edits don't reach Unity | Check `enabled = true` in `abr_server.cfg`, then `docker restart abr`. On Windows, check the firewall rule |
-| `docker: ... name "/abr" is already in use` | It's already created: `docker start abr` |
-| `dm: bind port 9010` error | Another `dm` is already running. Stop it |
-| "DataManager(s) announcing" in the Unity log | Unity found more than one `dm` on the network. Stop the extra one, or type `localhost` in the address box |
-| ABR uses settings you didn't choose; its log says `Using external configuration file` | The `ABR_ROOT` environment variable points to an old `abr.json`. Clear it, quit Unity Hub fully and reopen it |
-| Wrong data shown | Apps follow the current state. Open the one you want in `abr_server`'s state list, which makes it current |
+**Nothing appears, with the store inside the app (Part 1, A).** Check the folder
+is named `store` and sits in the app's data folder, and that it holds `.states`:
+copy the whole store folder, hidden folders included.
+
+**Nothing appears, with a `dm`.** Check `dm` is running, and that
+`dm ls --store <the store>` lists your project and a current state, marked `*`.
+
+**ABR shows nothing, but the data is in `dm`.** The state has no ABR styling yet:
+style it at <http://localhost:8000>.
+
+**Browser edits don't reach Unity.** Check `enabled = true` in `abr_server.cfg`,
+then `docker restart abr`. On Windows, check the firewall rule.
+
+**`docker: ... name "/abr" is already in use`.** It's already created:
+`docker start abr`.
+
+**`dm: bind port 9010` error.** Another `dm` is already running. Stop it.
+
+**"DataManager(s) announcing" in the Unity log.** Unity found more than one `dm` on
+the network. Stop the extra one, or type `localhost` in the address box.
+
+**ABR uses settings you didn't choose; its log says `Using external configuration
+file`.** The `ABR_ROOT` environment variable points to an old `abr.json`. Clear
+it, quit Unity Hub fully and reopen it.
+
+**Wrong data shown.** Apps start on the current state. Move to the one you want
+with the State bar's **<** and **>** (on a Quest, the right thumbstick up or
+down), or, when authoring, open it in `abr_server`'s state list, which makes it
+current for every app.
 
 ## If you used the older setup
 

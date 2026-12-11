@@ -1,6 +1,8 @@
 # User guide: Windows
 
-From a GitHub clone to your data on screen and on a Quest.
+From a GitHub clone to your data on screen and on a Quest. This is the full
+reference; for a shorter path on Windows or Mac, or to view content someone
+else made, see the [quick start](QUICKSTART.md).
 
 ## Overview
 

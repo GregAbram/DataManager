@@ -59,7 +59,7 @@ plugins for those engines.
 
 - For the whole system, including the AR apps, voice control of ParaView and
   the other repositories: [OVERVIEW.md](OVERVIEW.md).
-- To view ABR or PVLink content on a Windows or Mac laptop, with nothing else running, or to author your own: [LAPTOP_SETUP.md](LAPTOP_SETUP.md).
+- To view ABR or PVLink content on a laptop or a Quest, with nothing else running, or to author your own: the [quick start](QUICKSTART.md).
 - To set it up and see your data on a Quest: the [user guide](USER_GUIDE.md)
   (Windows).
 - To try it in Unity: the [example projects](examples/unity/README.md).
