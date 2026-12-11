@@ -2,6 +2,7 @@ using System;
 using UnityEngine;
 using UnityEngine.InputSystem;
 using UnityEngine.InputSystem.XR;
+using TACC.Wall;
 
 // The view shared by the examples.
 //   Editor and iOS: a plain camera. Drag turns the data; scroll or pinch zooms.
@@ -17,6 +18,11 @@ using UnityEngine.InputSystem.XR;
 //     with no DataManager needed. With an address as well, that store caches
 //     the DataManager at the address: what it sends is kept, and shown while it
 //     can't be reached (SPEC.md 15).
+//   Command line (desktop builds): -dm host[:port] names the DataManager, and
+//     then no store is used unless -store <folder> names one (-store none:
+//     never). -wallConfig wall.json runs the app on a tiled display wall
+//     (com.tacc.wall, from GregAbram/UnityWall): the head node is driven as usual, and each tile shows
+//     its piece of the head node's view, with no controls.
 public class ExampleView : MonoBehaviour
 {
     private const string AddressKey = "dm_address";
@@ -61,6 +67,7 @@ public class ExampleView : MonoBehaviour
 
     private Camera view;
     private bool placed;
+    private bool isTile;        // a wall tile: shows the head node's view, no controls
     private bool dragging;
     private Vector2 lastPointer;
     private float lastPinch;
@@ -87,6 +94,15 @@ public class ExampleView : MonoBehaviour
     {
         get
         {
+            var named = Arg("-store");
+            if (named != null)
+            {
+                return named == "none" ? null : named;
+            }
+            if (Arg("-dm") != null)
+            {
+                return null;
+            }
             var own = System.IO.Path.Combine(Application.persistentDataPath, "store");
             if (System.IO.Directory.Exists(own))
             {
@@ -156,8 +172,28 @@ public class ExampleView : MonoBehaviour
     private static string savedAddress;   // read once per launch
     private static string Address => savedAddress ?? (savedAddress = ReadAddress());
 
+    // The value after `name` on the command line, or null.
+    private static string Arg(string name)
+    {
+        var args = Environment.GetCommandLineArgs();
+        for (var i = 1; i < args.Length - 1; i++)
+        {
+            if (args[i] == name)
+            {
+                return args[i + 1];
+            }
+        }
+        return null;
+    }
+
     private static string ReadAddress()
     {
+        var named = Arg("-dm");
+        if (named != null)
+        {
+            Debug.Log($"[Example] DataManager address {named}, from the command line");
+            return named;
+        }
         if (Application.platform == RuntimePlatform.Android)
         {
             if (System.IO.File.Exists(AddressFile))
@@ -216,6 +252,19 @@ public class ExampleView : MonoBehaviour
     {
         view = Camera.main;
         address = PlayerPrefs.GetString(AddressKey, "");
+        if (!IsQuest)
+        {
+            // Keep running unfocused: the data follows a shared clock, and with
+            // several windows (a wall's tiles) only one can have focus.
+            Application.runInBackground = true;
+            // On a wall (com.tacc.wall); connecting happens in the background.
+            var wall = TiledDisplayManager.Instance;
+            if (wall.IsWall)
+            {
+                view.gameObject.AddComponent<WallView>().content = Content;
+                isTile = wall.IsTile;
+            }
+        }
         if (IsQuest)
         {
             var pose = view.gameObject.AddComponent<TrackedPoseDriver>();
@@ -245,7 +294,7 @@ public class ExampleView : MonoBehaviour
             ShowStateChanges();
             Measure();
         }
-        else
+        else if (!isTile)
         {
             Turn();
             Zoom();
@@ -528,7 +577,7 @@ public class ExampleView : MonoBehaviour
 
     private void OnGUI()
     {
-        if (IsQuest)
+        if (IsQuest || isTile)
         {
             return;
         }

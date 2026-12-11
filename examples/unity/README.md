@@ -8,6 +8,10 @@ scene that runs in the Editor, on Quest and on iOS:
 | `PVLink` | ParaView-type rendering (`pvlink/ParaViewLinkUnity`) |
 | `ABR` | ABR rendering (`abrengine`) |
 
+Both also run across a tiled display wall, with the `com.tacc.wall` package
+from [GregAbram/UnityWall](https://github.com/GregAbram/UnityWall), which
+also has a wall demo with no data; see [WALL.md](../../WALL.md).
+
 Each project's own code is a few lines in `Assets/Scripts`. What they share (the
 view, the address box, and the build settings) is in `com.tacc.dmexample`. AR
 examples, placed in a room by AprilTags, are in a separate repo.

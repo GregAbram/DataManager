@@ -108,6 +108,7 @@ All are on GitHub under GregAbram.
 | [DataManager](https://github.com/GregAbram/DataManager) | `dm` (C++ server and core library), `DMLink.py` (ParaView plugin), the Unity client package, PVLink for Unity, ABREngine, abr_server, example Unity projects | [README](README.md), [USER_GUIDE](USER_GUIDE.md), [QUICKSTART](QUICKSTART.md), [SPEC](SPEC.md) |
 | [AprilTags](https://github.com/GregAbram/AprilTags) | Unity package `edu.tacc.apriltags`: room colocation from wall tags, Survey/Quest/iPhone building blocks | README, CHANGELOG |
 | [AprilTag-UnityPackage](https://github.com/GregAbram/AprilTag-UnityPackage) | Fork of the AprilTag detector package it depends on | |
+| [UnityWall](https://github.com/GregAbram/UnityWall) | Unity package `com.tacc.wall`: one app across a tiled display wall (head node and tiles); a demo with no data; an Apptainer runtime for Unity 6 on Rocky 9 | README |
 | [Survey](https://github.com/GregAbram/Survey) | App that measures a room's tags | README, USER_GUIDE |
 | [Locator](https://github.com/GregAbram/Locator) | Starter app for shared AR: finds the room, places content | README, USER_GUIDE |
 | [PVAR](https://github.com/GregAbram/PVAR) | Locator + PVLink, with headset voice | README |
@@ -272,11 +273,26 @@ Docker).
 ### Example Unity projects (`examples/unity`)
 
 **What:** two one-scene projects, `PVLink` and `ABR`, that show a dm's data in
-the Editor, on Quest and on iOS. They share `com.tacc.dmexample` (view,
-address box, time bar, build menu). They load the packages from this repo by
-relative path, so open them inside a checkout.
+the Editor, on Quest and on iOS, and as Linux desktop players. They share
+`com.tacc.dmexample` (view, address box, time bar, build menu). They load the
+packages from this repo by relative path, so open them inside a checkout; the
+wall package comes from UnityWall.
 
 **Docs:** [examples/unity/README.md](examples/unity/README.md).
+
+### Display walls (`com.tacc.wall`, in UnityWall)
+
+**What:** runs one Unity app across a tiled display wall such as Rattler or
+Stallion. A head node, driven as usual, and one process per tile; each tile
+draws its off-axis piece of the head node's view, and the head node sends its
+camera and content pose every frame. Adapted from ABR_Assets'
+`TiledDisplayManager` and `CameraModel`; it needs no renderer. The ABR and
+PVLink examples use it, following one `dm` for time; UnityWall's demo, with no
+data, follows the head node's clock. On Rocky 9, Unity 6 players run through
+UnityWall's Apptainer runtime. Tested on rattler-dev; not yet on the walls.
+Frame swap sync is a separate MPI-based component.
+
+**Docs:** [WALL.md](WALL.md) (ABR and PVLink), UnityWall's README.
 
 ### AprilTags package (`edu.tacc.apriltags`)
 

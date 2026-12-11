@@ -2,7 +2,8 @@
   "name": "DMExample.Runtime",
   "references": [
     "Unity.InputSystem",
-    "DataManager.Runtime"
+    "DataManager.Runtime",
+    "TACC.Wall.Runtime"
   ],
   "autoReferenced": true
 }

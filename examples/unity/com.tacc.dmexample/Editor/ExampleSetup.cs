@@ -83,6 +83,7 @@ public static class ExampleSetup
     {
         PlayerSettings.productName = name;
         PlayerSettings.SetScriptingBackend(NamedBuildTarget.Standalone, ScriptingImplementation.Mono2x);
+        PlayerSettings.runInBackground = true;   // a wall's tiles are never focused
         PlayerSettings.colorSpace = ColorSpace.Linear;
         Build(BuildTarget.StandaloneLinux64, $"Builds/Linux/{name}.x86_64");
     }

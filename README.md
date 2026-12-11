@@ -60,6 +60,7 @@ plugins for those engines.
 - For the whole system, including the AR apps, voice control of ParaView and
   the other repositories: [OVERVIEW.md](OVERVIEW.md).
 - To view ABR or PVLink content on a laptop or a Quest, with nothing else running, or to author your own: the [quick start](QUICKSTART.md).
+- To run ABR or PVLink across a tiled display wall, or try one on a single Linux machine: [WALL.md](WALL.md).
 - To set it up and see your data on a Quest: the [user guide](USER_GUIDE.md)
   (Windows).
 - To try it in Unity: the [example projects](examples/unity/README.md).
@@ -293,13 +294,14 @@ python3 tests/test_upstream.py                                # a chain of three
 
 ## Status
 
-As of November 2026 (protocol 2.0: states and time, SPEC 14):
+As of December 2026 (protocol 2.0: states and time, SPEC 14):
 
 - **Core, `dm` and the C API** build and pass their tests on macOS and Windows
   (MSVC), and on Linux x86_64 (Rocky 9, in a container), and run on Android
   arm64 (Quest 3). The iOS library builds, but hasn't been tried on a device
-  with protocol 2.0. The Linux `libdmcore.so` loads on Rocky 9 and Ubuntu
-  24.04, but no Unity app has been run on Linux yet.
+  with protocol 2.0. On Linux, the ABR and PVLink examples run as desktop
+  players: on Rocky 9 through UnityWall's Apptainer runtime, and across a
+  tiled display wall (tested on rattler-dev; see [WALL.md](WALL.md)).
 - **ParaView:** DMLink sends from the ParaView GUI and from pvserver on a
   remote compute node (LS6, through an SSH tunnel), and its end-to-end test
   passes in pvpython.

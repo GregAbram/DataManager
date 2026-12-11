@@ -3,6 +3,7 @@
     "com.paraviewlink.unity": "file:../../../../pvlink/ParaViewLinkUnity",
     "com.tacc.datamanager": "file:../../../../unity/com.tacc.datamanager",
     "com.tacc.dmexample": "file:../../com.tacc.dmexample",
+    "com.tacc.wall": "https://github.com/GregAbram/UnityWall.git?path=/Packages/com.tacc.wall",
     "com.unity.inputsystem": "1.18.0",
     "com.unity.render-pipelines.universal": "17.3.0",
     "com.unity.test-framework": "1.6.0",
