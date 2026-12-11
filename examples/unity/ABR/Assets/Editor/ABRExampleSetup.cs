@@ -26,6 +26,9 @@ public static class ABRExampleSetup
     [MenuItem("Tools/Example/Build iOS")]
     public static void BuildIOS() => ExampleSetup.BuildIOS("ABRExample");
 
+    [MenuItem("Tools/Example/Build Linux")]
+    public static void BuildLinux() => ExampleSetup.BuildLinux("ABRExample");
+
     private static ABRConfig LoadOrCreateConfig()
     {
         var config = AssetDatabase.LoadAssetAtPath<ABRConfig>(ConfigPath);

@@ -29,4 +29,7 @@ public static class PVLinkExampleSetup
 
     [MenuItem("Tools/Example/Build iOS")]
     public static void BuildIOS() => ExampleSetup.BuildIOS("PVLinkExample");
+
+    [MenuItem("Tools/Example/Build Linux")]
+    public static void BuildLinux() => ExampleSetup.BuildLinux("PVLinkExample");
 }

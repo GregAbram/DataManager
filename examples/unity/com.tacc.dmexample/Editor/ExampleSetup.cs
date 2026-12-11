@@ -77,6 +77,16 @@ public static class ExampleSetup
         Build(BuildTarget.iOS, "Builds/iOS");
     }
 
+    // A desktop Linux player (x86_64, Mono), for a Linux workstation or each
+    // node of a display wall. Graphics APIs stay Unity's defaults for Linux.
+    public static void BuildLinux(string name)
+    {
+        PlayerSettings.productName = name;
+        PlayerSettings.SetScriptingBackend(NamedBuildTarget.Standalone, ScriptingImplementation.Mono2x);
+        PlayerSettings.colorSpace = ColorSpace.Linear;
+        Build(BuildTarget.StandaloneLinux64, $"Builds/Linux/{name}.x86_64");
+    }
+
     private static string BundleId(string name) => $"edu.utexas.tacc.{name.ToLowerInvariant()}";
 
     private static void Build(BuildTarget target, string path)
