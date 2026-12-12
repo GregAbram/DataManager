@@ -10,6 +10,13 @@ README covers what every wall app shares: `wall.json`, starting the processes,
 the displays, testing on one machine, and troubleshooting. This page covers
 what is particular to ABR and PVLink.
 
+To put an app of your own on a wall, start with UnityWall's
+[QUICKSTART.md](https://github.com/GregAbram/UnityWall/blob/main/QUICKSTART.md):
+add the package, **Tools > Wall > Prepare Scene**, try a wall on your own
+desktop, and build for Linux. Its
+[TACC_WALLS.md](https://github.com/GregAbram/UnityWall/blob/main/TACC_WALLS.md)
+installs and runs it on Rattler or Stallion.
+
 ## What's different from other wall apps
 
 - **Data.** Every process gets its data from the same DataManager (`dm`) and
